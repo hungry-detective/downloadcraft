@@ -915,15 +915,15 @@ impl ProgressApp {
         }
         // Fast enough that the speed readout visibly moves while a transfer
         // runs: the app republishes progress.json about ten times a second.
-        if self.last_poll.elapsed() >= Duration::from_millis(250) {
+        if self.last_poll.elapsed() >= Duration::from_millis(100) {
             self.refresh();
         }
         if self.handoff {
             self.close_soon(ctx);
         }
-        // The app republishes progress ~4 times a second: no point drawing
-        // more often than that.
-        ctx.request_repaint_after(Duration::from_millis(250));
+        // The app republishes progress ten times a second: the speed and
+        // sizes follow it as IDM's do (the bar's glide redraws on its own).
+        ctx.request_repaint_after(Duration::from_millis(100));
 
         // The card follows the concept's own rules: one 25px row per part,
         // everything else fixed. A monitor-sized cap keeps a 32-connection
@@ -1147,6 +1147,8 @@ impl ProgressApp {
             3 => self.body_log(ui, o),
             _ => self.body_info(ui, o, item, downloading),
         }
+        // The bar glides to each new value instead of jumping (IDM's).
+        let frac = crate::app::smooth_frac(ui.ctx(), item.id, frac);
         self.progress_bar(ui, o, item, frac);
         self.parts(ui, o, item, downloading);
     }

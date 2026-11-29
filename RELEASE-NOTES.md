@@ -1,4 +1,83 @@
-# Download Craft 0.11.19
+# Download Craft 0.11.20
+
+## What's new
+
+- **Faster downloads from Pixeldrain and its mirrors.** Some servers only
+  split a file into parts for a web browser, so Download Craft got the
+  whole file over one slow connection and could sit on "Getting info…".
+  It now introduces itself the way a browser does (as IDM does), unless
+  you set your own user agent in Settings. A server that allows only a few
+  connections per person (a Pixeldrain mirror allows about 4) no longer
+  makes the download fail: Download Craft uses fewer, and remembers that
+  server's number for the next download from it.
+- **Choose a torrent's files before it starts.** A torrent with several
+  files shows its file list as soon as it is known: how many files, their
+  sizes, and tick boxes for the ones to download. Closing the list keeps
+  all of them.
+- **Get back files deleted from a finished torrent.** Right-click a
+  finished torrent → **Download missing files**: it checks what is on disk
+  and downloads only what is missing. "Choose torrent files…" marks the
+  missing files, and its **Missing** button ticks just those.
+- **Smoother progress.** The progress bar glides to each new value instead
+  of jumping. The speed and the time left update twice a second, smoothed,
+  and the download window keeps moving while the main window is minimized
+  or in the tray (it moved only every 2 seconds there).
+- **Firefox: Download Craft catches the file first.** A file Firefox cannot
+  show (a .7z or .zip sent "inline", or a file with no download marking)
+  opened Firefox's own save window before Download Craft took it over. It
+  is now caught before that window (browser extension 0.11.32).
+
+## Fixes
+
+- **Arabic and Hebrew file names** (#32): drawn with joined letters and
+  right to left. They were drawn letter by letter, spaced apart and in the
+  wrong order. Numbers inside them keep their order, and the extension
+  stays on the right.
+- **Other Chromium browsers on Mac and Linux** (#34): the extension said it
+  could not connect to the app in browsers other than Chrome, Chromium,
+  Edge, Brave, Opera and Vivaldi. Download Craft now finds every
+  Chromium-based browser (Arc, Thorium, Yandex, Opera GX and others) and
+  connects to it.
+- **Freezes while idle** (#33, #35, #36, #37): the window could stop
+  responding for 15-60 seconds with nothing downloading, while the graphics
+  driver showed a frame (OpenGL). After such a freeze, Download Craft draws
+  with Direct3D from the next start, and freeze reports now say exactly
+  where it stopped and whether the window was on screen, minimized or in
+  the tray.
+
+## Install
+
+**Windows 10/11.** Run `DownloadCraft-0.11.20-windows-x64-setup.exe` (installs
+for your user, no administrator rights), or extract
+`DownloadCraft-0.11.20-windows-x64-portable.zip` and run `download_craft.exe`.
+Already installed: About → Check again.
+
+**macOS 12+.** Unzip `DownloadCraft-0.11.20-macos-Universal.zip` and move
+`Download Craft.app` into Applications. This build is not notarized: right-click
+→ Open the first time.
+
+**Linux (x86-64, glibc 2.28+).** Ubuntu/Debian/Mint: install
+`downloadcraft_0.11.20_amd64.deb`; Fedora: install
+`downloadcraft-0.11.20-1.x86_64.rpm`; other distributions can use
+`DownloadCraft-0.11.20-x86_64.AppImage`.
+
+**Browser extensions.** Firefox: install
+[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
+or load `DownloadCraft-Firefox-0.11.32.xpi` from
+`about:debugging#/runtime/this-firefox`. Edge: install
+[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
+Chrome and Brave: extract `DownloadCraft-Chrome-0.11.32.zip` and load the
+extracted folder in `chrome://extensions`. With the app running, the
+extension updates itself.
+
+**Server (NAS, home server).** `docker run -d -p 8765:8765 -p 6881:6881 -v dc-data:/data
+-v /path/to/downloads:/downloads ghcr.io/hungry-detective/downloadcraft:0.11.20`, then
+`docker logs` for the address and pairing code. Or run `download_craft --server`.
+
+Settings and queued downloads carry over between versions. Settings → Plugins
+provides yt-dlp, FFmpeg and the JavaScript runtime when needed.
+
+# Earlier: Download Craft 0.11.19
 
 ## What's new
 
@@ -41,38 +120,6 @@
   tab is in the background.
 - **The progress file** is written much smaller during downloads (it was
   rewritten in full ten times a second).
-
-## Install
-
-**Windows 10/11.** Run `DownloadCraft-0.11.19-windows-x64-setup.exe` (installs
-for your user, no administrator rights), or extract
-`DownloadCraft-0.11.19-windows-x64-portable.zip` and run `download_craft.exe`.
-Already installed: About → Check again.
-
-**macOS 12+.** Unzip `DownloadCraft-0.11.19-macos-Universal.zip` and move
-`Download Craft.app` into Applications. This build is not notarized: right-click
-→ Open the first time.
-
-**Linux (x86-64, glibc 2.28+).** Ubuntu/Debian/Mint: install
-`downloadcraft_0.11.19_amd64.deb`; Fedora: install
-`downloadcraft-0.11.19-1.x86_64.rpm`; other distributions can use
-`DownloadCraft-0.11.19-x86_64.AppImage`.
-
-**Browser extensions.** Firefox: install
-[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
-or load `DownloadCraft-Firefox-0.11.31.xpi` from
-`about:debugging#/runtime/this-firefox`. Edge: install
-[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
-Chrome and Brave: extract `DownloadCraft-Chrome-0.11.31.zip` and load the
-extracted folder in `chrome://extensions`. With the app running, the
-extension updates itself.
-
-**Server (NAS, home server).** `docker run -d -p 8765:8765 -p 6881:6881 -v dc-data:/data
--v /path/to/downloads:/downloads ghcr.io/hungry-detective/downloadcraft:0.11.19`, then
-`docker logs` for the address and pairing code. Or run `download_craft --server`.
-
-Settings and queued downloads carry over between versions. Settings → Plugins
-provides yt-dlp, FFmpeg and the JavaScript runtime when needed.
 
 # Earlier: Download Craft 0.11.17
 

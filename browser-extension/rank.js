@@ -128,9 +128,31 @@
         || details.statusCode < 200 || details.statusCode >= 300 || details.statusCode === 206) return null;
     const headers = new Map((details.responseHeaders || []).map(h => [String(h.name).toLowerCase(), String(h.value || "")]));
     const disposition = headers.get("content-disposition") || "";
-    if (!/^\s*attachment(?:\s*;|$)/i.test(disposition)) return null;
-    const filename = dispositionFilename(disposition);
+    const mime = (headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+    const attachment = /^\s*attachment(?:\s*;|$)/i.test(disposition);
+    // A page or frame opening a file Firefox cannot show (a .7z sent
+    // "inline", an octet-stream with no disposition) also ends in its save
+    // window: caught here too, or the window showed first and the
+    // downloads.onCreated fallback cancelled it only afterwards.
+    const nav = details.type === "main_frame" || details.type === "sub_frame";
+    if (!attachment && !(nav && savedType(mime))) return null;
+    const filename = dispositionFilename(disposition) || urlFileName(details.url);
     return {filename, size:Math.max(0, Number(headers.get("content-length")) || 0), mime:headers.get("content-type") || null};
+  }
+
+  // A content type a browser saves rather than shows.
+  function savedType(mime) {
+    if (!mime) return false;
+    if (mime === "binary/octet-stream") return true;
+    if (!mime.startsWith("application/")) return false;
+    return !/(pdf|json|xml|javascript|ecmascript|x-www-form-urlencoded|wasm|manifest|signed-exchange|x-shockwave)/.test(mime);
+  }
+
+  function urlFileName(url) {
+    try {
+      const last = decodeURIComponent(new URL(url).pathname.split("/").pop() || "");
+      return last.replace(/[\x00-\x1f\x7f]/g, "").slice(0, 240) || null;
+    } catch (e) { return null; }
   }
 
   function dispositionFilename(disposition) {

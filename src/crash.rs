@@ -188,6 +188,16 @@ static STEP: std::sync::Mutex<&'static str> = std::sync::Mutex::new("starting");
 /// How many downloads run (for a freeze's report).
 pub static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Where the main window was when the frame ran: on screen, minimized or in
+/// the tray (parked off-screen). A freeze report says so.
+pub static WINDOW_STATE: std::sync::Mutex<&'static str> = std::sync::Mutex::new("on screen");
+
+pub fn window_state(what: &'static str) {
+    if let Ok(mut s) = WINDOW_STATE.lock() {
+        *s = what;
+    }
+}
+
 /// Name the part of the window's work that runs next (cheap: one lock).
 pub fn step(what: &'static str) {
     if let Ok(mut s) = STEP.lock() {
@@ -280,12 +290,30 @@ fn record_freeze(for_how_long: Duration) -> Option<PathBuf> {
     let dir = reports_dir()?;
     let _ = std::fs::create_dir_all(&dir);
     let step = STEP.lock().map(|s| *s).unwrap_or("unknown");
+    let window = WINDOW_STATE.lock().map(|s| *s).unwrap_or("unknown");
+    // Stuck drawing or handing the frame to an OpenGL driver (issues #33,
+    // #35-37: idle, OpenGL, often while the window sat in the tray, parked
+    // off-screen): the next start draws with Direct3D, whose frames are
+    // always composited, as after an OpenGL failure (issue #14).
+    #[cfg(windows)]
+    let switched = {
+        let drawing = step.starts_with("drawing") || step.starts_with("showing the frame");
+        if drawing && !crate::platform::software_renderer() {
+            crate::platform::remember_software_renderer();
+            "
+The next start draws with Direct3D instead of OpenGL."
+        } else {
+            ""
+        }
+    };
+    #[cfg(not(windows))]
+    let switched = "";
     let report = compose(
         "freeze",
         &format!("The window stopped responding for more than {} s", for_how_long.as_secs()),
-        &format!("main window, while {step}"),
+        &format!("main window ({window}), while {step}"),
         "What was running",
-        &format!("{} download(s)", RUNNING.load(std::sync::atomic::Ordering::Relaxed)),
+        &format!("{} download(s){switched}", RUNNING.load(std::sync::atomic::Ordering::Relaxed)),
     );
     let name = format!("freeze-{}.txt", chrono::Local::now().format("%Y%m%d-%H%M%S"));
     let path = dir.join(&name);

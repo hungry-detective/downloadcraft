@@ -47,12 +47,54 @@ struct PickApp {
     list: Vec<(String, u64)>,
     on: Vec<bool>,
     note: String,
+    /// Each file there whole on disk (None: not known yet).
+    present: Vec<Option<bool>>,
 }
 
 pub fn spawn(id: u64) {
-    if let Ok(exe) = crate::platform::launch_path() {
-        let _ = std::process::Command::new(exe).arg("--torrent-files").arg(id.to_string()).spawn();
+    let _ = spawn_child(&id.to_string());
+}
+
+/// The window as a child process, so a starting torrent can wait for it.
+pub fn spawn_child(id: &str) -> Option<std::process::Child> {
+    let exe = crate::platform::launch_path().ok()?;
+    std::process::Command::new(exe).arg("--torrent-files").arg(id).spawn().ok()
+}
+
+/// The torrent has asked which files to download once already (it is not
+/// asked again when it restarts, or with every start after a pause).
+pub fn asked(id: &str) -> bool {
+    dir().is_some_and(|d| d.join(format!("asked-{id}")).exists())
+}
+
+pub fn mark_asked(id: &str) {
+    if let Some(d) = dir() {
+        let _ = std::fs::create_dir_all(&d);
+        let _ = std::fs::write(d.join(format!("asked-{id}")), b"");
     }
+}
+
+/// Where the torrent's files are saved, for showing which are missing.
+pub fn save_folder(id: &str, folder: &std::path::Path) {
+    if let Some(d) = dir() {
+        let _ = std::fs::create_dir_all(&d);
+        let _ = std::fs::write(d.join(format!("folder-{id}.txt")), folder.to_string_lossy().as_bytes());
+    }
+}
+
+fn folder(id: &str) -> Option<std::path::PathBuf> {
+    let s = std::fs::read_to_string(dir()?.join(format!("folder-{id}.txt"))).ok()?;
+    Some(std::path::PathBuf::from(s.trim()))
+}
+
+/// A file's state on disk: None while unknown (no folder yet), else
+/// whether it is there whole.
+fn on_disk(base: Option<&std::path::Path>, name: &str, size: u64) -> Option<bool> {
+    let base = base?;
+    // A one-file torrent's folder is its parent: the file sits in it.
+    let p = base.join(name);
+    let len = std::fs::metadata(&p).map(|m| m.len()).ok();
+    Some(len.is_some_and(|l| l == size))
 }
 
 pub fn run(id: &str) -> eframe::Result<()> {
@@ -64,7 +106,9 @@ pub fn run(id: &str) -> eframe::Result<()> {
     } else {
         String::new()
     };
-    let app = PickApp { id: id.to_string(), list, on, note };
+    let base = folder(id);
+    let present = list.iter().map(|(n, s)| on_disk(base.as_deref(), n, *s)).collect();
+    let app = PickApp { id: id.to_string(), list, on, note, present };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Torrent files")
         .with_app_id(crate::platform::app_id())
@@ -96,7 +140,10 @@ impl eframe::App for PickApp {
                     if ui.add_enabled(ok, egui::Button::new("Save")).clicked() {
                         let all = chosen.len() == self.list.len();
                         save_pick(&self.id, if all { &[] } else { &chosen });
-                        // A running torrent starts again with the new choice.
+                        mark_asked(&self.id);
+                        // The torrent starts again with the new choice: a
+                        // running one at once, a finished one too (its files
+                        // on disk are checked and kept, missing ones fetched).
                         if let Ok(id) = self.id.parse::<u64>() {
                             let _ = crate::native_host::app_control(Some(id), "restart");
                         }
@@ -108,6 +155,13 @@ impl eframe::App for PickApp {
                     if ui.button("All").clicked() {
                         self.on.iter_mut().for_each(|o| *o = true);
                     }
+                    // A finished torrent with files deleted since: tick
+                    // just those, to download them again.
+                    if self.present.iter().any(|p| *p == Some(false)) && ui.button("Missing").clicked() {
+                        for (o, p) in self.on.iter_mut().zip(&self.present) {
+                            *o = *p == Some(false);
+                        }
+                    }
                 });
             });
         });
@@ -116,12 +170,25 @@ impl eframe::App for PickApp {
                 ui.label(&self.note);
                 return;
             }
+            // How many files the torrent has, and how many are not on disk.
+            let missing = self.present.iter().filter(|p| **p == Some(false)).count();
+            let total: u64 = self.list.iter().map(|(_, s)| *s).sum();
+            let head = if missing > 0 && self.present.iter().any(|p| *p == Some(true)) {
+                format!("{} files in this torrent ({}) · {missing} not on disk", self.list.len(), crate::model::format_bytes(total))
+            } else {
+                format!("{} files in this torrent ({})", self.list.len(), crate::model::format_bytes(total))
+            };
+            ui.label(egui::RichText::new(head).strong());
+            ui.add_space(6.0);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 for (i, (name, size)) in self.list.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut self.on[i], name.as_str());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(egui::RichText::new(crate::model::format_bytes(*size)).color(pl().dim));
+                            if self.present[i] == Some(false) && missing < self.list.len() {
+                                ui.label(egui::RichText::new("missing").color(egui::Color32::from_rgb(0xE0, 0x9A, 0x2B)));
+                            }
                         });
                     });
                 }

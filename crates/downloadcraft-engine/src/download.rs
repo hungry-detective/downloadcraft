@@ -46,6 +46,34 @@ const GROW_GAIN: f64 = 1.10;
 /// Not worth growing for less than this left to fetch.
 const GROW_MIN_LEFT: u64 = 32 * 1024 * 1024;
 
+/// Servers that refused connections past a number (pixeldrain mirrors allow
+/// about 4 a person): later downloads from the same host start at that
+/// number instead of opening 8 and being refused (IDM's way). Kept while the
+/// app runs.
+static HOST_LIMITS: std::sync::OnceLock<Mutex<std::collections::HashMap<String, usize>>> = std::sync::OnceLock::new();
+
+fn host_of(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    rest.split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase()
+}
+
+/// The connections a host accepted when it last refused more.
+pub fn host_limit(url: &str) -> Option<usize> {
+    let map = HOST_LIMITS.get_or_init(Default::default);
+    lock(map).get(&host_of(url)).copied()
+}
+
+fn remember_host_limit(url: &str, n: usize) {
+    let host = host_of(url);
+    if host.is_empty() {
+        return;
+    }
+    let map = HOST_LIMITS.get_or_init(Default::default);
+    let mut m = lock(map);
+    let e = m.entry(host).or_insert(n);
+    *e = (*e).min(n).max(1);
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -381,9 +409,16 @@ impl Run {
         if !self.others_healthy(worker) && self.others_connecting(worker) {
             self.nap(Duration::from_secs(2)).await;
         }
-        if self.others_healthy(worker) {
+        // Data already came and other connections are still open: the
+        // server limits connections per person (it refused a reopened or
+        // extra one), it did not refuse the file. Those connections may be
+        // throttled to a crawl just then, so "healthy" alone is not the test.
+        let got_bytes = lock(&self.stats).iter().any(|s| s.bytes.load(Ordering::SeqCst) > 0);
+        if self.others_healthy(worker) || (got_bytes && self.others_connecting(worker)) {
             let live = self.live.load(Ordering::SeqCst);
-            self.reduce_cap(live.saturating_sub(1), format!("the server refused an extra connection (HTTP {status})"));
+            let to = live.saturating_sub(1).max(1);
+            remember_host_limit(&self.job.url, to);
+            self.reduce_cap(to, format!("the server refused an extra connection (HTTP {status})"));
             return Err(());
         }
         let anything = self.resumed > 0 || lock(&self.map).written() > 0 || self.refreshes.load(Ordering::SeqCst) > 0;
@@ -550,8 +585,8 @@ async fn run_once(
         map: Mutex::new(map),
         progress,
         control,
-        cap: AtomicUsize::new(conns.min(OPEN_AT_ONCE)),
-        grow_to: AtomicUsize::new(conns.min(OPEN_AT_ONCE)),
+        cap: AtomicUsize::new(conns.min(OPEN_AT_ONCE).min(host_limit(&job.url).unwrap_or(usize::MAX))),
+        grow_to: AtomicUsize::new(conns.min(OPEN_AT_ONCE).min(host_limit(&job.url).unwrap_or(usize::MAX))),
         last_cut: Mutex::new(Instant::now()),
         live: AtomicUsize::new(0),
         peak: AtomicUsize::new(0),
@@ -636,7 +671,7 @@ async fn monitor(run: Arc<Run>) -> Result<Outcome, Error> {
             break;
         }
         run.snapshot();
-        run.probe_cap(cfg.connections.clamp(1, 32));
+        run.probe_cap(cfg.connections.clamp(1, 32).min(host_limit(&run.job.url).unwrap_or(32)));
         // A pause stops every connection at once: no speed while paused, or
         // just after, says anything about a slow connection.
         if run.control.is_paused() {
@@ -645,7 +680,7 @@ async fn monitor(run: Arc<Run>) -> Result<Outcome, Error> {
         if last_speed.elapsed() >= Duration::from_secs(1) {
             let judge = last_pause.elapsed() >= cfg.slow_restart_after.unwrap_or_default() + Duration::from_secs(2);
             measure(&run, &cfg, &mut last_bytes, last_speed.elapsed(), judge);
-            grow(&run, cfg.connections.clamp(1, 32), &mut growth);
+            grow(&run, cfg.connections.clamp(1, 32).min(host_limit(&run.job.url).unwrap_or(32)), &mut growth);
             last_speed = Instant::now();
         }
         // The save (a disk flush, then the journal) runs beside the loop:

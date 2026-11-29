@@ -698,6 +698,14 @@ fn icon_btn(ui: &mut egui::Ui, glyph: &str, tip: &str) -> egui::Response {
 
 /// A status in two lines that fit the row: the text, and a thin bar under
 /// it showing how far the file has come.
+/// A download's bar glides to its new value (over a third of a second)
+/// instead of jumping each time progress arrives, as IDM's does. Redraws
+/// only while it is moving.
+pub(crate) fn smooth_frac(ctx: &egui::Context, id: u64, target: f32) -> f32 {
+    let target = target.clamp(0.0, 1.0);
+    ctx.animate_value_with_time(egui::Id::new(("dc-bar", id)), target, 0.35)
+}
+
 fn status_bar_at(p: &egui::Painter, rect: egui::Rect, text: &str, frac: f32, color: egui::Color32) {
     let x0 = rect.min.x + 10.0;
     let x1 = (rect.max.x - 14.0).max(x0 + 20.0);
@@ -2433,6 +2441,7 @@ enum RowAct {
     VerifyChecksum,
     /// A torrent's "Choose files" window.
     TorrentFiles,
+    TorrentMissing,
 }
 
 struct ZipPick {
@@ -3174,6 +3183,10 @@ impl CraftApp {
                     if self.tasks.contains_key(&id) {
                         self.cancel_task(id);
                         self.start(id);
+                    } else if self.downloads.iter().any(|d| d.id == id && crate::torrent::is_torrent(&d.url)) {
+                        // A finished or stopped torrent with a new choice of
+                        // files: it starts again, keeping what is on disk.
+                        self.start(id);
                     }
                 }
                 "pause_all" => self.stop_all(),
@@ -3893,6 +3906,10 @@ impl CraftApp {
                 }
             }
             RowAct::TorrentFiles => crate::torrent_pick::spawn(id),
+            RowAct::TorrentMissing => {
+                self.push_log(format!("Checking #{id}'s files and downloading the missing ones."));
+                self.start(id);
+            }
             RowAct::OpenFile => {
                 if let Some(d) = self.downloads.iter().find(|d| d.id == id) {
                     open_path(&d.dest_path(), false);
@@ -6784,7 +6801,7 @@ impl CraftApp {
         // Progress bar: every card has one, so a grid row reads evenly.
         let bar = egui::Rect::from_min_size(egui::pos2(r.min.x + 14.0, badge.max.y + 14.0), egui::vec2(r.width() - 28.0, 5.0));
         p.rect_filled(bar, 2.5, pl().track);
-        let f = if matches!(d.status, Status::Completed) { 1.0 } else { d.progress().clamp(0.0, 1.0) };
+        let f = if matches!(d.status, Status::Completed) { 1.0 } else { smooth_frac(ui.ctx(), id, d.progress().clamp(0.0, 1.0) as f32) };
         if f > 0.0 {
             p.rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2((bar.width() * f).max(5.0), 5.0)), 2.5, chip_c);
         }
@@ -7019,7 +7036,10 @@ impl CraftApp {
                     d.resolution = res;
                 }
                 let el = task.last_sample.elapsed().as_secs_f64();
-                if el >= 0.25 {
+                // Two readings a second, smoothed over about a second and a
+                // half: ten a second flickered, and the time left (worked
+                // out from the speed) jumped with it.
+                if el >= 0.5 {
                     // Speed from the MONOTONIC displayed value (never the raw
                     // engine counter): a leg reset would otherwise show a
                     // negative spike followed by an inflated catch-up burst.
@@ -7044,11 +7064,11 @@ impl CraftApp {
                     } else if d.speed_bps <= 0.0 {
                         raw
                     } else {
-                        0.55 * raw + 0.45 * d.speed_bps
+                        0.4 * raw + 0.6 * d.speed_bps
                     };
                     let hist = self.speed_hist.entry(*id).or_default();
                     hist.push_back(raw);
-                    while hist.len() > 120 {
+                    while hist.len() > 60 {
                         hist.pop_front();
                     }
                     task.last_sample = Instant::now();
@@ -8964,6 +8984,9 @@ impl eframe::App for CraftApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
+        // The rest of the frame is drawing (the label above stayed on through
+        // it, so a freeze in drawing was reported as these file checks).
+        crate::crash::step("drawing the window");
         // Repaint often while a transfer is live so the speed column and the
         // progress windows move in real time; idle, a few times a second is
         // plenty (pointer input repaints immediately on its own). Parked in
@@ -8977,12 +9000,16 @@ impl eframe::App for CraftApp {
         // Minimized or in the tray nobody sees the window: wake every two
         // seconds (the inbox and the queue still run), not every second.
         let hidden = crate::tray::is_parked() || ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        let tick_ms = if hidden {
+        // While something downloads, ten times a second even when hidden:
+        // this loop measures the speed and writes progress.json, so the
+        // progress windows (watched while the main window is minimized)
+        // moved only every 2 s, and the speed once a second at best.
+        let tick_ms = if !self.tasks.is_empty() {
+            100
+        } else if hidden {
             2000
-        } else if self.tasks.is_empty() {
-            1000
         } else {
-            250
+            1000
         };
         ctx.request_repaint_after(std::time::Duration::from_millis(tick_ms));
 
@@ -10299,7 +10326,7 @@ impl eframe::App for CraftApp {
                                                 } else {
                                                     preparing.clone()
                                                 };
-                                                status_bar_at(&p, crect, &text, prog, pl().primary);
+                                                status_bar_at(&p, crect, &text, smooth_frac(ui.ctx(), id, prog), pl().primary);
                                             }
                                             Status::Queued => {
                                                 cell_text_center(&p, crect, "Added", 10.5, pl().dim);
@@ -10309,7 +10336,7 @@ impl eframe::App for CraftApp {
                                                     &p,
                                                     crect,
                                                     &format!("{}% {}", (prog * 100.0) as u32, crate::i18n::t("Paused")),
-                                                    prog,
+                                                    smooth_frac(ui.ctx(), id, prog),
                                                     egui::Color32::from_rgb(0xf5, 0x9e, 0x0b),
                                                 );
                                             }
@@ -11360,7 +11387,7 @@ impl eframe::App for CraftApp {
                                         );
                                         let pb = ui.painter();
                                         pb.rect_filled(br, 2.0, pl().track);
-                                        let fill = br.width() * item.progress() as f32;
+                                        let fill = br.width() * smooth_frac(ui.ctx(), item.id, item.progress() as f32);
                                         if fill > 0.5 {
                                             pb.rect_filled(
                                                 egui::Rect::from_min_size(
@@ -12097,6 +12124,17 @@ impl eframe::App for CraftApp {
         }
         self.process_hits(ctx);
         self.diag_hits_n = self.hits.len();
+        // What follows this frame is eframe's: painting it and handing it to
+        // the graphics driver (where an OpenGL driver can stall).
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        crate::crash::window_state(if crate::tray::is_parked() {
+            "in the tray"
+        } else if minimized {
+            "minimized"
+        } else {
+            "on screen"
+        });
+        crate::crash::step("showing the frame (graphics driver)");
     }
 }
 
@@ -13539,6 +13577,11 @@ impl CraftApp {
         ]);
         if crate::torrent::is_torrent(&d.url) {
             v.push(item("Choose torrent files…", MI_PLAYLIST_ADD, "", TorrentFiles));
+            // A finished torrent whose files were deleted (or some of them):
+            // started again, it checks what is on disk and fetches the rest.
+            if matches!(d.status, Status::Completed) {
+                v.push(item("Download missing files", MI_REPLAY, "", TorrentMissing));
+            }
         }
         const MEDIA: &[&str] = &["mp4", "mkv", "webm", "mov", "avi", "flv", "wmv", "m4v", "ts", "3gp", "mp3", "m4a", "aac", "opus", "ogg", "wav", "flac", "wma"];
         const AUDIO: &[&str] = &["mp3", "m4a", "aac", "opus", "ogg", "wav", "flac", "wma"];

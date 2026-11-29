@@ -62,6 +62,12 @@ pub fn needs_shaping(text: &str) -> bool {
     text.chars().any(|c| {
         matches!(c,
             '\u{0900}'..='\u{0DFF}'      // Indic scripts (Nirmala)
+            // Hebrew, Arabic, Syriac, Thaana, and their presentation forms
+            // (issue #32: Arabic was drawn letter by letter, unjoined, and
+            // left to right).
+            | '\u{0590}'..='\u{08FF}'
+            | '\u{FB1D}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFC}'
             | '\u{1F000}'..='\u{1FAFF}'  // emoji and pictographs
             | '\u{FE00}'..='\u{FE0F}'    // variation selectors
             | '\u{200D}'                 // zero-width joiner inside an emoji
@@ -208,8 +214,83 @@ pub(crate) struct Shaped {
     descent: f32,
 }
 
+/// A right-to-left letter (Hebrew, Arabic and the scripts beside them).
+fn is_rtl(c: char) -> bool {
+    matches!(c, '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFC}')
+}
+
+fn is_digit(c: char) -> bool {
+    c.is_ascii_digit() || matches!(c, '\u{0660}'..='\u{0669}' | '\u{06F0}'..='\u{06F9}')
+}
+
+/// The text in the order it is drawn, left to right, as pieces each marked
+/// right-to-left or not: a simple form of the Unicode bidi rules for a
+/// left-to-right line (the app's lists are). A stretch of Arabic or Hebrew,
+/// with the spaces and marks between its words, is one right-to-left piece;
+/// a number inside it keeps its digits in order; the rest stays as written
+/// (an Arabic title then ".mp4" keeps the extension on the right).
+fn visual_pieces(text: &str) -> Vec<(String, bool)> {
+    let chars: Vec<char> = text.chars().collect();
+    // The right-to-left stretches: from a right-to-left letter to the last
+    // one before a left-to-right letter (spaces, marks and numbers between
+    // them belong to the stretch).
+    let mut rtl = vec![false; chars.len()];
+    let mut i = 0;
+    while i < chars.len() {
+        if !is_rtl(chars[i]) {
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        let mut j = i + 1;
+        while j < chars.len() {
+            let c = chars[j];
+            if is_rtl(c) {
+                end = j;
+            } else if c.is_alphabetic() {
+                break;
+            }
+            j += 1;
+        }
+        for r in rtl.iter_mut().take(end + 1).skip(i) {
+            *r = true;
+        }
+        i = end + 1;
+    }
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut k = 0;
+    while k < chars.len() {
+        let start = k;
+        let here = rtl[k];
+        while k < chars.len() && rtl[k] == here {
+            k += 1;
+        }
+        let seg = &chars[start..k];
+        if !here {
+            out.push((seg.iter().collect(), false));
+            continue;
+        }
+        // Inside a right-to-left stretch its pieces go from the right, and a
+        // number in it still reads left to right.
+        let mut sub: Vec<(String, bool)> = Vec::new();
+        let mut m = 0;
+        while m < seg.len() {
+            let digits = is_digit(seg[m]);
+            let s0 = m;
+            while m < seg.len() && is_digit(seg[m]) == digits {
+                m += 1;
+            }
+            sub.push((seg[s0..m].iter().collect(), !digits));
+        }
+        sub.reverse();
+        out.extend(sub);
+    }
+    out
+}
+
 /// Shape one run with its own font. Returns the placed glyphs and the advance.
-fn shape_piece(src: usize, text: &str, px: f32) -> Option<(Vec<Placed>, f32)> {
+/// `rtl` shapes it right to left (its glyphs come out in drawing order).
+fn shape_piece(src: usize, text: &str, px: f32, rtl: bool) -> Option<(Vec<Placed>, f32)> {
     let loaded = sources().get(src)?.get()?;
     let upem = loaded.rb.units_per_em() as f32;
     if !(upem > 0.0) {
@@ -218,6 +299,7 @@ fn shape_piece(src: usize, text: &str, px: f32) -> Option<(Vec<Placed>, f32)> {
     let scale = px / upem;
     let mut buf = rustybuzz::UnicodeBuffer::new();
     buf.push_str(text);
+    buf.set_direction(if rtl { rustybuzz::Direction::RightToLeft } else { rustybuzz::Direction::LeftToRight });
     buf.guess_segment_properties();
     let out = rustybuzz::shape(&loaded.rb, &[], buf);
     let infos = out.glyph_infos();
@@ -241,17 +323,11 @@ fn shape_piece(src: usize, text: &str, px: f32) -> Option<(Vec<Placed>, f32)> {
     Some((glyphs, pen))
 }
 
-/// Shape `text`: split it into runs by which font covers each character, shape
-/// each run with that font and lay them out one after another.
-fn shape_run(text: &str, px: f32) -> Option<Shaped> {
-    if sources().is_empty() {
-        return None;
-    }
-    let mut glyphs: Vec<Placed> = Vec::new();
-    let mut width = 0.0f32;
+/// Split `text` into runs by which font covers each character.
+fn font_runs(text: &str) -> Vec<(usize, String)> {
+    let mut runs: Vec<(usize, String)> = Vec::new();
     let mut run = String::new();
     let mut run_src: Option<usize> = None;
-
     for c in text.chars() {
         // Ignorables take their neighbours' font: they have no glyph anywhere.
         let src = if is_ignorable(c) {
@@ -260,12 +336,9 @@ fn shape_run(text: &str, px: f32) -> Option<Shaped> {
             source_for(c)
         };
         if src != run_src && !run.is_empty() {
-            let (mut g, w) = shape_piece(run_src?, &run, px)?;
-            for p in &mut g {
-                p.x += width;
+            if let Some(s) = run_src {
+                runs.push((s, std::mem::take(&mut run)));
             }
-            glyphs.append(&mut g);
-            width += w;
             run.clear();
         }
         run_src = src;
@@ -277,13 +350,35 @@ fn shape_run(text: &str, px: f32) -> Option<Shaped> {
             run.push(c);
         }
     }
-    if !run.is_empty() {
-        let (mut g, w) = shape_piece(run_src?, &run, px)?;
-        for p in &mut g {
-            p.x += width;
+    if let (Some(s), false) = (run_src, run.is_empty()) {
+        runs.push((s, run));
+    }
+    runs
+}
+
+/// Shape `text`: put it in drawing order (right-to-left stretches turned),
+/// split each piece into runs by which font covers each character, shape
+/// each run with that font and lay them out one after another.
+fn shape_run(text: &str, px: f32) -> Option<Shaped> {
+    if sources().is_empty() {
+        return None;
+    }
+    let mut glyphs: Vec<Placed> = Vec::new();
+    let mut width = 0.0f32;
+    for (piece, rtl) in visual_pieces(text) {
+        let mut runs = font_runs(&piece);
+        // Right to left, the font runs themselves go from the right.
+        if rtl {
+            runs.reverse();
         }
-        glyphs.append(&mut g);
-        width += w;
+        for (src, run) in runs {
+            let (mut g, w) = shape_piece(src, &run, px, rtl)?;
+            for p in &mut g {
+                p.x += width;
+            }
+            glyphs.append(&mut g);
+            width += w;
+        }
     }
     if glyphs.is_empty() {
         return None;
@@ -793,5 +888,32 @@ mod tests {
     #[test]
     fn width_is_positive_and_cache_is_keyed_by_size() {        assert!(shape_run("আপনার", 16.0).map(|s| s.width).unwrap_or(0.0) > 0.0);
         assert_ne!(qsize(9.0), qsize(12.0));
+    }
+}
+
+#[cfg(test)]
+mod bidi_tests {
+    use super::*;
+
+    fn pieces(t: &str) -> Vec<(String, bool)> {
+        visual_pieces(t)
+    }
+
+    #[test]
+    fn arabic_reads_right_to_left_with_numbers_and_extension_in_place() {
+        // An Arabic title, a year and an extension: the words are one
+        // right-to-left piece; the rest stays as written.
+        let v = pieces("فيلم جديد 2024.mp4");
+        assert_eq!(v, vec![("فيلم جديد".to_string(), true), (" 2024.mp4".to_string(), false)]);
+        // A number between Arabic words: the words go from the right and the
+        // number keeps its digits in order.
+        let w = pieces("فصل 12 جديد");
+        assert_eq!(
+            w,
+            vec![(" جديد".to_string(), true), ("12".to_string(), false), ("فصل ".to_string(), true)]
+        );
+        assert!(needs_shaping("ملف.zip") && !needs_shaping("movie.zip"));
+        // Latin only: one left-to-right piece, unchanged.
+        assert_eq!(pieces("movie.mp4"), vec![("movie.mp4".to_string(), false)]);
     }
 }

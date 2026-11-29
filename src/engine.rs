@@ -219,6 +219,23 @@ pub fn fmt_clock(secs: f64) -> String {
     if h > 0 { format!("{h}:{m:02}:{x:02}") } else { format!("{m}:{x:02}") }
 }
 
+/// What servers are told the app is, as IDM does: a current browser's user
+/// agent unless the user set their own. Some servers serve byte ranges only
+/// to browsers: a pixeldrain mirror answered the app's own
+/// "download_craft/x" with the whole 3.8 GB file (200) to a range request,
+/// so the file came over one connection, slowly, while a browser's got 206.
+pub const BROWSER_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
+
+pub fn effective_user_agent(set: &str) -> String {
+    let t = set.trim();
+    if t.is_empty() || t.starts_with("download_craft/") {
+        BROWSER_USER_AGENT.to_string()
+    } else {
+        t.to_string()
+    }
+}
+
 /// Per-download + global options for the engine.
 #[derive(Debug, Clone)]
 pub struct EngineOpts {
@@ -707,7 +724,7 @@ impl EngineOpts {
             }
         };
         let mut b = reqwest::Client::builder()
-            .user_agent(self.user_agent.clone())
+            .user_agent(effective_user_agent(&self.user_agent))
             .redirect(redirect)
             .tcp_nodelay(true)
             .pool_idle_timeout(std::time::Duration::from_secs(30))
@@ -818,14 +835,14 @@ impl EngineOpts {
         // doesn't care, which is why small files always worked. Derived
         // from the configured UA so the two can never disagree (a lying
         // hint pair is more suspicious than none at all).
-        if let Some(v) = chrome_major(&self.user_agent) {
+        if let Some(v) = chrome_major(&effective_user_agent(&self.user_agent)) {
             r = r
                 .header(
                     "sec-ch-ua",
                     format!("\"Chromium\";v=\"{v}\", \"Google Chrome\";v=\"{v}\", \"Not-A.Brand\";v=\"99\""),
                 )
                 .header("sec-ch-ua-mobile", "?0")
-                .header("sec-ch-ua-platform", format!("\"{}\"", client_hint_platform(&self.user_agent)));
+                .header("sec-ch-ua-platform", format!("\"{}\"", client_hint_platform(&effective_user_agent(&self.user_agent))));
         }
         // The browser's own request headers for this capture (User-Agent,
         // Accept, Accept-Language, client hints) replace the defaults above:

@@ -501,7 +501,58 @@ pub fn install_native_host(browser: &str) -> Result<String, String> {
     .map_err(|e| e.to_string())?;
     #[cfg(all(unix, not(target_os = "macos")))]
     install_flatpak_host(browser, &exe, &manifest);
+    // Chromium-based browsers not in the list (Arc, Thorium, Yandex, Opera
+    // GX, ... issue #34: "cannot connect to the main app") look in their
+    // own folder: the same file goes into each one found.
+    if browser == "chrome" {
+        if let Ok(bytes) = serde_json::to_vec_pretty(&manifest) {
+            for d in other_chromium_host_dirs() {
+                if std::fs::create_dir_all(&d).is_ok() {
+                    let _ = std::fs::write(d.join("com.download_craft.json"), &bytes);
+                }
+            }
+        }
+    }
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// Every Chromium-based browser's own folder for native hosts, found by
+/// what all of them keep: a profile folder with a "Local State" file
+/// (macOS: under Application Support, Linux: under ~/.config), apart from
+/// the browsers registered by name.
+pub fn other_chromium_host_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    let base = dirs::home_dir().map(|h| h.join("Library/Application Support"));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let base = dirs::config_dir();
+    #[cfg(windows)]
+    let base: Option<PathBuf> = None;
+    let Some(base) = base else { return Vec::new() };
+    let known: Vec<PathBuf> = HOST_BROWSERS
+        .iter()
+        .filter_map(|b| native_host_directory(b).ok())
+        .filter_map(|d| d.parent().map(Path::to_path_buf))
+        .collect();
+    let mut out = Vec::new();
+    let mut stack = vec![(base, 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if dir.join("Local State").is_file() {
+            if !known.contains(&dir) {
+                out.push(dir.join("NativeMessagingHosts"));
+            }
+            continue;
+        }
+        if depth >= 3 {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push((e.path(), depth + 1));
+            }
+        }
+    }
+    out
 }
 
 /// A browser installed as a Flatpak (Fedora's usual way to get Brave or

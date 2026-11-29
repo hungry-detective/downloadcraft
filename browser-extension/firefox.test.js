@@ -70,3 +70,15 @@ test('download bar follows fullscreen and X dismisses the associated menu',()=>{
  vm.runInContext('document.fullscreenElement=null;syncDismissControls()',context);assert.equal(button.parentNode,root);
  button.__dcClose.onclick({preventDefault(){},stopPropagation(){}});assert.equal(button.isConnected,false);assert.equal(panel.isConnected,false);
 });
+
+test('a file Firefox cannot show, opened in a page, is caught before its save window',()=>{
+ const nav=(type,mime,disp)=>({...response,url:'https://cdn.example/api/file/gT6BqypX',type,responseHeaders:[
+  ...(disp?[{name:'Content-Disposition',value:disp}]:[]),{name:'Content-Type',value:mime},{name:'Content-Length',value:'3829357510'}]});
+ // pixeldrain's mirror: "inline" with a 7z type.
+ assert.equal(R.attachmentDownload(nav('main_frame','application/x-7z-compressed','inline; filename=Pack_1-5.7z')).filename,'Pack_1-5.7z');
+ // No disposition at all: named from the address.
+ assert.equal(R.attachmentDownload(nav('main_frame','application/octet-stream',null)).filename,'gT6BqypX');
+ // What Firefox shows itself, or a page's own request, is left alone.
+ for(const [type,mime] of [['main_frame','application/pdf'],['main_frame','application/json'],['main_frame','video/mp4'],['main_frame','text/html'],['other','application/zip']])
+  assert.equal(R.attachmentDownload(nav(type,mime,null)),null,type+' '+mime);
+});

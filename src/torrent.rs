@@ -178,6 +178,29 @@ pub async fn download(url: &str, dest: &Path, shared: Arc<SharedState>, log: &st
     // files chosen there (all when none were).
     let list: Vec<(String, u64)> = meta.info.iter_file_details().map(|f| (f.filename.to_string(), f.len)).collect();
     crate::torrent_pick::save_files(log, &list);
+    // A torrent of several files asks which to download, once, as soon as
+    // its list is known (closing the window keeps them all). Saving there
+    // restarts this download with the choice.
+    if list.len() > 1 && crate::torrent_pick::picked(log).is_none() && !crate::torrent_pick::asked(log) {
+        crate::torrent_pick::mark_asked(log);
+        let single_folder = meta.info.info().length.is_some();
+        let tname = meta.info.name().map(|n| crate::engine::sanitize_filename(&n)).unwrap_or_default();
+        crate::torrent_pick::save_folder(log, &if single_folder { folder.clone() } else { folder.join(&tname) });
+        if let Some(mut child) = crate::torrent_pick::spawn_child(log) {
+            set_phase(&shared, "Choose the files to download");
+            loop {
+                if shared.cancelled.load(Ordering::SeqCst) {
+                    let _ = child.kill();
+                    return Err(anyhow!("cancelled"));
+                }
+                if !matches!(child.try_wait(), Ok(None)) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            set_phase(&shared, "Finding peers");
+        }
+    }
     let only = crate::torrent_pick::picked(log).map(|v| v.into_iter().filter(|i| *i < list.len()).collect::<Vec<_>>()).filter(|v| !v.is_empty());
     let total: u64 = match &only {
         Some(v) => v.iter().map(|i| list[*i].1).sum(),
@@ -186,6 +209,7 @@ pub async fn download(url: &str, dest: &Path, shared: Arc<SharedState>, log: &st
     // Started again (a new choice of files): the old run leaves the session.
     let _ = session.delete(meta.info_hash.into(), false).await;
     let out = if single { folder.clone() } else { folder.join(&name) };
+    crate::torrent_pick::save_folder(log, &out);
     if let Ok(mut n) = shared.resolved_name.lock() {
         *n = Some(name.clone());
     }
