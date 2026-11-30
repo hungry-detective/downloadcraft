@@ -20,11 +20,34 @@ pub fn app_id() -> &'static str {
 pub fn native_options(viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    // No waiting for the screen's refresh when a frame is shown (issue
+    // #39): on some PCs that wait hung the window for seconds ("showing the
+    // frame (graphics driver)") and made dragging lag. `frame_cap` keeps
+    // the frame rate sane instead.
+    options.vsync = false;
     #[cfg(windows)]
     if software_renderer() || framed_direct3d() {
         use_direct3d(&mut options);
     }
     options
+}
+
+/// At most ~60 frames a second for each window process (what vsync gave): called first in
+/// every window's `update`. Without vsync, a window asking for a repaint
+/// every frame would otherwise draw as fast as the GPU allows.
+pub fn frame_cap() {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    const MIN: Duration = Duration::from_micros(16_600);
+    let Ok(mut last) = LAST.lock() else { return };
+    if let Some(t) = *last {
+        let gone = t.elapsed();
+        if gone < MIN {
+            std::thread::sleep(MIN - gone);
+        }
+    }
+    *last = Some(Instant::now());
 }
 
 /// The processes whose window keeps Windows' own title bar and frame.
@@ -108,7 +131,14 @@ pub fn use_direct3d(options: &mut eframe::NativeOptions) {
             .cloned()
             .ok_or_else(|| "no Direct3D 12 adapter, not even WARP".to_string())
     }));
-    options.wgpu_options = WgpuConfiguration { wgpu_setup: WgpuSetup::CreateNew(setup), ..Default::default() };
+    // Show frames without waiting for the refresh, one frame queued at
+    // most (issue #39: presents blocked for seconds on some PCs).
+    options.wgpu_options = WgpuConfiguration {
+        wgpu_setup: WgpuSetup::CreateNew(setup),
+        present_mode: wgpu::PresentMode::AutoNoVsync,
+        desired_maximum_frame_latency: Some(1),
+        ..Default::default()
+    };
 }
 
 static GPU_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

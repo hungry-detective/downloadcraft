@@ -309,6 +309,8 @@ impl eframe::App for SetupApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+
+        crate::platform::frame_cap();
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::State(p, s) => self.set(p, s),
@@ -373,13 +375,7 @@ impl SetupApp {
             format!("{ready} of {all} ready — fix the rest with one click.")
         };
         p.stext(egui::pos2(x0, o.y + 40.0), egui::Align2::LEFT_CENTER, sub, reg(12.0), t.dim);
-        let close = egui::Rect::from_center_size(egui::pos2(full.max.x - 28.0, o.y + 24.0), egui::vec2(30.0, 30.0));
-        let cr = ui.interact(close, egui::Id::new("setup-close"), egui::Sense::click()).on_hover_text("Close");
-        if cr.hovered() {
-            p.rect_filled(close, 6.0, t.surface_lt);
-        }
-        dm_icon(&p, close.shrink(9.0), DmIcon::Close, if cr.hovered() { t.txt } else { t.dim }, 2.0);
-        if cr.clicked() {
+        if crate::dm::title_buttons(ui, full.max.x - 6.0, o.y + 24.0, &[crate::dm::WinBtn::Close], "setup") == Some(crate::dm::WinBtn::Close) {
             close_soon(&ctx);
         }
 

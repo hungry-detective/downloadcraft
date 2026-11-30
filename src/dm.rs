@@ -675,3 +675,55 @@ pub fn elide_mid(
     }
     "…".to_string()
 }
+
+/// A window button in a title bar the app draws itself.
+#[derive(Clone, Copy, PartialEq)]
+pub enum WinBtn {
+    Minimize,
+    /// Maximize, or Restore while maximized.
+    Maximize(bool),
+    Close,
+}
+
+/// Where `n` window buttons sit, ending at `right`, centred on `cy`: the
+/// main window's own size (36 × 30), the same in every window.
+pub fn title_button_rects(right: f32, cy: f32, n: usize) -> Vec<egui::Rect> {
+    const BW: f32 = 36.0;
+    let left = right - n as f32 * (BW + 1.0) + 1.0;
+    (0..n).map(|i| egui::Rect::from_min_size(egui::pos2(left + i as f32 * (BW + 1.0), cy - 15.0), egui::vec2(BW, 30.0))).collect()
+}
+
+/// One window button, drawn as the main window draws its own: a 16 px icon,
+/// a soft hover, and red under Close.
+pub fn draw_title_button(p: &egui::Painter, r: egui::Rect, btn: WinBtn, hovered: bool) {
+    let close = btn == WinBtn::Close;
+    if hovered {
+        p.rect_filled(r, 4.0, if close { pl().error } else { pl().surface_lt });
+    }
+    let icon = match btn {
+        WinBtn::Minimize => DmIcon::Minimize,
+        WinBtn::Maximize(false) => DmIcon::Maximize,
+        WinBtn::Maximize(true) => DmIcon::Restore,
+        WinBtn::Close => DmIcon::Close,
+    };
+    let col = if hovered && close { egui::Color32::WHITE } else if hovered { pl().txt } else { pl().dim };
+    dm_icon(p, egui::Rect::from_center_size(r.center(), egui::Vec2::splat(16.0)), icon, col, 1.6);
+}
+
+/// The window buttons at the right of a title bar (`right`: the bar's right
+/// edge, `cy`: its middle). Returns the one clicked.
+pub fn title_buttons(ui: &egui::Ui, right: f32, cy: f32, btns: &[WinBtn], salt: &str) -> Option<WinBtn> {
+    let p = ui.painter();
+    let mut hit = None;
+    for (r, b) in title_button_rects(right, cy, btns.len()).into_iter().zip(btns) {
+        let resp = ui.interact(r, egui::Id::new(("win-btn", salt, r.min.x as i32)), egui::Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        draw_title_button(p, r, *b, resp.hovered());
+        if resp.clicked() {
+            hit = Some(*b);
+        }
+    }
+    hit
+}

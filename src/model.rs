@@ -203,6 +203,12 @@ pub struct DownloadItem {
     pub selected: bool,
     #[serde(default)]
     pub referer: String,
+    /// The web page the file came from (a reel's or a film's own address),
+    /// kept apart from `referer`, which can be only a site's root or a
+    /// player's address. Used to show where it came from and to find a new
+    /// link when this one dies.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub page_url: String,
     #[serde(default)]
     pub cookie: String,
     /// Origin / Authorization / x-* headers the browser player sent with the
@@ -461,6 +467,17 @@ pub fn base64_encode(data: &[u8]) -> String {
 }
 
 impl DownloadItem {
+    /// The page this file came from: the saved page, else the referer when
+    /// it is a page (not a file address).
+    pub fn page(&self) -> String {
+        let p = self.page_url.trim();
+        if p.starts_with("http://") || p.starts_with("https://") {
+            return p.to_string();
+        }
+        let r = self.referer.trim();
+        if r.starts_with("http://") || r.starts_with("https://") { r.to_string() } else { String::new() }
+    }
+
     pub fn new(id: u64, url: String, filename: String, save_dir: String, connections: usize) -> Self {
         let filename = fit_name_to_folder(&save_dir, &filename);
         Self {
@@ -477,6 +494,7 @@ impl DownloadItem {
             connections: connections.clamp(1, 32),
             selected: false,
             referer: String::new(),
+            page_url: String::new(),
             cookie: String::new(),
             extra_headers: std::collections::BTreeMap::new(),
             username: String::new(),

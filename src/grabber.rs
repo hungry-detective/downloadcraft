@@ -1,7 +1,15 @@
 //! Site grabber (P3.1): collect downloadable file links from a gallery/page.
 //!
-//! Clean-room single-page + same-host depth-1 crawl. All parsing is pure and
-//! fixture-tested; only `grab_site` touches the network.
+//! Two sources, used together:
+//! - the browser: when the page is open there, the extension reads it as
+//!   the user sees it (signed in, after its scripts ran, lazy pictures
+//!   scrolled in), so sites such as Google Photos work;
+//! - the app's own crawl of the page (and same-site pages linked from it).
+//!
+//! Every file is typed (video, picture, music, document, archive, program),
+//! icons, logos and tiny pictures are left out, and size variants of one
+//! picture collapse into one. Parsing is pure and fixture-tested; only
+//! `grab_site` and `browser_links` touch the network.
 
 use crate::engine::EngineOpts;
 use crate::model::is_download_url;
@@ -10,10 +18,91 @@ pub const MAX_PAGES_DEFAULT: usize = 15;
 pub const MAX_LINKS_DEFAULT: usize = 200;
 
 /// One discovered file link.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GrabLink {
     pub url: String,
     pub name: String,
+    /// "video", "image", "audio", "document", "archive", "program" or "other".
+    pub kind: String,
+    /// A short fact to show: a picture's size ("1920×1080").
+    pub note: String,
+    /// The page it was found on (sent as the referer).
+    pub page: String,
+    /// Found by the browser: the download may need the browser's session.
+    pub from_browser: bool,
+}
+
+/// The kinds, in the order the grabber's filter shows them.
+pub const KINDS: &[(&str, &str)] = &[
+    ("video", "Videos"),
+    ("image", "Pictures"),
+    ("audio", "Music"),
+    ("document", "Documents"),
+    ("archive", "Archives"),
+    ("program", "Programs"),
+];
+
+const KIND_EXTS: &[(&str, &[&str])] = &[
+    ("video", &["mp4", "webm", "mkv", "mov", "avi", "m4v", "wmv", "flv", "mpg", "mpeg", "3gp", "ts", "m3u8"]),
+    ("image", &["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "tif", "tiff", "heic", "heif", "jfif"]),
+    ("audio", &["mp3", "m4a", "flac", "ogg", "opus", "wav", "aac", "wma"]),
+    ("document", &["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "epub", "mobi", "txt", "csv", "rtf"]),
+    ("archive", &["zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "iso", "img"]),
+    ("program", &["exe", "msi", "apk", "dmg", "pkg", "deb", "rpm", "appimage", "jar"]),
+];
+
+/// The kind a file extension belongs to ("" when none).
+pub fn kind_of_ext(ext: &str) -> &'static str {
+    let e = ext.to_ascii_lowercase();
+    KIND_EXTS
+        .iter()
+        .find(|(_, list)| list.contains(&e.as_str()))
+        .map(|(k, _)| *k)
+        .unwrap_or("")
+}
+
+/// Every extension the grabber looks for, plus the user's own.
+pub fn all_exts(extra: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = KIND_EXTS.iter().flat_map(|(_, l)| l.iter().map(|e| e.to_string())).collect();
+    for e in extra {
+        if !v.contains(e) {
+            v.push(e.clone());
+        }
+    }
+    v
+}
+
+/// Icons, logos, avatars, tracking pixels and page furniture: not what
+/// people grab.
+pub fn is_junk(url: &str) -> bool {
+    let low = url.to_ascii_lowercase();
+    let path = low.split(['?', '#']).next().unwrap_or(&low);
+    let name = path.rsplit('/').next().unwrap_or(path);
+    const WORDS: &[&str] = &[
+        "favicon", "icon", "logo", "sprite", "avatar", "emoji", "badge", "spinner", "loader",
+        "pixel", "spacer", "blank.", "1x1", "placeholder", "button", "banner-ad", "tracking",
+    ];
+    WORDS.iter().any(|w| name.contains(w))
+        || path.contains("/emoji/")
+        || path.contains("/icons/")
+        || path.contains("/static/images/")
+        || path.ends_with(".svg")
+        || path.ends_with(".ico")
+}
+
+/// One key for size variants of one picture (Google's "=w300-h200",
+/// "?width=", "_thumb" tails), so the grab lists it once.
+pub fn same_file_key(url: &str) -> String {
+    let low = url.to_ascii_lowercase();
+    if low.contains("googleusercontent.com/") || low.contains("ggpht.com/") {
+        return low.split('=').next().unwrap_or(&low).to_string();
+    }
+    low.split('#').next().unwrap_or(&low).to_string()
+}
+
+/// The file's kind from its address, or "" when it does not say.
+pub fn kind_of_url(url: &str) -> &'static str {
+    kind_of_ext(&path_ext(url))
 }
 
 /// Built-in extension presets (comma lists, matched case-insensitively).
@@ -98,7 +187,7 @@ pub fn extract_file_links(html: &str, base_url: &str, exts: &[String]) -> Vec<Gr
     }
     let wanted = |url: &str| {
         let e = path_ext(url);
-        !e.is_empty() && exts.iter().any(|w| *w == e)
+        !e.is_empty() && exts.iter().any(|w| *w == e) && !is_junk(url)
     };
     let mut out: Vec<GrabLink> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -110,14 +199,19 @@ pub fn extract_file_links(html: &str, base_url: &str, exts: &[String]) -> Vec<Gr
         if url.len() > 2000 {
             return;
         }
-        out.push(GrabLink { name: file_name_of(&url), url });
+        let kind = match kind_of_url(&url) {
+            "" => "other",
+            k => k,
+        }
+        .to_string();
+        out.push(GrabLink { name: file_name_of(&url), kind, page: base_url.to_string(), url, ..Default::default() });
     };
     // Tag attributes: href/src in document order.
     let mut rest = html;
     loop {
         // next href="..." or src="..." (double or single quotes)
         let mut best: Option<(usize, usize, usize)> = None; // (match pos, value_start, value_end)
-        for pat in ["href=\"", "href='", "src=\"", "src='"] {
+        for pat in ["href=\"", "href='", "src=\"", "src='", "srcset=\"", "data-src=\"", "data-original=\"", "data-full=\"", "poster=\""] {
             if let Some(p) = rest.find(pat) {
                 let q = pat.chars().last().unwrap();
                 let start = p + pat.len();
@@ -130,6 +224,12 @@ pub fn extract_file_links(html: &str, base_url: &str, exts: &[String]) -> Vec<Gr
         }
         let Some((_, vs, end)) = best else { break };
         let val = rest[vs..end].to_string();
+        // A srcset lists sizes: the last is the largest.
+        let val = if val.contains(", ") || val.contains(" 2x") || val.trim_end().ends_with('w') {
+            val.rsplit(',').next().unwrap_or(&val).split_whitespace().next().unwrap_or("").to_string()
+        } else {
+            val
+        };
         if let Some(abs) = abs_url(base_url, &val) {
             push(abs, &mut out, &mut seen);
         }
@@ -230,6 +330,123 @@ async fn fetch_html(
     Some(String::from_utf8_lossy(&body).into_owned())
 }
 
+/// Ask the browser for the files on `page` (when it is open there): the
+/// extension reads the page as the user sees it and answers through the
+/// page-fetch channel. None: no browser answered (not running, page not
+/// open, or no extension), so the app's own crawl stands alone.
+/// What the browser said about a page.
+pub enum BrowserAnswer {
+    Files(Vec<GrabLink>),
+    /// The browser and extension are there, the page is not open.
+    NotOpen,
+    /// No answer (no browser running with the extension) or another error.
+    Nothing,
+}
+
+pub async fn browser_links(page: &str) -> BrowserAnswer {
+    match ask_browser(page).await {
+        Ok(v) => BrowserAnswer::Files(v),
+        Err(e) if e.contains("not open") => BrowserAnswer::NotOpen,
+        Err(_) => BrowserAnswer::Nothing,
+    }
+}
+
+async fn ask_browser(page: &str) -> Result<Vec<GrabLink>, String> {
+    let dir = crate::native_host::page_fetch_dir().ok_or("no folder")?;
+    tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = format!(
+        "grab-{:x}-{:x}-{}",
+        std::process::id(),
+        chrono::Local::now().timestamp_millis(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    let req = dir.join(format!("{id}.req.json"));
+    let part = dir.join(format!("{id}.part"));
+    let res = dir.join(format!("{id}.res"));
+    let errf = dir.join(format!("{id}.err"));
+    let notopen = dir.join(format!("{id}.notopen"));
+    tokio::fs::write(&req, serde_json::json!({ "url": page, "page": page, "mode": "links" }).to_string()).await.map_err(|e| e.to_string())?;
+    let cleanup = || {
+        for f in [&req, &part, &res, &errf, &notopen] {
+            let _ = std::fs::remove_file(f);
+        }
+    };
+    let mut notopen_at: Option<std::time::Instant> = None;
+    // The browser helper looks every 0.7 s; the page then scrolls a few
+    // seconds to bring lazy pictures in.
+    let start = std::time::Instant::now();
+    let mut last_len = 0u64;
+    let mut last_move = std::time::Instant::now();
+    loop {
+        if res.exists() {
+            break;
+        }
+        if errf.exists() {
+            let why = std::fs::read_to_string(&errf).unwrap_or_default();
+            cleanup();
+            return Err(why);
+        }
+        // One browser does not have the page: give the others 5 s.
+        if notopen.exists() && std::fs::metadata(&part).map_or(true, |m| m.len() == 0) {
+            let at = *notopen_at.get_or_insert_with(std::time::Instant::now);
+            if at.elapsed() > std::time::Duration::from_secs(5) {
+                cleanup();
+                return Err("the page is not open in the browser".into());
+            }
+        }
+        let len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        if len != last_len {
+            last_len = len;
+            last_move = std::time::Instant::now();
+        }
+        let waited = if len > 0 { last_move.elapsed() } else { start.elapsed() };
+        if waited > std::time::Duration::from_secs(if len > 0 { 15 } else { 25 }) {
+            cleanup();
+            return Err("no answer".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let body = std::fs::read_to_string(&res).ok();
+    cleanup();
+    let v: serde_json::Value = serde_json::from_str(&body.unwrap_or_default()).map_err(|e| e.to_string())?;
+    let page_url = v.get("page").and_then(|p| p.as_str()).unwrap_or(page).to_string();
+    let items = v.get("files").and_then(|f| f.as_array()).ok_or("no files")?;
+    Ok(browser_files(items, &page_url))
+}
+
+/// The browser's answer as grab links: typed, junk left out.
+fn browser_files(items: &[serde_json::Value], page: &str) -> Vec<GrabLink> {
+    let mut out = Vec::new();
+    for it in items {
+        let url = it.get("url").and_then(|u| u.as_str()).unwrap_or("").to_string();
+        if !is_download_url(&url) || url.len() > 4000 || is_junk(&url) {
+            continue;
+        }
+        let hint = it.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+        let kind = match kind_of_url(&url) {
+            "" if KINDS.iter().any(|(k, _)| *k == hint) => hint.to_string(),
+            "" => continue,
+            k => k.to_string(),
+        };
+        let name = it
+            .get("name")
+            .and_then(|n| n.as_str())
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty() && n.len() < 200 && !n.contains('/'))
+            .unwrap_or_else(|| {
+                let n = file_name_of(&url);
+                if n.contains('=') || n.len() > 80 { String::new() } else { n }
+            });
+        let note = match (it.get("w").and_then(|w| w.as_u64()), it.get("h").and_then(|h| h.as_u64())) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => format!("{w}\u{d7}{h}"),
+            _ => String::new(),
+        };
+        out.push(GrabLink { url, name, kind, note, page: page.to_string(), from_browser: true });
+    }
+    out
+}
+
 /// The folder part of a URL ("https://h/a/b/page.html" -> "https://h/a/b/").
 fn folder_of(url: &str) -> String {
     let base = url.split(['?', '#']).next().unwrap_or(url);
@@ -251,9 +468,47 @@ pub async fn grab_site(
     stay_under: bool,
     max_pages: usize,
 ) -> Result<Vec<GrabLink>, String> {
-    let first = fetch_html(client, opts, start_url)
-        .await
-        .ok_or_else(|| "could not fetch that page (network or not HTML)".to_string())?;
+    // The browser and the app's own crawl at once; the browser's list
+    // (what the user sees) first.
+    let (browser, crawl) = tokio::join!(browser_links(start_url), crawl_site(client, opts, start_url, exts, depth, stay_under, max_pages));
+    let mut all = match browser {
+        BrowserAnswer::Files(v) => v,
+        // The browser is there but the page is not open: open it there
+        // (signed in, as the user sees it), give it time to load, ask again.
+        BrowserAnswer::NotOpen => {
+            crate::platform::open_url(start_url);
+            tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+            match browser_links(start_url).await {
+                BrowserAnswer::Files(v) => v,
+                _ => Vec::new(),
+            }
+        }
+        BrowserAnswer::Nothing => Vec::new(),
+    };
+    let from_browser = !all.is_empty();
+    match crawl {
+        Ok(mut more) => all.append(&mut more),
+        Err(e) if !from_browser => return Err(e),
+        Err(_) => {}
+    }
+    let mut seen = std::collections::HashSet::new();
+    all.retain(|l| seen.insert(same_file_key(&l.url)));
+    all.truncate(MAX_LINKS_DEFAULT * 10);
+    Ok(all)
+}
+
+async fn crawl_site(
+    client: &reqwest::Client,
+    opts: &EngineOpts,
+    start_url: &str,
+    exts: &[String],
+    depth: usize,
+    stay_under: bool,
+    max_pages: usize,
+) -> Result<Vec<GrabLink>, String> {
+    let first = fetch_html(client, opts, start_url).await.ok_or_else(|| {
+        "Could not read that page. Pages that need a sign-in are read through your browser: keep Chrome, Edge or Firefox open with the Download Craft extension, then try again.".to_string()
+    })?;
     let mut all = extract_file_links(&first, start_url, exts);
     let folder = folder_of(start_url);
     let allowed = |p: &str| !stay_under || p.starts_with(&folder);
@@ -326,6 +581,39 @@ mod tests {
         assert_eq!(uniq.len(), urls.len());
         assert!(!urls.iter().any(|u| u.contains(".mp3")));
         assert!(!urls.iter().any(|u| u.contains("gallery")));
+    }
+
+    #[test]
+    fn types_and_junk() {
+        assert_eq!(kind_of_url("https://x.example/a/b.MKV?x=1"), "video");
+        assert_eq!(kind_of_url("https://x.example/a/setup.exe"), "program");
+        assert!(is_junk("https://x.example/img/site-logo.png"));
+        assert!(is_junk("https://x.example/favicon.ico"));
+        assert!(!is_junk("https://x.example/photos/beach.jpg"));
+        assert_eq!(
+            same_file_key("https://lh3.googleusercontent.com/pw/ABC=w300-h200-no"),
+            same_file_key("https://lh3.googleusercontent.com/pw/ABC=d")
+        );
+        let page = r#"<img srcset="/s.jpg 300w, /big.jpg 1200w"><img data-src="/lazy.png">"#;
+        let links = extract_file_links(page, "https://x.example/p", &all_exts(&[]));
+        let urls: Vec<&str> = links.iter().map(|l| l.url.as_str()).collect();
+        assert!(urls.contains(&"https://x.example/big.jpg"), "{urls:?}");
+        assert!(urls.contains(&"https://x.example/lazy.png"));
+        assert!(links.iter().all(|l| l.kind == "image"));
+    }
+
+    #[test]
+    fn browser_answer_is_typed() {
+        let v: serde_json::Value = serde_json::json!([
+            {"url": "https://lh3.googleusercontent.com/pw/ABC=d", "kind": "image", "w": 4000, "h": 3000, "name": "Beach"},
+            {"url": "https://x.example/logo.png", "kind": "image"},
+            {"url": "https://x.example/page", "kind": "page"}
+        ]);
+        let got = browser_files(v.as_array().unwrap(), "https://photos.google.com/");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].kind, "image");
+        assert_eq!(got[0].note, "4000\u{d7}3000");
+        assert!(got[0].from_browser);
     }
 
     #[test]

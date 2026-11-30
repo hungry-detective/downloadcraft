@@ -266,6 +266,8 @@ impl eframe::App for SubsApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+
+        crate::platform::frame_cap();
         if self.done {
             return;
         }
@@ -315,22 +317,13 @@ impl SubsApp {
             if ui.interact(at(0.0, 0.0, SW - 80.0, 39.0), egui::Id::new("subs-head"), egui::Sense::click_and_drag()).drag_started() {
                 crate::platform::start_drag(&ctx);
             }
-            for (x, icon, id) in [(SW - 49.0, DmIcon::Minimize, "min"), (SW - 21.0, DmIcon::Close, "close")] {
-                let r = egui::Rect::from_center_size(egui::pos2(o.x + x, o.y + 20.0), egui::Vec2::splat(12.0));
-                let b = ui.interact(r.expand(6.0), egui::Id::new(("subs-ctl", id)), egui::Sense::click());
-                if b.hovered() {
-                    p.rect_filled(r.expand(4.0), DM_RAD, pl().dm_hover2);
-                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            match title_buttons(ui, o.x + SW - 4.0, o.y + 20.0, &[WinBtn::Minimize, WinBtn::Close], "subs") {
+                Some(WinBtn::Minimize) => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                Some(WinBtn::Close) => {
+                    self.close(&ctx);
+                    return;
                 }
-                dm_icon(&p, r, icon, pl().dm_dim, 2.0);
-                if b.clicked() {
-                    if id == "min" {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                    } else {
-                        self.close(&ctx);
-                        return;
-                    }
-                }
+                _ => {}
             }
         }
 

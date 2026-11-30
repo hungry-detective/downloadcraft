@@ -5,6 +5,33 @@
 use super::*;
 
 impl CraftApp {
+    /// Which finished downloads' files are gone from where they were saved
+    /// (moved or deleted): looked at every 5 s on a thread of its own.
+    pub(crate) fn check_missing_files(&mut self) {
+        if let Some(rx) = &self.missing_rx {
+            if let Ok(set) = rx.try_recv() {
+                self.missing = set;
+                self.missing_rx = None;
+            }
+        }
+        if self.missing_rx.is_some() || self.missing_at.elapsed() < std::time::Duration::from_secs(5) {
+            return;
+        }
+        self.missing_at = std::time::Instant::now();
+        let rows: Vec<(u64, std::path::PathBuf)> = self
+            .downloads
+            .iter()
+            .filter(|d| matches!(d.status, Status::Completed) && !self.tasks.contains_key(&d.id))
+            .map(|d| (d.id, d.dest_path()))
+            .collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.missing_rx = Some(rx);
+        std::thread::spawn(move || {
+            let gone = rows.into_iter().filter(|(_, p)| !p.exists()).map(|(id, _)| id).collect();
+            let _ = tx.send(gone);
+        });
+    }
+
     /// Tray menu: act on what was clicked, and keep its list of running
     /// downloads (and the tooltip's speed) current, checked twice a second.
     #[cfg(windows)]
@@ -394,7 +421,7 @@ impl CraftApp {
                         }
                         if !repaired && !d.prefetch {
                             crate::platform::play_event("failed");
-                            notify_failed(id, &d.filename, &reason, &d.referer);
+                            notify_failed(id, &d.filename, &reason, &d.page());
                         } else {
                             repaired_here = true;
                         }
@@ -816,6 +843,7 @@ impl CraftApp {
         }
         write_keep(&keep);
         let url = item.url;
+        self.add_page = item.page_url.clone().filter(|p| p.starts_with("http")).unwrap_or_default();
         let referer = item
             .referer
             .or_else(|| item.page_url)

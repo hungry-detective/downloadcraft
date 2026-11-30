@@ -1,4 +1,96 @@
-# Download Craft 0.11.22
+# Download Craft 0.11.23
+
+## What's new
+
+- **A stronger Site Grabber.** Paste a page and press Find files. When the
+  page needs a sign-in or loads as you scroll (Google Photos, galleries,
+  Instagram), the grabber reads it through your browser: as you see it,
+  signed in, scrolling a few screens to bring in more pictures and then
+  back. It opens the page in your browser first if it is not open. Google
+  Photos pictures come as the original files. Every file is typed (Videos,
+  Pictures, Music, Documents, Archives, Programs, with counts), icons,
+  logos, avatars and tiny pictures are left out, and size copies of one
+  picture show once. Tick the ones you want and press Download selected.
+  The old choices (other file types, linked pages, saved pages) are under
+  More options.
+- **Downloads remember the page they came from.** A reel or a film playing
+  in another site's player kept only the site (or the player) as its
+  referer; the page itself is now kept too. The file window shows it as
+  "From page", and a link that expires is refreshed from that page.
+- **A simpler file window.** A finished download shows where it is saved
+  (with Move), its address, the page it came from, Open folder and Open;
+  the note, referer, checksum and login are under More details. Open and
+  Open folder close the window.
+- **Settings:** Save sits beside Close and is blue; Find a setting finds
+  short and partial words ("te", "fol"), one letter off ("connction"),
+  other words for a setting ("dark" finds Theme), and words in hints and
+  choices; more room between text and buttons (AI assistants, Proxy).
+- **Right-click in text boxes:** Cut, Copy, Paste, Delete and Select all,
+  and selected text shows clearly.
+- **Pick how your progress bars move.** Settings → Progress bar has 27
+  styles, each previewed live: racing stripes, a light sweep, IDM-style
+  parts, a speed graph, waves and bubbles, and characters that travel with
+  your download (a rocket, a train, a battery charging, a truck, a paper
+  plane, a fish, a satellite, a snail that turns into a rabbit when it is
+  fast…). A click applies it at once; right-click a progress bar to get
+  there.
+- **Drop Basket** is in the Tools menu, takes links dragged from a web
+  page, and lists only what is still to download.
+- **Moved or deleted files show as "Missing"** in the list, with "Find the
+  file…" to point the download at where it went.
+- Every window's minimize, maximize and close buttons are the main
+  window's size.
+- **Browser extension 0.11.40:** reads pages for the Site Grabber.
+
+## Fixes
+
+- **The window froze for seconds, drew with glitches, or lagged when
+  dragged** on some PCs (#39), with OpenGL and Direct3D alike. Each frame
+  waited for the screen's refresh before it was shown, and on some
+  graphics drivers that wait stalled. Frames are now shown without waiting
+  (at most 60 a second, as before). Checked on Windows 11 with the
+  Windows 10 window code forced on; please tell us how it behaves on
+  Windows 10.
+- **The menu bar** now switches menus when you point at another one while
+  a menu is open, as in other Windows programs (#39).
+- The Pause and Resume icons in the progress window line up with their
+  words.
+- A browser without the page no longer ends a request another browser
+  could answer (two browsers with the extension open at once).
+
+## Install
+
+**Windows 10/11.** Run `DownloadCraft-0.11.23-windows-x64-setup.exe` (installs
+for your user, no administrator rights), or extract
+`DownloadCraft-0.11.23-windows-x64-portable.zip` and run `download_craft.exe`.
+Already installed: About → Check again.
+
+**macOS 12+.** Unzip `DownloadCraft-0.11.23-macos-Universal.zip` and move
+`Download Craft.app` into Applications. This build is not notarized: right-click
+→ Open the first time.
+
+**Linux (x86-64, glibc 2.28+).** Ubuntu/Debian/Mint: install
+`downloadcraft_0.11.23_amd64.deb`; Fedora: install
+`downloadcraft-0.11.23-1.x86_64.rpm`; other distributions can use
+`DownloadCraft-0.11.23-x86_64.AppImage`.
+
+**Browser extensions.** Firefox: install
+[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
+or load `DownloadCraft-Firefox-0.11.40.xpi` from
+`about:debugging#/runtime/this-firefox`. Edge: install
+[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
+Chrome and Brave: extract `DownloadCraft-Chrome-0.11.40.zip` and load the
+extracted folder in `chrome://extensions`. With the app running, the
+extension updates itself.
+
+**Server (NAS, home server).** `docker run -d -p 8765:8765 -p 6881:6881 -v dc-data:/data
+-v /path/to/downloads:/downloads ghcr.io/hungry-detective/downloadcraft:0.11.23`, then
+`docker logs` for the address and pairing code. Or run `download_craft --server`.
+
+Settings and queued downloads carry over between versions. Settings → Plugins
+provides yt-dlp, FFmpeg and the JavaScript runtime when needed.
+
+# Earlier: Download Craft 0.11.22
 
 ## What's new
 
@@ -74,37 +166,6 @@
 - The command line can download a torrent while the app runs; the macOS
   icon is sharp in the Dock.
 
-## Install
-
-**Windows 10/11.** Run `DownloadCraft-0.11.22-windows-x64-setup.exe` (installs
-for your user, no administrator rights), or extract
-`DownloadCraft-0.11.22-windows-x64-portable.zip` and run `download_craft.exe`.
-Already installed: About → Check again.
-
-**macOS 12+.** Unzip `DownloadCraft-0.11.22-macos-Universal.zip` and move
-`Download Craft.app` into Applications. This build is not notarized: right-click
-→ Open the first time.
-
-**Linux (x86-64, glibc 2.28+).** Ubuntu/Debian/Mint: install
-`downloadcraft_0.11.22_amd64.deb`; Fedora: install
-`downloadcraft-0.11.22-1.x86_64.rpm`; other distributions can use
-`DownloadCraft-0.11.22-x86_64.AppImage`.
-
-**Browser extensions.** Firefox: install
-[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
-or load `DownloadCraft-Firefox-0.11.39.xpi` from
-`about:debugging#/runtime/this-firefox`. Edge: install
-[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
-Chrome and Brave: extract `DownloadCraft-Chrome-0.11.39.zip` and load the
-extracted folder in `chrome://extensions`. With the app running, the
-extension updates itself.
-
-**Server (NAS, home server).** `docker run -d -p 8765:8765 -p 6881:6881 -v dc-data:/data
--v /path/to/downloads:/downloads ghcr.io/hungry-detective/downloadcraft:0.11.22`, then
-`docker logs` for the address and pairing code. Or run `download_craft --server`.
-
-Settings and queued downloads carry over between versions. Settings → Plugins
-provides yt-dlp, FFmpeg and the JavaScript runtime when needed.
 
 # Earlier: Download Craft 0.11.20
 

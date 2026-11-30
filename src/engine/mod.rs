@@ -1572,9 +1572,10 @@ async fn page_fetch_file(url: &str, page: &str, dest: &PathBuf, shared: &Arc<Sha
     let part = dir.join(format!("{id}.part"));
     let res = dir.join(format!("{id}.res"));
     let errf = dir.join(format!("{id}.err"));
+    let notopen = dir.join(format!("{id}.notopen"));
     tokio::fs::write(&req, serde_json::json!({ "url": url, "page": page }).to_string()).await?;
     let cleanup = || {
-        for f in [&req, &part, &res, &errf] {
+        for f in [&req, &part, &res, &errf, &notopen] {
             let _ = std::fs::remove_file(f);
         }
     };
@@ -1594,6 +1595,11 @@ async fn page_fetch_file(url: &str, page: &str, dest: &PathBuf, shared: &Arc<Sha
             let why = std::fs::read_to_string(&errf).unwrap_or_default();
             cleanup();
             return Err(anyhow!("the browser could not fetch it either: {why}"));
+        }
+        // A browser without the page said so; another may have it.
+        if !started && notopen.exists() && last_move.elapsed() > std::time::Duration::from_secs(5) {
+            cleanup();
+            return Err(anyhow!("the page is not open in the browser any more"));
         }
         let len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
         if len != last_len {

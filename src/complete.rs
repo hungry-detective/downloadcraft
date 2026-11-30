@@ -42,8 +42,6 @@ const HDR_CY: f32 = 16.0;
 const MARK_X: f32 = 13.0;
 const MARK_S: f32 = 14.0;
 const TITLE_X: f32 = 33.0;
-const CTLS_X: [f32; 3] = [387.0, 411.0, 435.0];
-const CTL_S: f32 = 12.0;
 
 /// Content gutter and right edge (padding 16 inside the 1px border).
 const PAD_X: f32 = 16.0;
@@ -276,36 +274,10 @@ impl CompleteApp {
         {
             crate::platform::start_drag(&ctx);
         }
-        // Minimise, the concept's maximise box (nothing to maximise on a
-        // fixed-size dialog, so it is drawn but inert) and Close.
-        for (i, cx, icon, id, tip) in [
-            (0usize, CTLS_X[0], DmIcon::Minimize, "cw-min", "Minimise"),
-            (1, CTLS_X[1], DmIcon::Maximize, "cw-max", ""),
-            (2, CTLS_X[2], DmIcon::Close, "cw-close", "Close"),
-        ] {
-            let r = egui::Rect::from_center_size(
-                egui::pos2(o.x + cx, o.y + HDR_CY),
-                egui::Vec2::splat(CTL_S),
-            );
-            let b = ui.interact(r.expand(5.0), egui::Id::new(id), egui::Sense::click());
-            let b = if tip.is_empty() {
-                b
-            } else {
-                b.on_hover_text(tip)
-            };
-            let live = i != 1;
-            if b.hovered() && live {
-                p.rect_filled(r.expand(5.0), 3.0, pl().cg_hover);
-                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            dm_icon(p, r, icon, if b.hovered() && live { pl().cg_txt } else { pl().cg_ctl }, 2.0);
-            if b.clicked() && live {
-                if i == 0 {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                } else {
-                    close_soon(ctx);
-                }
-            }
+        match title_buttons(ui, o.x + CW - 4.0, o.y + HDR_CY, &[WinBtn::Minimize, WinBtn::Close], "complete") {
+            Some(WinBtn::Minimize) => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+            Some(WinBtn::Close) => close_soon(&ctx),
+            _ => {}
         }
     }
 }
@@ -443,6 +415,8 @@ impl eframe::App for CompleteApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+
+        crate::platform::frame_cap();
         if let Some(text) = crate::i18n::take_font_text() {
             crate::fonts::ensure_text(ctx, &text);
         }

@@ -303,6 +303,8 @@ pub(crate) enum RowAct {
     /// A torrent's "Choose files" window.
     TorrentFiles,
     TorrentMissing,
+    /// A finished file that was moved: point the row at its new place.
+    LocateFile,
 }
 
 struct ZipPick {
@@ -462,6 +464,12 @@ pub struct CraftApp {
     startup_maintenance_rx: std::sync::mpsc::Receiver<Vec<String>>,
     theme: String,
     theme_applied: String,
+    /// Finished downloads whose file is no longer where it was saved
+    /// (moved or deleted): shown as "Missing". Looked at every 5 s, off
+    /// the window's thread.
+    missing: std::collections::HashSet<u64>,
+    missing_rx: Option<std::sync::mpsc::Receiver<std::collections::HashSet<u64>>>,
+    missing_at: std::time::Instant,
     /// The theme the Theme menu is pointing at, shown live until the
     /// pointer leaves it.
     theme_preview: Option<String>,
@@ -532,6 +540,10 @@ pub struct CraftApp {
     grab_project_name: String,
     grab_busy: bool,
     grab_results: Vec<crate::grabber::GrabLink>,
+    /// Which results are ticked (same order as `grab_results`).
+    grab_sel: Vec<bool>,
+    /// The grabber's extra options (other types, linked pages, projects).
+    grab_more: bool,
     grab_notice: String,
     grab_rx: Option<std::sync::mpsc::Receiver<Result<Vec<crate::grabber::GrabLink>, String>>>,
     // ---- P3: folder rules + rename templates ----
@@ -613,6 +625,8 @@ pub struct CraftApp {
     add_headers: std::collections::BTreeMap<String, String>,
     /// The browser's side of the capture being confirmed (see BrowserContext).
     add_browser: Option<crate::model::BrowserContext>,
+    /// The page of the capture in the Add dialog.
+    add_page: String,
     /// Mirrors typed into the Add box ("url | mirror | mirror").
     add_mirrors: Vec<String>,
     /// Details dialog "Start at" text while it is being typed, per row id:
@@ -628,6 +642,9 @@ pub struct CraftApp {
     captured_media: HashMap<String, (u64, bool)>,
     // Details-dialog checksum staging (validated live; see Details tab).
     det_sum: String,
+    /// Details of a finished file: the extra fields (note, referer,
+    /// checksum, login) shown.
+    det_more: bool,
     det_for: Option<u64>,
     // Autofocus request for the Add dialog URL field.
     add_focus_req: bool,
@@ -755,6 +772,9 @@ impl CraftApp {
             startup_maintenance_rx,
             theme: "dark".to_string(),
             theme_applied: String::new(),
+            missing: std::collections::HashSet::new(),
+            missing_rx: None,
+            missing_at: std::time::Instant::now() - std::time::Duration::from_secs(60),
             theme_preview: None,
             sel_anchor: None,
             sel_anchor_cursor: None,
@@ -790,7 +810,7 @@ impl CraftApp {
             show_grabber: false,
             grab_url: String::new(),
             grab_preset: 0,
-            grab_exts: crate::grabber::preset_exts("Mixed"),
+            grab_exts: String::new(),
             grab_depth: false,
             grab_levels: 1,
             grab_stay: true,
@@ -798,6 +818,8 @@ impl CraftApp {
             grab_project_name: String::new(),
             grab_busy: false,
             grab_results: Vec::new(),
+            grab_sel: Vec::new(),
+            grab_more: false,
             grab_notice: String::new(),
             grab_rx: None,
             folder_rules: crate::model::default_folder_rules(),
@@ -849,6 +871,7 @@ impl CraftApp {
             add_cookie: String::new(),
             add_headers: std::collections::BTreeMap::new(),
             add_browser: None,
+            add_page: String::new(),
             add_mirrors: Vec::new(),
             det_start_draft: (u64::MAX, String::new()),
             add_user: String::new(),
@@ -856,6 +879,7 @@ impl CraftApp {
             add_quality: String::new(),
             captured_media: HashMap::new(),
             det_sum: String::new(),
+            det_more: false,
             det_for: None,
             add_focus_req: false,
             add_recent_open: false,
@@ -1748,6 +1772,7 @@ const DATE_W: f32 = 104.0;
 
 impl eframe::App for CraftApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        crate::platform::frame_cap();
         // The graphics device is gone (issue #20): this window can never
         // draw again, so save the queue and start a fresh copy of the app,
         // which opens a new device. Downloads resume from their saved parts.
@@ -2014,6 +2039,7 @@ impl eframe::App for CraftApp {
         // this loop measures the speed and writes progress.json, so the
         // progress windows (watched while the main window is minimized)
         // moved only every 2 s, and the speed once a second at best.
+        self.check_missing_files();
         let tick_ms = if !self.tasks.is_empty() {
             100
         } else if hidden {
@@ -2208,6 +2234,12 @@ impl eframe::App for CraftApp {
                         egui::vec2(gsz.x + 12.0, 24.0),
                     );
                     let hov = self.man.hover(&r);
+                    // With a menu open, pointing at another menu opens that
+                    // one, as in every Windows menu bar (issue #39).
+                    if hov && self.drop_menu.is_some_and(|d| d < 5 && d != m as u8) {
+                        self.drop_menu = Some(m as u8);
+                        ctx.request_repaint();
+                    }
                     let open = self.drop_menu == Some(m as u8);
                     if hov || open {
                         p.rect_filled(r, 5.0, pl().surface_lt);
@@ -3350,6 +3382,10 @@ impl eframe::App for CraftApp {
                                                     egui::Color32::from_rgb(0xf5, 0x9e, 0x0b),
                                                 );
                                             }
+                                            Status::Completed if self.missing.contains(&id) => {
+                                                // Moved or deleted since it finished.
+                                                status_dot_at(&p, crect, crate::i18n::t("Missing"), egui::Color32::from_rgb(0xf5, 0x9e, 0x0b));
+                                            }
                                             Status::Completed => {
                                                 status_dot_at(&p, crect, crate::i18n::t("Finished"), pl().done);
                                             }
@@ -3388,7 +3424,7 @@ impl eframe::App for CraftApp {
             match install_native_host(&which) {
                 Ok(manifest) => {
                     self.push_log(format!("Native host installed for {which}."));
-                    self.browser_msg = format!("Installed {which} host ✓ ({manifest})");
+                    self.browser_msg = format!("Installed {which} host ({manifest})");
                 }
                 Err(e) => self.browser_msg = format!("Install failed: {e}"),
             }
@@ -3633,8 +3669,13 @@ impl eframe::App for CraftApp {
                 self.grab_busy = false;
                 match r {
                     Ok(links) => {
+                        self.grab_sel = vec![true; links.len()];
+                        self.grab_notice = if links.is_empty() {
+                            "No files found on that page. If it needs a sign-in or loads as you scroll, open it in your browser and try again.".to_string()
+                        } else {
+                            String::new()
+                        };
                         self.grab_results = links;
-                        self.grab_notice.clear();
                     }
                     Err(e) => self.grab_notice = e,
                 }
@@ -3660,96 +3701,103 @@ impl eframe::App for CraftApp {
                 .show(ctx, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     let full = ui.available_width();
-                    ui.label(egui::RichText::new("Find every file a web page links to, then queue the ones you want.").size(11.5).color(pl().dim));
+                    ui.label(egui::RichText::new("Finds the files on a web page: videos, pictures, music, documents. Pages that need a sign-in or load as you scroll (Google Photos, Instagram) work when they are open in your browser.").size(11.5).color(pl().dim));
                     ui.add_space(6.0);
-                    // Page
-                    msection(ui, "PAGE");
-                    let r = mfield(ui, "grab_url", &mut self.grab_url, "https://example.com/gallery", full);
-                    self.hits.push((HitKind::Field("grab_url"), r));
-                    ui.add_space(6.0);
-                    // File types: one chip per preset, the list it fills in
-                    // stays editable below.
-                    msection(ui, "FILE TYPES");
-                    const PRESETS: &[&str] = &["Mixed", "Video", "Audio", "Images", "Documents", "Archives"];
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                        for (i, name) in PRESETS.iter().enumerate() {
-                            let r = mchip(ui, &self.man, name, self.grab_preset == i);
-                            self.hits.push((HitKind::Btn(ButtonId::GrabPresetPick(i as u8)), r));
-                        }
-                    });
-                    let r = mfield(ui, "grab_exts", &mut self.grab_exts, "mp4, zip, pdf…", full);
-                    self.hits.push((HitKind::Field("grab_exts"), r));
-                    ui.add_space(6.0);
-                    // How far to look
-                    msection(ui, "LINKED PAGES");
-                    let r = mcheck(ui, &self.man, "Also look in pages it links to (same site)", self.grab_depth);
-                    self.hits.push((HitKind::Check(CheckId::GrabDepth), r));
-                    if self.grab_depth {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.add_space(26.0);
-                            ui.label(egui::RichText::new("Levels deep").size(12.0).color(pl().txt));
-                            let r = mbutton(ui, &self.man, "−", 28.0, 26.0, false);
-                            self.hits.push((HitKind::Btn(ButtonId::GrabLevelsDown), r));
-                            ui.label(egui::RichText::new(self.grab_levels.to_string()).size(12.5).strong().color(pl().txt));
-                            let r = mbutton(ui, &self.man, "+", 28.0, 26.0, false);
-                            self.hits.push((HitKind::Btn(ButtonId::GrabLevelsUp), r));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.add_space(26.0);
-                            let r = mcheck(ui, &self.man, "Stay inside the start page's folder", self.grab_stay);
-                            self.hits.push((HitKind::Check(CheckId::GrabStay), r));
-                        });
-                    }
-                    ui.add_space(6.0);
-                    // Saved projects
-                    msection(ui, "PROJECTS");
+                    // The page and the one button.
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let mut load: Option<crate::model::GrabProject> = None;
-                        let mut delete: Option<usize> = None;
-                        egui::ComboBox::from_id_salt("grab_projects")
-                            .width(150.0)
-                            .selected_text(if self.grab_projects.is_empty() { "No saved projects" } else { "Open a project…" })
-                            .show_ui(ui, |ui| {
-                                for (i, p) in self.grab_projects.iter().enumerate() {
-                                    ui.horizontal(|ui| {
-                                        if ui.selectable_label(false, &p.name).on_hover_text(&p.url).clicked() {
-                                            load = Some(p.clone());
-                                        }
-                                        if ui.small_button("✕").on_hover_text("Delete this project").clicked() {
-                                            delete = Some(i);
-                                        }
-                                    });
-                                }
-                            });
-                        let name_w = (ui.available_width() - 120.0).max(100.0);
-                        let r = mfield(ui, "grab_project_name", &mut self.grab_project_name, "Project name", name_w);
-                        self.hits.push((HitKind::Field("grab_project_name"), r));
-                        let r = mbutton(ui, &self.man, "Save project", 110.0, 32.0, false);
-                        self.hits.push((HitKind::Btn(ButtonId::GrabSave), r));
-                        if let Some(p) = load {
-                            self.grab_url = p.url;
-                            self.grab_exts = p.exts;
-                            self.grab_depth = p.follow;
-                            self.grab_levels = p.levels.clamp(1, 5);
-                            self.grab_stay = p.stay;
-                            self.grab_project_name = p.name.clone();
-                            self.grab_notice = format!("Loaded \"{}\" - press Find links to run it again.", p.name);
-                        }
-                        if let Some(i) = delete {
-                            self.grab_projects.remove(i);
-                            crate::model::save_grab_projects(&self.grab_projects);
+                        let fw = (full - 118.0).max(120.0);
+                        let r = mfield(ui, "grab_url", &mut self.grab_url, "https://example.com/gallery", fw);
+                        self.hits.push((HitKind::Field("grab_url"), r));
+                        let r = mbutton(ui, &self.man, if self.grab_busy { "Looking…" } else { "Find files" }, 110.0, 34.0, self.grab_results.is_empty());
+                        if !self.grab_busy {
+                            self.hits.push((HitKind::Btn(ButtonId::GrabStart), r));
                         }
                     });
+                    // Extra options, closed by default.
+                    let r = mcheck(ui, &self.man, "More options", self.grab_more);
+                    self.hits.push((HitKind::Btn(ButtonId::GrabMore), r));
+                    if self.grab_more {
+                        egui::Frame::new()
+                            .fill(pl().surface)
+                            .stroke(egui::Stroke::new(1.0_f32, pl().card_bd))
+                            .corner_radius(8.0)
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                let inner = ui.available_width();
+                                msection(ui, "OTHER FILE TYPES");
+                                let r = mfield(ui, "grab_exts", &mut self.grab_exts, "e.g. srt, torrent (the usual types are always found)", inner);
+                                self.hits.push((HitKind::Field("grab_exts"), r));
+                                ui.add_space(2.0);
+                                let r = mcheck(ui, &self.man, "Also look in pages it links to (same site)", self.grab_depth);
+                                self.hits.push((HitKind::Check(CheckId::GrabDepth), r));
+                                if self.grab_depth {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.add_space(26.0);
+                                        ui.label(egui::RichText::new("Levels deep").size(12.0).color(pl().txt));
+                                        let r = mbutton(ui, &self.man, "−", 28.0, 26.0, false);
+                                        self.hits.push((HitKind::Btn(ButtonId::GrabLevelsDown), r));
+                                        ui.label(egui::RichText::new(self.grab_levels.to_string()).size(12.5).strong().color(pl().txt));
+                                        let r = mbutton(ui, &self.man, "+", 28.0, 26.0, false);
+                                        self.hits.push((HitKind::Btn(ButtonId::GrabLevelsUp), r));
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(26.0);
+                                        let r = mcheck(ui, &self.man, "Stay inside the start page's folder", self.grab_stay);
+                                        self.hits.push((HitKind::Check(CheckId::GrabStay), r));
+                                    });
+                                }
+                                ui.add_space(2.0);
+                                msection(ui, "SAVED PAGES");
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let mut load: Option<crate::model::GrabProject> = None;
+                                    let mut delete: Option<usize> = None;
+                                    egui::ComboBox::from_id_salt("grab_projects")
+                                        .width(150.0)
+                                        .selected_text(if self.grab_projects.is_empty() { "None saved" } else { "Open a saved page…" })
+                                        .show_ui(ui, |ui| {
+                                            for (i, p) in self.grab_projects.iter().enumerate() {
+                                                ui.horizontal(|ui| {
+                                                    if ui.selectable_label(false, &p.name).on_hover_text(&p.url).clicked() {
+                                                        load = Some(p.clone());
+                                                    }
+                                                    if ui.small_button("✕").on_hover_text("Delete this one").clicked() {
+                                                        delete = Some(i);
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    let name_w = (ui.available_width() - 90.0).max(100.0);
+                                    let r = mfield(ui, "grab_project_name", &mut self.grab_project_name, "Name", name_w);
+                                    self.hits.push((HitKind::Field("grab_project_name"), r));
+                                    let r = mbutton(ui, &self.man, "Save", 80.0, 32.0, false);
+                                    self.hits.push((HitKind::Btn(ButtonId::GrabSave), r));
+                                    if let Some(p) = load {
+                                        self.grab_url = p.url;
+                                        self.grab_exts = p.exts;
+                                        self.grab_depth = p.follow;
+                                        self.grab_levels = p.levels.clamp(1, 5);
+                                        self.grab_stay = p.stay;
+                                        self.grab_project_name = p.name.clone();
+                                        self.grab_notice = format!("Loaded \"{}\" - press Find files.", p.name);
+                                    }
+                                    if let Some(i) = delete {
+                                        self.grab_projects.remove(i);
+                                        crate::model::save_grab_projects(&self.grab_projects);
+                                    }
+                                });
+                            });
+                    }
                     if !self.grab_notice.is_empty() {
-                        ui.add_space(4.0);
+                        ui.add_space(2.0);
                         ui.label(egui::RichText::new(&self.grab_notice).size(11.5).color(pl().notice));
                     }
-                    // Results: a card with the count and the names.
+                    // Results: type filter with counts, a tick list.
                     if self.grab_busy || !self.grab_results.is_empty() {
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         egui::Frame::new()
                             .fill(pl().surface)
                             .stroke(egui::Stroke::new(1.0_f32, pl().card_bd))
@@ -3760,34 +3808,62 @@ impl eframe::App for CraftApp {
                                 if self.grab_busy {
                                     ui.horizontal(|ui| {
                                         ui.spinner();
-                                        ui.label(egui::RichText::new("Looking for links…").size(12.0).color(pl().txt));
+                                        ui.label(egui::RichText::new("Reading the page (and your browser's copy, if it is open there)…").size(12.0).color(pl().txt));
                                     });
-                                } else {
-                                    let n = self.grab_results.len();
-                                    ui.label(egui::RichText::new(format!("{n} file link{} found", if n == 1 { "" } else { "s" })).size(12.0).strong().color(pl().txt));
-                                    ui.add_space(2.0);
-                                    egui::ScrollArea::vertical().max_height(170.0).show(ui, |ui| {
-                                        ui.spacing_mut().item_spacing.y = 3.0;
-                                        for l in self.grab_results.iter().take(60) {
-                                            ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new(MI_LINK).font(crate::fonts::icon(13.0)).color(pl().dim));
-                                                ui.label(egui::RichText::new(&l.name).size(11.5).color(pl().txt)).on_hover_text(&l.url);
-                                            });
-                                        }
-                                        if n > 60 {
-                                            ui.label(egui::RichText::new(format!("…and {} more", n - 60)).size(11.0).color(pl().dim));
-                                        }
-                                    });
+                                    return;
                                 }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                    let total = self.grab_results.len();
+                                    let r = mchip(ui, &self.man, &format!("All  {total}"), self.grab_preset == 0);
+                                    self.hits.push((HitKind::Btn(ButtonId::GrabPresetPick(0)), r));
+                                    for (k, (key, label)) in crate::grabber::KINDS.iter().enumerate() {
+                                        let n = self.grab_results.iter().filter(|l| l.kind == *key).count();
+                                        if n == 0 {
+                                            continue;
+                                        }
+                                        let r = mchip(ui, &self.man, &format!("{label}  {n}"), self.grab_preset == k + 1);
+                                        self.hits.push((HitKind::Btn(ButtonId::GrabPresetPick(k as u8 + 1)), r));
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                let shown = self.grab_shown();
+                                let on = shown.iter().filter(|&&i| self.grab_sel.get(i).copied().unwrap_or(false)).count();
+                                let r = mcheck(ui, &self.man, &format!("Select all   ({on} of {} ticked)", shown.len()), on == shown.len() && on > 0);
+                                self.hits.push((HitKind::Btn(ButtonId::GrabAll), r));
+                                let mut seen_kind: std::collections::HashMap<&str, usize> = Default::default();
+                                egui::ScrollArea::vertical().max_height(230.0).show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    let clip = ui.clip_rect();
+                                    for &i in shown.iter().take(800) {
+                                        let l = &self.grab_results[i];
+                                        let nth = {
+                                            let e = seen_kind.entry(l.kind.as_str()).or_insert(0);
+                                            *e += 1;
+                                            *e
+                                        };
+                                        let kind_word = crate::grabber::KINDS.iter().find(|k| k.0 == l.kind).map_or("File", |k| k.1.trim_end_matches('s'));
+                                        let name = if l.name.is_empty() { format!("{kind_word} {nth}") } else { l.name.clone() };
+                                        let host = url::Url::parse(&l.url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
+                                        let tail = if l.note.is_empty() { host } else { format!("{}  ·  {host}", l.note) };
+                                        let r = mcheck(ui, &self.man, &format!("{name}     {tail}"), self.grab_sel.get(i).copied().unwrap_or(false));
+                                        if clip.intersects(r) {
+                                            self.hits.push((HitKind::Btn(ButtonId::GrabRow(i as u16)), r.intersect(clip)));
+                                        }
+                                    }
+                                    if shown.len() > 800 {
+                                        ui.label(egui::RichText::new(format!("…and {} more (all are downloaded with Select all)", shown.len() - 800)).size(11.0).color(pl().dim));
+                                    }
+                                });
                             });
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let r = mbutton(ui, &self.man, "Find links", 110.0, 34.0, self.grab_results.is_empty());
-                        self.hits.push((HitKind::Btn(ButtonId::GrabStart), r));
-                        if !self.grab_results.is_empty() {
-                            let r = mbutton(ui, &self.man, &format!("Queue all ({})", self.grab_results.len()), 140.0, 34.0, true);
+                        if !self.grab_results.is_empty() && !self.grab_busy {
+                            let shown = self.grab_shown();
+                            let on = shown.iter().filter(|&&i| self.grab_sel.get(i).copied().unwrap_or(false)).count();
+                            let r = mbutton(ui, &self.man, &format!("Download selected ({on})"), 190.0, 34.0, true);
                             self.hits.push((HitKind::Btn(ButtonId::GrabQueue), r));
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4159,7 +4235,12 @@ impl eframe::App for CraftApp {
                     if self.det_for != Some(did) {
                         self.det_for = Some(did);
                         self.det_sum = item.checksum_sha256.clone();
+                        self.det_more = false;
                     }
+                    // A finished file shows only what people use: where it
+                    // is (Move), its address, the page it came from, Open
+                    // and Open folder. "More details" shows the rest.
+                    let more = !finished || self.det_more;
                     let mut desc = item.description.clone();
                     let mut user = item.username.clone();
                     let mut pass = item.password.clone();
@@ -4435,7 +4516,7 @@ impl eframe::App for CraftApp {
                                     };
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 10.0;
-                                        dp_lbl(ui, "Save to");
+                                        dp_lbl(ui, if finished { "Saved in" } else { "Save to" });
                                         if finished {
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -4462,11 +4543,16 @@ impl eframe::App for CraftApp {
                                         let r = dp_icon(ui, &self.man, MI_COPY);
                                         self.hits.push((HitKind::Btn(ButtonId::DCopyAddr), r));
                                     });
-                                    ui.add_space(5.0);
-                                    dp_rule_soft(ui, soft);
-                                    ui.add_space(5.0);
+                                    if more {
+                                        ui.add_space(5.0);
+                                        dp_rule_soft(ui, soft);
+                                        ui.add_space(5.0);
+                                    } else {
+                                        ui.add_space(4.0);
+                                    }
 
                                     // ---- Description (live note) ----
+                                    if more {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 10.0;
                                         dp_lbl(ui, "Description");
@@ -4475,10 +4561,12 @@ impl eframe::App for CraftApp {
                                         self.hits.push((HitKind::Field("det_desc"), r));
                                     });
                                     ui.add_space(4.0);
+                                    }
 
                                     // ---- Start at + clock (Queue v2: start
                                     // this row no earlier than HH:MM; blank =
                                     // as soon as a slot is free) ----
+                                    if !finished {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 10.0;
                                         dp_lbl(ui, "Start at");
@@ -4508,10 +4596,23 @@ impl eframe::App for CraftApp {
                                         );
                                     }
                                     ui.add_space(4.0);
+                                    }
 
                                     // ---- Web page + Referer ----
-                                    let web = page_url_of(&item.referer);
-                                    if !web.is_empty() {
+                                    let web = page_url_of(&item.page());
+                                    if finished && !web.is_empty() {
+                                        // One row like Address: the page it
+                                        // came from, copy beside it.
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 10.0;
+                                            dp_lbl(ui, "From page");
+                                            let text_w = (ui.available_width() - 30.0).max(40.0);
+                                            dp_value(ui, &web, pl().primary, 9.5, text_w);
+                                            let r = dp_icon(ui, &self.man, MI_COPY);
+                                            self.hits.push((HitKind::Btn(ButtonId::DCopyPage), r));
+                                        });
+                                        ui.add_space(4.0);
+                                    } else if !web.is_empty() {
                                         dp_value(
                                             ui,
                                             "The web page from which this file was obtained:",
@@ -4529,6 +4630,7 @@ impl eframe::App for CraftApp {
                                         });
                                         ui.add_space(7.0);
                                     }
+                                    if more {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 10.0;
                                         dp_lbl(ui, "Referer");
@@ -4545,9 +4647,10 @@ impl eframe::App for CraftApp {
                                         self.hits.push((HitKind::Field("det_ref"), r));
                                     });
                                     ui.add_space(4.0);
+                                    }
 
                                     // ---- Integrity + Verify ----
-                                    if finished || !item.checksum_sha256.trim().is_empty() {
+                                    if more && (finished || !item.checksum_sha256.trim().is_empty()) {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 10.0;
                                             dp_lbl(ui, "Integrity");
@@ -4603,6 +4706,7 @@ impl eframe::App for CraftApp {
                                         ui.add_space(4.0);
                                     }
 
+                                    if more {
                                     dp_rule_soft(ui, soft);
                                     ui.add_space(5.0);
 
@@ -4645,6 +4749,7 @@ impl eframe::App for CraftApp {
                                             },
                                         );
                                     });
+                                    }
                                 });
 
                             // ---- bottom bar (mock `.bottom-bar`) ----
@@ -4664,6 +4769,28 @@ impl eframe::App for CraftApp {
                                     bottom: 10,
                                 })
                                 .show(ui, |ui| {
+                                    if finished {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let r = dp_button(
+                                            ui,
+                                            &self.man,
+                                            if self.det_more { "Less" } else { "More details" },
+                                            false,
+                                        );
+                                        self.hits.push((HitKind::Btn(ButtonId::DMore), r));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                let r = dp_button(ui, &self.man, "Open", true);
+                                                self.hits.push((HitKind::Btn(ButtonId::DOpen), r));
+                                                let r = dp_button(ui, &self.man, "Open folder", false);
+                                                self.hits.push((HitKind::Btn(ButtonId::DOpenFolder), r));
+                                            },
+                                        );
+                                    });
+                                    } else {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 8.0;
                                         if active || paused {
@@ -4690,6 +4817,7 @@ impl eframe::App for CraftApp {
                                             },
                                         );
                                     });
+                                    }
                                 });
                         });
 

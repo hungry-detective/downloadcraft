@@ -140,6 +140,19 @@ fn send_cmd(action: &str) {
     }
 }
 
+/// Open the Drop Basket (Tools → Drop Basket): a process of its own.
+pub fn spawn_basket() {
+    let Ok(exe) = crate::platform::launch_path() else { return };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--basket");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0000_0008);
+    }
+    let _ = cmd.spawn();
+}
+
 fn launch_main() {
     let Ok(exe) = crate::platform::launch_path() else {
         return;
@@ -203,14 +216,8 @@ fn frame_and_title(ui: &mut egui::Ui, title: &str, w: f32) -> (egui::Pos2, bool)
     if ui.interact(egui::Rect::from_min_size(o, egui::vec2(w - 50.0, 39.0)), egui::Id::new("small-head"), egui::Sense::click_and_drag()).drag_started() {
         crate::platform::start_drag(&ctx);
     }
-    let r = egui::Rect::from_center_size(o + egui::vec2(w - 21.0, 20.0), egui::Vec2::splat(12.0));
-    let b = ui.interact(r.expand(6.0), egui::Id::new("small-close"), egui::Sense::click());
-    if b.hovered() {
-        p.rect_filled(r.expand(4.0), DM_RAD, pl().dm_hover2);
-        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    dm_icon(&p, r, DmIcon::Close, pl().dm_dim, 2.0);
-    (o, b.clicked())
+    let closed = title_buttons(ui, o.x + w - 4.0, o.y + 20.0, &[WinBtn::Close], "small") == Some(WinBtn::Close);
+    (o, closed)
 }
 
 /// A button in the app's style: filled in the accent (`primary`) or flat.
@@ -253,6 +260,8 @@ struct BasketApp {
     url: String,
     notice: String,
     centered: bool,
+    /// The window takes links dragged from a browser (src/linkdrop.rs).
+    drop_ready: bool,
     items: Vec<DownloadItem>,
     last: std::time::Instant,
 }
@@ -264,6 +273,33 @@ impl BasketApp {
     }
 
     fn ingest_drops(&mut self, ctx: &egui::Context) {
+        // Links dragged from a browser, and files (src/linkdrop.rs).
+        if let Some(d) = crate::linkdrop::take() {
+            let mut n = 0;
+            let mut msgs = Vec::new();
+            let mut links = d.links;
+            for p in &d.files {
+                if !p.is_dir() {
+                    links.extend(urls_from_dropped(p));
+                }
+            }
+            for u in links {
+                let r = queue_one(&u);
+                if r == "queued" {
+                    n += 1;
+                } else if msgs.len() < 2 {
+                    msgs.push(r.to_string());
+                }
+            }
+            self.notice = if n > 0 {
+                format!("Queued {n} link{}.", if n == 1 { "" } else { "s" })
+            } else if msgs.is_empty() {
+                "Nothing to download in what was dropped.".to_string()
+            } else {
+                msgs.join("; ")
+            };
+            self.refresh();
+        }
         let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -314,10 +350,12 @@ impl BasketApp {
 
 /// Entry point for `--basket`.
 pub fn run_basket() -> eframe::Result<()> {
+    let Some(_slot) = crate::model::claim_window("basket") else { return Ok(()) };
     let mut app = BasketApp {
         url: String::new(),
-        notice: "Paste a link, or drop .txt / .url files here.".to_string(),
+        notice: "Paste a link, or drag links or .txt / .url files here.".to_string(),
         centered: false,
+        drop_ready: false,
         items: Vec::new(),
         last: std::time::Instant::now() - std::time::Duration::from_secs(10),
     };
@@ -342,10 +380,15 @@ impl eframe::App for BasketApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+
+        crate::platform::frame_cap();
         use crate::app::pl;
         use crate::dm::*;
         use crate::shaped::ShapeText;
         center_on_first(ctx, &mut self.centered, BW, BH);
+        if self.centered && !self.drop_ready {
+            self.drop_ready = crate::linkdrop::accept();
+        }
         self.ingest_drops(ctx);
         if self.last.elapsed() >= std::time::Duration::from_secs(2) {
             self.refresh();
@@ -355,7 +398,10 @@ impl eframe::App for BasketApp {
             close_now(ctx);
             return;
         }
-        let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty()) || crate::linkdrop::hovering();
+        if crate::linkdrop::hovering() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
             let (o, closed) = frame_and_title(ui, "Drop Basket", BW);
             if closed {
@@ -382,15 +428,25 @@ impl eframe::App for BasketApp {
                 6.0,
                 4.0,
             ));
-            p.stext(drop.center() - egui::vec2(0.0, 8.0), egui::Align2::CENTER_CENTER, "Drop .txt or .url files here", semi(12.0), if hovering_files { DM_ACC() } else { pl().dm_txt });
-            p.stext(drop.center() + egui::vec2(0.0, 12.0), egui::Align2::CENTER_CENTER, "every link in them is queued", reg(10.5), pl().dm_dim);
+            p.stext(drop.center() - egui::vec2(0.0, 8.0), egui::Align2::CENTER_CENTER, if hovering_files { "Drop to download" } else { "Drag links here" }, semi(12.0), if hovering_files { DM_ACC() } else { pl().dm_txt });
+            p.stext(drop.center() + egui::vec2(0.0, 12.0), egui::Align2::CENTER_CENTER, "from a web page, or .txt / .url files of links", reg(10.5), pl().dm_dim);
             // ---- the queue, newest first ----
             let ly = 200.0;
-            p.stext(o + egui::vec2(DM_X, ly + 8.0), egui::Align2::LEFT_CENTER, format!("{} in the queue", self.items.len()), reg(11.0), pl().dm_lbl);
+            // Only what is still to do: finished downloads are in the app.
+            let open: Vec<&DownloadItem> = self.items.iter().rev().filter(|d| !matches!(d.status, crate::model::Status::Completed)).collect();
+            let head = match open.len() {
+                0 => "Nothing waiting".to_string(),
+                1 => "1 download waiting or running".to_string(),
+                n => format!("{n} downloads waiting or running"),
+            };
+            p.stext(o + egui::vec2(DM_X, ly + 8.0), egui::Align2::LEFT_CENTER, head, reg(11.0), pl().dm_lbl);
             let list = at(DM_X, ly + 22.0, wi, BH - ly - 22.0 - 16.0);
             dm_box(&p, list);
+            if open.is_empty() {
+                p.stext(list.center(), egui::Align2::CENTER_CENTER, "Links you add here start downloading in the app.", reg(11.0), pl().dm_dim);
+            }
             let mut y = list.min.y + 6.0;
-            for d in self.items.iter().rev().take(10) {
+            for d in open.into_iter().take(10) {
                 if y + 26.0 > list.max.y {
                     break;
                 }
@@ -498,6 +554,8 @@ impl eframe::App for MiniApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+
+        crate::platform::frame_cap();
         use crate::app::pl;
         use crate::dm::*;
         use crate::shaped::ShapeText;

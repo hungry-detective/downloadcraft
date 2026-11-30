@@ -136,6 +136,7 @@ impl CraftApp {
             30 => crate::history::spawn(),
             31 => crate::subs::spawn(),
             32 => crate::hf::spawn(""),
+            33 => crate::basket::spawn_basket(),
             25 => crate::setup::spawn(false),
             11 => self.import_list(),
             12 => self.export_list(),
@@ -218,6 +219,7 @@ impl CraftApp {
                 ("Download history".into(), 30),
                 ("YouTube subscriptions".into(), 31),
                 ("Hugging Face model…".into(), 32),
+                ("Drop Basket".into(), 33),
                 ("Settings".into(), 9),
             ],
             3 => vec![
@@ -309,6 +311,25 @@ impl CraftApp {
                 }
             }
             RowAct::TorrentFiles => crate::torrent_pick::spawn(id),
+            RowAct::LocateFile => {
+                let (start, name) = match self.downloads.iter().find(|d| d.id == id) {
+                    Some(d) => (d.save_dir.clone(), d.filename.clone()),
+                    None => return,
+                };
+                let mut dlg = rfd::FileDialog::new().set_title(format!("Where is {name} now?"));
+                if std::path::Path::new(&start).is_dir() {
+                    dlg = dlg.set_directory(&start);
+                }
+                if let Some(p) = dlg.pick_file() {
+                    if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
+                        d.save_dir = p.parent().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+                        d.filename = p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+                    }
+                    self.missing.remove(&id);
+                    self.save_queue();
+                    self.push_log(format!("#{id} now points at {}", p.display()));
+                }
+            }
             RowAct::TorrentMissing => {
                 self.push_log(format!("Checking #{id}'s files and downloading the missing ones."));
                 self.start(id);
@@ -360,7 +381,7 @@ impl CraftApp {
         self.refresh_dlg = Some(RefreshDlg {
             id,
             name: d.filename.clone(),
-            page: d.referer.clone(),
+            page: d.page(),
             reason,
             new_url: String::new(),
             error: None,
@@ -533,6 +554,9 @@ impl CraftApp {
         d.url = item.url.clone();
         if let Some(c) = item.cookie.filter(|c| !c.is_empty()) {
             d.cookie = c;
+        }
+        if let Some(p) = item.page_url.clone().filter(|p| p.starts_with("http")) {
+            d.page_url = p;
         }
         if let Some(r) = item.referer.or(item.page_url).filter(|r| !r.is_empty()) {
             d.referer = r;

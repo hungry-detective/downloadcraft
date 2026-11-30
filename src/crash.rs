@@ -514,6 +514,8 @@ impl eframe::App for CrashApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+
+        crate::platform::frame_cap();
         let h = self.height;
         if !self.placed {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -547,13 +549,7 @@ impl CrashApp {
             crate::platform::start_drag(&ctx);
         }
         p.stext(egui::pos2(x0 - 4.0, o.y + 22.0), egui::Align2::LEFT_CENTER, "Problem report", semi(14.0), t.txt);
-        let close = egui::Rect::from_center_size(egui::pos2(full.max.x - 27.0, o.y + 22.0), egui::vec2(30.0, 30.0));
-        let cr = ui.interact(close, egui::Id::new("crash-x"), egui::Sense::click()).on_hover_text("Close");
-        if cr.hovered() {
-            p.rect_filled(close, 7.0, t.surface_lt);
-        }
-        dm_icon(&p, close.shrink(9.0), DmIcon::Close, if cr.hovered() { t.txt } else { t.dim }, 2.0);
-        if cr.clicked() {
+        if crate::dm::title_buttons(ui, full.max.x - 6.0, o.y + 22.0, &[crate::dm::WinBtn::Close], "crash") == Some(crate::dm::WinBtn::Close) {
             close_soon(&ctx);
         }
         p.hline(full.x_range(), bar.max.y, egui::Stroke::new(1.0_f32, t.card_bd));

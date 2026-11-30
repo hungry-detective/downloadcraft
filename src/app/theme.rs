@@ -260,7 +260,8 @@ pub(crate) fn visuals_dark(p: &Palette) -> egui::Visuals {
     // Hide idle table resize lines + plain separators for a minimal look
     // (hover/drag lines still show while resizing).
     v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.bg);
-    v.selection.bg_fill = p.sel_bg;
+    // Selected text must read clearly as selected.
+    v.selection.bg_fill = p.primary.gamma_multiply(0.45);
     v.selection.stroke = egui::Stroke::new(1.0_f32, p.sel_bd);
     v.widgets.inactive.bg_fill = p.surface;
     v.widgets.hovered.bg_fill = p.surface_lt;
@@ -279,7 +280,8 @@ pub(crate) fn visuals_light(p: &Palette) -> egui::Visuals {
     v.weak_text_color = Some(p.dim);
     v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.bg);
     v.window_stroke = egui::Stroke::new(1.0_f32, p.card_bd);
-    v.selection.bg_fill = p.sel_bg;
+    // Selected text must read clearly as selected.
+    v.selection.bg_fill = p.primary.gamma_multiply(0.45);
     v.selection.stroke = egui::Stroke::new(1.0_f32, p.sel_bd);
     // On a white panel an unfilled button needs its edge drawn.
     v.widgets.inactive.bg_fill = p.surface;

@@ -279,6 +279,8 @@ impl eframe::App for PickApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+
+        crate::platform::frame_cap();
         if self.done {
             return;
         }
@@ -348,14 +350,7 @@ impl PickApp {
             if ui.interact(at(0.0, 0.0, W - 50.0, 39.0), egui::Id::new("tp-head"), egui::Sense::click_and_drag()).drag_started() {
                 crate::platform::start_drag(&ctx);
             }
-            let close_r = egui::Rect::from_center_size(egui::pos2(o.x + W - 21.0, o.y + 20.0), egui::Vec2::splat(12.0));
-            let close_b = ui.interact(close_r.expand(6.0), egui::Id::new("tp-close"), egui::Sense::click());
-            if close_b.hovered() {
-                p.rect_filled(close_r.expand(4.0), DM_RAD, pl().dm_hover2);
-                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            dm_icon(&p, close_r, DmIcon::Close, pl().dm_dim, 2.0);
-            if close_b.clicked() {
+            if title_buttons(ui, o.x + W - 4.0, o.y + 20.0, &[WinBtn::Close], "tp") == Some(WinBtn::Close) {
                 self.cancel(&ctx);
                 return;
             }

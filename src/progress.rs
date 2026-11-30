@@ -312,7 +312,6 @@ const TITLE_X: f32 = 41.0;
 /// Vertical centre of the header (and of its two window controls).
 const HDR_CY: f32 = 19.0;
 const CTL_X1: f32 = 416.0;
-const CTL_X2: f32 = 446.0;
 
 const SEG_X: f32 = 15.0;
 const SEG_Y: f32 = 44.0;
@@ -354,28 +353,6 @@ const COL_NUM_W: f32 = 24.0;
 const PEER_ADDR_W: f32 = 128.0;
 const COL_DL_X: f32 = IN_R - 170.0;
 const COL_TOT_X: f32 = IN_R - 80.0;
-
-/// A soft white highlight that fades out to both sides. Its own mesh: the
-/// shared gradient helper paints opaque colours, which turned the fading
-/// ends of this highlight into a black band.
-fn sheen(p: &egui::Painter, r: egui::Rect) {
-    let clear = egui::Color32::from_white_alpha(0);
-    let mid = egui::Color32::from_white_alpha(80);
-    let xs = [r.min.x, r.center().x, r.max.x];
-    let cols = [clear, mid, clear];
-    let mut mesh = egui::Mesh::default();
-    for (x, c) in xs.iter().zip(cols) {
-        for y in [r.min.y, r.max.y] {
-            mesh.vertices.push(egui::epaint::Vertex { pos: egui::pos2(*x, y), uv: egui::epaint::WHITE_UV, color: c });
-        }
-    }
-    // Two quads: left half (0,1,2,3) and right half (2,3,4,5).
-    for q in [0u32, 2] {
-        mesh.add_triangle(q, q + 1, q + 2);
-        mesh.add_triangle(q + 1, q + 3, q + 2);
-    }
-    p.add(egui::Shape::mesh(mesh));
-}
 
 /// Part rows the card grows to; beyond this the table scrolls.
 const MAX_PART_ROWS: usize = 6;
@@ -818,6 +795,8 @@ impl eframe::App for Host {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+
+        crate::platform::frame_cap();
         if self.ended {
             return;
         }
@@ -1031,29 +1010,10 @@ impl ProgressApp {
         {
             crate::platform::start_drag(&ctx);
         }
-        for (i, cx, icon, id, tip) in [
-            (0usize, CTL_X1, DmIcon::Minimize, "pg-min", "Minimise"),
-            (1, CTL_X2, DmIcon::Close, "pg-close", "Close"),
-        ] {
-            let r = egui::Rect::from_center_size(
-                egui::pos2(o.x + cx, o.y + HDR_CY),
-                egui::Vec2::splat(14.0),
-            );
-            let b = ui
-                .interact(r.expand(5.0), egui::Id::new(id), egui::Sense::click())
-                .on_hover_text(tip);
-            if b.hovered() {
-                p.rect_filled(r.expand(5.0), DM_RAD, pl().dm_hover2);
-                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            dm_icon(&p, r, icon, if b.hovered() { pl().dm_txt } else { pl().dm_dim }, 2.0);
-            if b.clicked() {
-                if i == 0 {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                } else {
-                    self.close_by_user(&ctx);
-                }
-            }
+        match title_buttons(ui, o.x + PG_W - 4.0, o.y + HDR_CY, &[WinBtn::Minimize, WinBtn::Close], "progress") {
+            Some(WinBtn::Minimize) => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+            Some(WinBtn::Close) => self.close_by_user(&ctx),
+            _ => {}
         }
     }
 
@@ -1698,111 +1658,31 @@ impl ProgressApp {
                     DM_ACC2(),
                 );
             }
-        } else if let Some(parts) = self
-            .part_spans(item)
-            .filter(|_| crate::model::ui_pref_bool("segmented_progress_bar", false))
-        {
-            // Optional (Settings -> Progress windows), off by default: the
-            // Part Info strip below always shows the parts. Part by part, as IDM draws it (issue #10): each connection's
-            // bytes fill its own stretch of the bar, so every part moving at
-            // once is visible, and a part that finished stands complete.
+        } else {
+            // The style chosen in Settings → Appearance → Progress bar (and
+            // by a right click on this bar). The old "part by part" switch
+            // still asks for the parts look.
+            let mut style = crate::bars::current();
+            if style == "classic" && crate::model::ui_pref_bool("segmented_progress_bar", false) {
+                style = "parts".to_string();
+            }
             let live = self.snap.live && !matches!(item.status, Status::Paused | Status::Completed | Status::Failed(_));
-            let t = ui.input(|i| i.time) as f32;
-            for (i, (x0, x1, f)) in parts.iter().enumerate() {
-                let l = track.min.x + x0 * PROG_W;
-                let r = track.min.x + x1 * PROG_W;
-                if i > 0 {
-                    p.line_segment(
-                        [egui::pos2(l, track.min.y + 1.0), egui::pos2(l, track.max.y - 1.0)],
-                        egui::Stroke::new(1.0_f32, pl().dm_trough),
-                    );
-                }
-                let w = (r - l) * f;
-                if w < 0.5 {
-                    continue;
-                }
-                let fill = egui::Rect::from_min_size(egui::pos2(l, track.min.y), egui::vec2(w, PROG_H));
-                dm_gradient_x(&p, fill, 2.0, DM_ACC(), DM_ACC2());
-                if live && *f < 1.0 {
-                    let clip = p.with_clip_rect(fill.intersect(p.clip_rect()));
-                    let step = 12.0;
-                    let off = (t * 28.0) % step;
-                    let mut x = fill.min.x - PROG_H - step + off;
-                    while x < fill.max.x {
-                        clip.add(egui::Shape::convex_polygon(
-                            vec![
-                                egui::pos2(x, fill.max.y),
-                                egui::pos2(x + step / 2.0, fill.max.y),
-                                egui::pos2(x + step / 2.0 + PROG_H, fill.min.y),
-                                egui::pos2(x + PROG_H, fill.min.y),
-                            ],
-                            egui::Color32::from_white_alpha(34),
-                            egui::Stroke::NONE,
-                        ));
-                        x += step;
-                    }
-                }
-            }
+            let parts = self.part_spans(item);
+            let hist: Vec<f64> = self.speed_hist.iter().copied().collect();
+            let best = hist.iter().cloned().fold(0.0, f64::max);
+            let speed = if best > 0.0 { (hist.last().copied().unwrap_or(0.0) / best) as f32 } else { 0.0 };
+            let ctx = crate::bars::Ctx { t: ui.input(|i| i.time) as f32, live, speed, hist: &hist, parts: parts.as_deref() };
+            crate::bars::paint(&p, track, frac, &style, &ctx);
             if live {
-                ui.ctx().request_repaint_after(Duration::from_millis(40));
-            }
-        } else if frac > 0.0 {
-            let w = (PROG_W * frac).max(PROG_H);
-            let fill = egui::Rect::from_min_size(track.min, egui::vec2(w, PROG_H));
-            let live = self.snap.live && !matches!(item.status, Status::Paused | Status::Completed | Status::Failed(_));
-            if live {
-                // Soft glow under the filled part.
-                p.rect_filled(fill.expand(2.0), PROG_H / 2.0 + 2.0, DM_ACC2().gamma_multiply(0.18));
-            }
-            dm_gradient_x(&p, fill, PROG_H / 2.0, DM_ACC(), DM_ACC2());
-            if live {
-                // Diagonal stripes that keep moving and a light sheen that
-                // sweeps across: the bar reads as busy even when the
-                // percentage creeps.
-                let t = ui.input(|i| i.time) as f32;
-                let clip = p.with_clip_rect(fill.intersect(p.clip_rect()));
-                let step = 12.0;
-                let off = (t * 28.0) % step;
-                let mut x = fill.min.x - PROG_H - step + off;
-                while x < fill.max.x {
-                    clip.add(egui::Shape::convex_polygon(
-                        vec![
-                            egui::pos2(x, fill.max.y),
-                            egui::pos2(x + step / 2.0, fill.max.y),
-                            egui::pos2(x + step / 2.0 + PROG_H, fill.min.y),
-                            egui::pos2(x + PROG_H, fill.min.y),
-                        ],
-                        egui::Color32::from_white_alpha(34),
-                        egui::Stroke::NONE,
-                    ));
-                    x += step;
-                }
-                let sw = (w * 0.35).clamp(24.0, 120.0);
-                let sx = fill.min.x - sw + ((t / 1.6).fract()) * (w + sw * 2.0);
-                sheen(&clip, egui::Rect::from_min_size(egui::pos2(sx, fill.min.y), egui::vec2(sw, PROG_H)));
-                ui.ctx().request_repaint_after(Duration::from_millis(40));
+                ui.ctx().request_repaint_after(Duration::from_millis(33));
             }
         }
-        ui.interact(
-            egui::Rect::from_min_max(
-                track.min - egui::vec2(0.0, 6.0),
-                track.max + egui::vec2(0.0, 8.0),
-            ),
-            egui::Id::new("pg-bar"),
-            egui::Sense::hover(),
-        )
-        .on_hover_text(if preparing && !self.snap.phase.is_empty() {
-            format!("{} — no data on the wire yet", self.snap.phase)
-        } else {
-            format!(
-                "{} of {} ({:.0}%)",
-                format_bytes(item.downloaded_bytes),
-                item.total_bytes
-                    .map(format_bytes)
-                    .unwrap_or_else(|| "unknown size".into()),
-                frac * 100.0
-            )
-        });
+        // Right click on the bar: choose its style (Settings, live).
+        let bar_area = egui::Rect::from_min_max(track.min - egui::vec2(0.0, crate::bars::ART_H), track.max + egui::vec2(0.0, 4.0));
+        if ui.interact(bar_area, egui::Id::new("pg-bar-style"), egui::Sense::click()).secondary_clicked() {
+            crate::settings::open_at("Progress bar");
+        }
+        // No tooltip on the bar: the same numbers are in the Info tab above it.
     }
 
     /// The bar's parts as (start, end, filled), each a fraction of the file:
@@ -1952,11 +1832,20 @@ impl ProgressApp {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             if let Some(ic) = icon {
+                // Centre the icon on the letters' height (cap height above the
+                // baseline), not on the text box, which includes the space
+                // below the line, so the icon and "Pause" sit level.
+                let g = p.layout_no_wrap((*label).to_string(), reg(12.0), col);
+                let top = r.center().y - g.size().y / 2.0;
+                // The middle of the letters as drawn (their ink, not the
+                // line box): "Pause" and "Resume" have no letters below the
+                // line, so this is the middle of the capital's height.
+                let mid = top + g.mesh_bounds.center().y;
                 dm_icon(
                     &p,
                     egui::Rect::from_center_size(
-                        egui::pos2(r.min.x + 6.0, r.center().y),
-                        egui::Vec2::splat(12.0),
+                        egui::pos2(r.min.x + 6.0, mid),
+                        egui::Vec2::splat(14.0),
                     ),
                     *ic,
                     col,

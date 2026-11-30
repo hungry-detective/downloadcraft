@@ -1212,6 +1212,7 @@ fn links_size(work: Option<egui::Rect>) -> egui::Vec2 {
 
 impl eframe::App for LinksApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        crate::platform::frame_cap();
         if let Some(at) = self.queue_pick {
             match queue_picker(ctx, "links", at, &crate::model::queue_names()) {
                 QueuePick::Picked(q) => {

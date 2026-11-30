@@ -310,6 +310,8 @@ struct ConfirmApp {
     save_base: String,
     description: String,
     referer: String,
+    /// The page the file came from (`--page`), kept with the download.
+    page_url: String,
     cookie: String,
     /// Captured request headers of this browser capture (from the inbox).
     headers: std::collections::BTreeMap<String, String>,
@@ -778,6 +780,7 @@ impl ConfirmApp {
             self.connections,
         );
         item.referer = self.referer.clone();
+        item.page_url = self.page_url.clone();
         item.cookie = self.cookie.clone();
         item.extra_headers = self.headers.clone();
         item.browser = self.browser.clone();
@@ -1013,6 +1016,7 @@ impl ConfirmApp {
             self.connections,
         );
         item.referer = self.referer.clone();
+        item.page_url = self.page_url.clone();
         item.cookie = self.cookie.clone();
         item.extra_headers = self.headers.clone();
         item.browser = self.browser.clone();
@@ -1156,6 +1160,7 @@ pub fn run() -> eframe::Result<()> {
         "--url",
         "--filename",
         "--referer",
+        "--page",
         "--cookie",
         "--mime",
         "--size",
@@ -1191,6 +1196,7 @@ pub fn run() -> eframe::Result<()> {
         crate::model::filename_from_url_with_mime(&url, Some(page_mime.as_str()))
     });
     let referer = get("--referer").unwrap_or_default();
+    let page_url = get("--page").filter(|p| p.starts_with("http")).unwrap_or_default();
     let mut cookie = get("--cookie").unwrap_or_default();
     let pair_url = get("--pair-url").filter(|s| s.starts_with("http")).unwrap_or_default();
     let pair_mime = get("--pair-mime").unwrap_or_default();
@@ -1249,6 +1255,7 @@ pub fn run() -> eframe::Result<()> {
         save_base: prefs.save_dir,
         description: String::new(),
         referer,
+        page_url,
         cookie,
         headers,
         browser,
@@ -1389,6 +1396,7 @@ impl eframe::App for ConfirmApp {
     /// Same bulletproofing as the progress window: Close can no-op, so back
     /// it with a delayed exit once the dialog is done.
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        crate::platform::frame_cap();
         if let Some(at) = self.queue_pick {
             match crate::links::queue_picker(ctx, "confirm", at, &crate::model::queue_names()) {
                 crate::links::QueuePick::Picked(q) => {
@@ -1584,40 +1592,10 @@ impl eframe::App for ConfirmApp {
             {
                 crate::platform::start_drag(&ctx);
             }
-            let ctl = |x: f32| {
-                egui::Rect::from_center_size(
-                    egui::pos2(o.x + x, o.y + 20.0),
-                    egui::Vec2::splat(12.0),
-                )
-            };
-            let (min_r, max_r, close_r) = (ctl(485.0), ctl(513.0), ctl(541.0));
-            let min_b = ui.interact(min_r, egui::Id::new("popup-min"), egui::Sense::click());
-            let max_b = ui.interact(max_r, egui::Id::new("popup-max"), egui::Sense::click());
-            let close_b = ui.interact(close_r, egui::Id::new("popup-close"), egui::Sense::click());
-            for (r, hov) in [
-                (min_r, min_b.hovered()),
-                (max_r, max_b.hovered()),
-                (close_r, close_b.hovered()),
-            ] {
-                if hov {
-                    p.rect_filled(r.expand(4.0), DM_RAD, pl().dm_hover2);
-                }
-            }
-            if min_b.hovered() || max_b.hovered() || close_b.hovered() {
-                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            dm_icon(&p, min_r, DmIcon::Minimize, pl().dm_dim, 2.0);
-            dm_icon(&p, max_r, DmIcon::Maximize, pl().dm_dim, 2.0);
-            dm_icon(&p, close_r, DmIcon::Close, pl().dm_dim, 2.0);
-            if min_b.clicked() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            }
-            if max_b.clicked() {
-                let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
-            }
-            if close_b.clicked() {
-                self.done = true;
+            match title_buttons(ui, o.x + DM_W - 4.0, o.y + 20.0, &[WinBtn::Minimize, WinBtn::Close], "confirm") {
+                Some(WinBtn::Minimize) => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                Some(WinBtn::Close) => self.done = true,
+                _ => {}
             }
             // ---- row 1: URL + clipboard (copies the captured link) ----
             let url_box = at(DM_X, DM_ROW1, DM_W_IN, DM_BOX_H);

@@ -54,17 +54,16 @@ impl CraftApp {
                 );
                 // The dialog lives in the main canvas, so minimise/restore
                 // drive the real OS window and the X closes the dialog.
-                for (cx, icon, ctl) in [
-                    (485.0f32, DmIcon::Minimize, 0u8),
-                    (513.0, DmIcon::Maximize, 1),
-                    (541.0, DmIcon::Close, 2),
-                ] {
-                    // Its own window: no maximize (a dialog of fixed size).
-                    if in_window && ctl == 1 {
-                        continue;
-                    }
-                    let r = at(cx - 8.0, 12.0, 16.0, 16.0);
-                    dm_icon_btn(&p, &self.man, r, icon, 12.0, 2.0, pl().dm_dim);
+                // The window buttons, as the main window draws them.
+                let btns: Vec<(crate::dm::WinBtn, u8)> = if in_window {
+                    vec![(crate::dm::WinBtn::Minimize, 0), (crate::dm::WinBtn::Close, 2)]
+                } else {
+                    let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+                    vec![(crate::dm::WinBtn::Minimize, 0), (crate::dm::WinBtn::Maximize(max), 1), (crate::dm::WinBtn::Close, 2)]
+                };
+                let rects = crate::dm::title_button_rects(o.x + DM_W - 4.0, o.y + 20.0, btns.len());
+                for (r, (btn, ctl)) in rects.into_iter().zip(btns) {
+                    crate::dm::draw_title_button(&p, r, btn, self.man.hover(&r));
                     if self.man.clicked(&r) {
                         match ctl {
                             0 => ui
@@ -615,6 +614,7 @@ impl CraftApp {
         self.add_cookie.clear();
         self.add_headers.clear();
         self.add_browser = None;
+        self.add_page.clear();
         self.add_user.clear();
         self.add_pass.clear();
     }
@@ -806,6 +806,7 @@ impl CraftApp {
             self.add_conns,
         );
         item.referer = self.add_referer.clone();
+        item.page_url = std::mem::take(&mut self.add_page);
         item.cookie = self.add_cookie.clone();
         // Captured headers belong to that one capture: never reuse them for
         // a later manual add.

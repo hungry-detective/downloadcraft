@@ -23,6 +23,7 @@ use egui::{Align2, Color32, FontId, Rect, Response, Sense, Stroke, StrokeKind, U
 /// single icon-font glyph (Appearance's ring) is drawn from the font as before.
 const PANES: &[(&str, &str)] = &[
     ("\u{e3dc}", "Appearance"), // filter_center_focus
+    ("\u{e9e4}", "Progress bar"), // speed
     ("Engine", "Download Engine"),
     ("Plugins", "Plugins"),
     ("Browser", "Browser Integration"),
@@ -58,7 +59,9 @@ thread_local! {
     /// code is in, and every (page, card, words) seen.
     static INDEXING: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static INDEX_CARD: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    static INDEX: std::cell::RefCell<Vec<(usize, String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// (page, card, the setting's words, the words around it: hints,
+    /// choices, buttons), searched by "Find a setting".
+    static INDEX: std::cell::RefCell<Vec<(usize, String, String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// A card a search result points at: scrolled to once, then outlined
     /// for a moment.
     static JUMP: std::cell::RefCell<Option<(String, Option<std::time::Instant>)>> = const { std::cell::RefCell::new(None) };
@@ -73,9 +76,150 @@ fn index_note(text: &str) {
     if let Some(p) = INDEXING.with(|c| c.get()) {
         let card = INDEX_CARD.with(|c| c.borrow().clone());
         if !text.trim().is_empty() {
-            INDEX.with(|i| i.borrow_mut().push((p, card, text.to_string())));
+            INDEX.with(|i| i.borrow_mut().push((p, card, text.to_string(), String::new())));
         }
     }
+}
+
+/// Note words that belong to the setting just noted (its hint, its
+/// choices, a button): found by search, shown under that setting.
+fn index_extra(text: &str) {
+    let Some(p) = INDEXING.with(|c| c.get()) else { return };
+    if text.trim().is_empty() {
+        return;
+    }
+    let card = INDEX_CARD.with(|c| c.borrow().clone());
+    INDEX.with(|i| {
+        let mut i = i.borrow_mut();
+        match i.last_mut() {
+            Some(last) if last.0 == p && last.1 == card => {
+                last.3.push(' ');
+                last.3.push_str(text);
+            }
+            _ => i.push((p, card.clone(), crate::i18n::t(&card).to_string(), text.to_string())),
+        }
+    });
+}
+
+/// Other words people type for a setting: (what they type, what the
+/// settings say).
+const FIND_ALIASES: &[(&str, &str)] = &[
+    ("dark", "theme"), ("light", "theme"), ("mode", "theme"), ("skin", "look"),
+    ("color", "colour"), ("colour", "accent"), ("dl", "download"), ("dir", "folder"),
+    ("path", "folder"), ("location", "folder"), ("save", "folder"), ("temp", "temporary"),
+    ("speed", "limit"), ("slow", "limit"), ("fast", "connections"), ("thread", "connections"),
+    ("conn", "connections"), ("parallel", "connections"), ("segment", "connections"),
+    ("ua", "user-agent"), ("agent", "user-agent"), ("yt", "youtube"), ("fb", "facebook"),
+    ("tt", "tiktok"), ("twitter", "x"), ("mp3", "audio"), ("music", "audio"),
+    ("beep", "sound"), ("noise", "sound"), ("audio", "sound"), ("boot", "start"),
+    ("startup", "start"), ("login", "start"), ("lang", "language"), ("text", "font"),
+    ("notify", "notification"), ("popup", "notification"), ("shutdown", "finishes"),
+    ("sleep", "finishes"), ("power", "finishes"), ("hibernate", "finishes"),
+    ("chrome", "browser"), ("firefox", "browser"), ("edge", "browser"), ("extension", "browser"),
+    ("addon", "browser"), ("magnet", "torrent"), ("vpn", "proxy"), ("socks", "proxy"),
+    ("bar", "progress"), ("animation", "progress"), ("style", "progress"), ("schedule", "windows"),
+    ("time", "windows"), ("night", "windows"), ("retry", "retries"), ("unzip", "extract"),
+    ("zip", "extract"), ("rar", "extract"), ("antivirus", "command"), ("scan", "command"),
+    ("category", "rules"), ("filter", "rules"), ("type", "rules"), ("ext", "rules"),
+    ("upgrade", "update"), ("version", "update"), ("ffmpeg", "plugins"), ("ytdlp", "yt-dlp"),
+    ("gpu", "draw"), ("opengl", "draw"), ("directx", "draw"), ("d3d", "draw"), ("render", "draw"),
+];
+
+/// Lower case, every non-letter/digit a space.
+fn find_norm(s: &str) -> String {
+    s.chars().map(|c| if c.is_alphanumeric() { c.to_lowercase().next().unwrap_or(c) } else { ' ' }).collect()
+}
+
+/// One letter off (changed, missing or extra).
+fn find_close(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let (n, m) = (a.len(), b.len());
+    if n.abs_diff(m) > 1 {
+        return false;
+    }
+    let (mut i, mut j, mut miss) = (0, 0, 0);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        miss += 1;
+        if miss > 1 {
+            return false;
+        }
+        if n > m {
+            i += 1;
+        } else if m > n {
+            j += 1;
+        } else {
+            i += 1;
+            j += 1;
+        }
+    }
+    miss + (n - i) + (m - j) <= 1
+}
+
+/// How well one typed word fits some words: a word starting with it beats
+/// one holding it; one letter off counts for words of 4+ letters. None:
+/// no fit.
+fn find_word_score(q: &str, hay: &str) -> Option<i32> {
+    let mut best: Option<i32> = None;
+    let mut up = |v: i32| best = Some(best.map_or(v, |b| b.max(v)));
+    for w in hay.split_whitespace() {
+        if w == q {
+            up(4);
+        } else if w.starts_with(q) {
+            up(3);
+        } else if q.chars().count() >= 2 && w.contains(q) {
+            up(2);
+        } else if q.chars().count() >= 4 {
+            let pre: String = w.chars().take(q.chars().count()).collect();
+            if find_close(q, &pre) || find_close(q, w) {
+                up(1);
+            }
+        }
+    }
+    best
+}
+
+/// A setting's score for what was typed: every typed word must fit
+/// somewhere (its words first, then its card, page, hint and choices, or
+/// another word for it). Higher is better; None leaves it out.
+fn find_score(query: &str, page: &str, card: &str, text: &str, extra: &str) -> Option<i32> {
+    let (page, card, text, extra) = (find_norm(page), find_norm(card), find_norm(text), find_norm(extra));
+    let words: Vec<&str> = query.split_whitespace().collect();
+    if words.is_empty() {
+        return None;
+    }
+    let mut total = 0;
+    for q in &words {
+        let mut best = [(&text, 10), (&card, 6), (&page, 4), (&extra, 3)]
+            .iter()
+            .filter_map(|(hay, w)| find_word_score(q, hay).map(|s| s * w))
+            .max();
+        if q.chars().count() >= 2 {
+            for (alias, to) in FIND_ALIASES {
+                if alias.starts_with(q) || (q.chars().count() >= 4 && q.starts_with(alias)) {
+                    let to = find_norm(to);
+                    let hit = [(&text, 6), (&card, 4), (&page, 3), (&extra, 2)]
+                        .iter()
+                        .filter_map(|(hay, w)| find_word_score(to.trim(), hay).map(|s| s * w))
+                        .max();
+                    if let Some(h) = hit {
+                        best = Some(best.map_or(h, |b| b.max(h)));
+                    }
+                }
+            }
+        }
+        total += best?;
+    }
+    // The whole phrase in the setting's own words: on top.
+    let phrase = find_norm(query);
+    if words.len() > 1 && text.contains(phrase.trim()) {
+        total += 40;
+    }
+    Some(total)
 }
 
 /// Draw only `titles` of a page's cards while `f` runs.
@@ -98,7 +242,7 @@ fn loose_hidden() -> bool {
 /// Rail index of the Plugins pane (the helper's status is probed when it is
 /// first shown, not at startup: asking a frozen build for its version costs
 /// about a second).
-const PANE_YTDLP: usize = 2;
+const PANE_YTDLP: usize = 3;
 
 #[derive(Debug, Clone)]
 struct Settings {
@@ -902,9 +1046,24 @@ fn pick_ffmpeg() -> Option<std::path::PathBuf> {
 
 fn install_one(browser: &str) -> String {
     match crate::app::install_native_host(browser) {
-        Ok(manifest) => format!("Installed {browser} host ✓ ({manifest})"),
+        Ok(manifest) => format!("Installed {browser} host ({manifest})"),
         Err(e) => format!("Install failed: {e}"),
     }
+}
+
+/// Open Settings at one card (`--card <title>`): scrolled to it and
+/// outlined, as a search result is. A right click on a progress bar opens
+/// "Progress bar" this way.
+pub fn open_at(card: &str) {
+    let Ok(exe) = crate::platform::launch_path() else { return };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["--settings", "--pane", "1", "--card", card]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0000_0008);
+    }
+    let _ = cmd.spawn();
 }
 
 /// Entry point for `--settings`.
@@ -918,7 +1077,12 @@ pub fn run() -> eframe::Result<()> {
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|p| *p < PANES.len())
         .unwrap_or(0);
-    let app = SettingsApp {
+    if let Some(card) = args.iter().position(|a| a == "--card").and_then(|i| args.get(i + 1)) {
+        JUMP.with(|j| *j.borrow_mut() = Some((card.clone(), None)));
+    }
+    // Screenshots and checks: every section open (DOWNLOAD_CRAFT_OPEN_ALL=1).
+    let all_open = std::env::var_os("DOWNLOAD_CRAFT_OPEN_ALL").is_some();
+    let mut app = SettingsApp {
         portable_note: None,
         pane,
         idm_page: std::env::var("DOWNLOAD_CRAFT_OPTIONS_PAGE").ok().and_then(|v| v.parse().ok()).filter(|p: &usize| *p < 9).unwrap_or(0),
@@ -966,7 +1130,14 @@ pub fn run() -> eframe::Result<()> {
         host_status: None,
         open_updates: true,
         open_version: true,
-    };
+    };    if all_open {
+        app.open_storage = true;
+        app.open_perf = true;
+        app.open_network = true;
+        app.open_complete = true;
+        app.open_windows = true;
+    }
+
     // Separate OS window (own process via `--settings`): never embedded in
     // the main GUI. 640 wide is the concept's window width.
     let mut viewport = egui::ViewportBuilder::default()
@@ -1024,30 +1195,19 @@ fn own_title_bar(ctx: &egui::Context) {
             p.hline(bar.x_range(), bar.max.y - 0.5, Stroke::new(1.0_f32, t.border));
             crate::dm::dm_mark(&p, Rect::from_center_size(egui::pos2(bar.min.x + 20.0, bar.center().y), egui::vec2(16.0, 16.0)));
             p.stext(egui::pos2(bar.min.x + 36.0, bar.center().y), Align2::LEFT_CENTER, crate::i18n::t("Download Craft Settings"), semi(12.5), t.text);
-            let btn_w = 40.0;
-            let drag_r = bar.with_max_x(bar.max.x - 3.0 * btn_w);
+            let drag_r = bar.with_max_x(bar.max.x - 3.0 * 37.0 - 4.0);
             let drag = ui.interact(drag_r, egui::Id::new("settings_drag"), Sense::click_and_drag());
             if drag.double_clicked() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
             } else if drag.drag_started() {
                 crate::platform::start_drag(ctx);
             }
-            let icons = [crate::dm::DmIcon::Minimize, if max { crate::dm::DmIcon::Restore } else { crate::dm::DmIcon::Maximize }, crate::dm::DmIcon::Close];
-            for (k, icon) in icons.into_iter().enumerate() {
-                let r = Rect::from_min_size(egui::pos2(bar.max.x - btn_w * (3 - k) as f32, bar.min.y), egui::vec2(btn_w, TITLE_H - 1.0));
-                let resp = ui.interact(r, egui::Id::new(("settings_ctl", k)), Sense::click());
-                if resp.hovered() {
-                    p.rect_filled(r, 0.0, if k == 2 { Color32::from_rgb(196, 43, 28) } else { t.hover });
-                }
-                let col = if resp.hovered() && k == 2 { Color32::WHITE } else if resp.hovered() { t.text } else { t.muted };
-                crate::dm::dm_icon(&p, Rect::from_center_size(r.center(), egui::vec2(14.0, 14.0)), icon, col, 1.4);
-                if resp.clicked() {
-                    match k {
-                        0 => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
-                        1 => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max)),
-                        _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                    }
-                }
+            use crate::dm::WinBtn;
+            match crate::dm::title_buttons(ui, bar.max.x - 4.0, bar.center().y, &[WinBtn::Minimize, WinBtn::Maximize(max), WinBtn::Close], "settings") {
+                Some(WinBtn::Minimize) => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                Some(WinBtn::Maximize(_)) => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max)),
+                Some(WinBtn::Close) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                None => {}
             }
         });
     // The edges resize the window (no frame to grab), through Windows'
@@ -1120,6 +1280,7 @@ fn read_settings_scale() -> f32 {
 
 impl eframe::App for SettingsApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        crate::platform::frame_cap();
         // The saved interface size (what Save stored), not the slider being
         // dragged: the window would otherwise jump under the pointer.
         let zoom = settings_scale();
@@ -1250,12 +1411,13 @@ impl eframe::App for SettingsApp {
                         INDEXING.with(|c| c.set(Some(i)));
                         match i {
                             0 => self.pane_appearance(ui),
-                            1 => self.pane_engine(ui),
+                            1 => self.pane_progress_bar(ui),
+                            2 => self.pane_engine(ui),
                             PANE_YTDLP => self.pane_plugins(ui),
-                            3 => self.pane_browser(ui),
-                            4 => self.pane_proxy(ui),
-                            5 => self.pane_rules(ui),
-                            6 => self.pane_sounds(ui),
+                            4 => self.pane_browser(ui),
+                            5 => self.pane_proxy(ui),
+                            6 => self.pane_rules(ui),
+                            7 => self.pane_sounds(ui),
                             _ => self.pane_updates(ui),
                         }
                     }
@@ -1323,24 +1485,29 @@ impl eframe::App for SettingsApp {
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
                 foot_ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
-                if button(&mut foot_ui, "Save", false).clicked() {
-                    let saved=save(&self.s);
-                    if saved && self.ytdlp_rx.is_none() {self.ytdlp_rx=Some(ytdlp_probe(false));self.ytdlp_busy=true;}
-                    self.notice = if saved {
-                        "Saved ✓ (the main app picks it up live)".to_string()
-                    } else {
-                        "Could not write settings.".to_string()
-                    };
-                }
+                // Save (the accent, blue by default) sits right beside Close;
+                // its message reads on the left.
                 if !self.notice.is_empty() {
-                    foot_ui.add_space(4.0);
                     txt(&mut foot_ui, self.notice.as_str(), reg(10.0), t.muted);
                 }
+                let mut save_now = false;
                 foot_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if button(ui, "Close", false).clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
+                    if button(ui, "Save", true).clicked() {
+                        save_now = true;
+                    }
                 });
+                if save_now {
+                    let saved=save(&self.s);
+                    if saved && self.ytdlp_rx.is_none() {self.ytdlp_rx=Some(ytdlp_probe(false));self.ytdlp_busy=true;}
+                    self.notice = if saved {
+                        "Saved (the main app picks it up live)".to_string()
+                    } else {
+                        "Could not write settings.".to_string()
+                    };
+                }
 
                 // ---- content ----
                 let mut body_ui = ui.new_child(
@@ -1360,12 +1527,13 @@ impl eframe::App for SettingsApp {
                         ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
                         match pane {
                             0 => self.pane_appearance(ui),
-                            1 => self.pane_engine(ui),
+                            1 => self.pane_progress_bar(ui),
+                            2 => self.pane_engine(ui),
                             PANE_YTDLP => self.pane_plugins(ui),
-                            3 => self.pane_browser(ui),
-                            4 => self.pane_proxy(ui),
-                            5 => self.pane_rules(ui),
-                            6 => self.pane_sounds(ui),
+                            4 => self.pane_browser(ui),
+                            5 => self.pane_proxy(ui),
+                            6 => self.pane_rules(ui),
+                            7 => self.pane_sounds(ui),
                             _ => self.pane_updates(ui),
                         }
                         ui.add_space(16.0);
@@ -1392,11 +1560,21 @@ impl SettingsApp {
             return None;
         }
         let mut seen = std::collections::HashSet::new();
-        let hits: Vec<&(usize, String, String)> = all
+        let mut scored: Vec<(i32, &(usize, String, String, String))> = all
             .iter()
-            .filter(|(_, card, text)| text.to_lowercase().contains(&q) || card.to_lowercase().contains(&q))
-            .filter(|(p, card, text)| seen.insert((*p, card.clone(), text.clone())))
-            .take(14)
+            .filter_map(|e| {
+                let (p, card, text, extra) = e;
+                let page = format!("{} {}", PANES[*p].1, crate::i18n::t(PANES[*p].1));
+                let card2 = format!("{} {}", card, crate::i18n::t(card));
+                find_score(&q, &page, &card2, text, extra).map(|s| (s, e))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        let hits: Vec<&(usize, String, String, String)> = scored
+            .into_iter()
+            .map(|(_, e)| e)
+            .filter(|(p, card, text, _)| seen.insert((*p, card.clone(), text.clone())))
+            .take(20)
             .collect();
         if hits.is_empty() {
             hint(ui, "No setting by that name");
@@ -1404,7 +1582,7 @@ impl SettingsApp {
         }
         let mut picked = None;
         let w = ui.available_width();
-        for (pane, card, text) in hits {
+        for (pane, card, text, _) in hits {
             let where_ = format!("{} \u{203a} {}", crate::i18n::t(PANES[*pane].1), crate::i18n::t(card));
             let (tf, tc) = legible(text, reg(11.0), t.text);
             let (wf, wc) = legible(&where_, reg(9.5), t.muted);
@@ -1610,7 +1788,7 @@ impl SettingsApp {
             self.host_status = None;
         }
         if add_browser {
-            self.pane = 3;
+            self.pane = 4;
             self.idm_sub = Some(8);
         }
         if !self.browser_msg.is_empty() {
@@ -2976,12 +3154,14 @@ fn lbl(ui: &mut Ui, s: &str) {
 /// 10 px muted hint.
 fn hint(ui: &mut Ui, s: &str) {
     let s = crate::i18n::t(s);
+    index_extra(s);
     wrapped(ui, s, reg(10.0), tok().muted);
 }
 
 /// Plain button: `--btn-bg` / `--btn-border`, 5 px radius, 6×16 padding.
 fn button(ui: &mut Ui, label: &str, primary: bool) -> Response {
     let label = crate::i18n::t(label);
+    index_extra(label);
     let t = tok();
     let enabled = ui.is_enabled();
     let fg = if primary {
@@ -3496,6 +3676,7 @@ fn theme_tile(
 fn switch_row(ui: &mut Ui, salt: &str, on: &mut bool, label: &str, hint: &str) -> bool {
     let (label, hint) = (crate::i18n::t(label), crate::i18n::t(hint));
     index_note(label);
+    index_extra(hint);
     let t = tok();
     let w = ui.available_width().max(120.0);
     let sw = 34.0;
@@ -3543,7 +3724,14 @@ fn switch_row(ui: &mut Ui, salt: &str, on: &mut bool, label: &str, hint: &str) -
     }
     crate::shaped::paint(p, egui::pos2(rect.min.x, top), label, &lfont, lcol, None);
     crate::shaped::paint(p, egui::pos2(rect.min.x, top + lsz.y + 3.0), hint, &hfont, hcol, Some(text_w));
-    p.rect_filled(track, 9.5, blend(t.track, t.accent, anim));
+    // Off: a track with enough tone and an edge that the white knob shows
+    // on it (in light mode the pale track and the white knob disappeared
+    // into the card).
+    let off = blend(t.track, t.text2, 0.32);
+    p.rect_filled(track, 9.5, blend(off, t.accent, anim));
+    if anim < 0.5 {
+        p.rect_stroke(track, 9.5, Stroke::new(1.0_f32, t.btn_bd), StrokeKind::Inside);
+    }
     p.circle_filled(
         egui::pos2(track.left() + 9.5 + 15.0 * anim, track.center().y),
         7.0,
@@ -3746,7 +3934,7 @@ fn field_row(
     let lsz = crate::shaped::measure(ui.painter(), label, &lfont, Some(label_w));
     let top_h = ctrl_h.max(lsz.y + 8.0);
     let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(full, top_h + if hint_h > 0.0 { 5.0 + hint_h } else { 0.0 }),
+        Vec2::new(full, top_h + if hint_h > 0.0 { 10.0 + hint_h } else { 0.0 }),
         Sense::hover(),
     );
     let p = ui.painter();
@@ -3769,7 +3957,7 @@ fn field_row(
     }
     if let Some(h) = hint_text {
         let (hfont, hcol) = legible(h, reg(9.5), t.muted);
-        crate::shaped::paint(p, egui::pos2(rect.left() + label_w + gap, rect.top() + top_h + 5.0), h, &hfont, hcol, Some(ctrl_w));
+        crate::shaped::paint(p, egui::pos2(rect.left() + label_w + gap, rect.top() + top_h + 10.0), h, &hfont, hcol, Some(ctrl_w));
     }
     ui.add_space(7.0);
     ui.new_child(
@@ -3910,6 +4098,7 @@ fn slider_row(ui: &mut Ui, salt: &str, value: &mut f64, min: f64, max: f64) -> b
 /// `.segmented`: option group in an inset trough, accent-filled selection.
 fn segmented(ui: &mut Ui, salt: &str, options: &[&str], current: &mut String) -> bool {
     let t = tok();
+    index_extra(&options.join(" "));
     let pad = 2.0;
     let gap = 3.0;
     let seg_h = 24.0;
@@ -4588,6 +4777,54 @@ fn runtime_note_width(ui: &Ui, runtime: Option<&str>) -> f32 {
 
 impl SettingsApp {
     // ---------- Appearance ----------
+    /// Its own page: the bar styles are many.
+    fn pane_progress_bar(&mut self, ui: &mut Ui) {
+        // ---- Progress bar: how every download's bar moves ----
+        let mut open_bar = true;
+        card(ui, "Progress bar", None, &mut open_bar, |ui| {
+            let now = crate::bars::current();
+            let t = ui.input(|i| i.time) as f32;
+            // The previews move between 20% and 95% (from 0 there is too
+            // little to see), at a speed that rises and falls (the snail and
+            // the rabbit take turns). A real download runs 0 to 100%.
+            let frac = 0.2 + 0.75 * (0.5 - 0.5 * (t * 0.12).cos());
+            let speed = 0.5 + 0.5 * (t / 2.5).sin();
+            let hist: Vec<f64> = (0..60).map(|i| 1.0 + 0.5 * ((t * 2.0 - i as f32 * 0.15).sin() as f64) + 0.3 * ((i as f64) * 0.7).sin()).collect();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                for (key, name) in crate::bars::STYLES {
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(176.0, 74.0), Sense::click());
+                    let p = ui.painter();
+                    let on = now == *key;
+                    let tk = tok();
+                    p.rect(
+                        r,
+                        8.0,
+                        if on { blend(c_field(), tk.accent, 0.10) } else if resp.hovered() { blend(c_field(), tk.accent, 0.04) } else { c_field() },
+                        Stroke::new(if on { 1.5_f32 } else { 1.0 }, if on { tk.accent } else { tk.btn_bd }),
+                        StrokeKind::Inside,
+                    );
+                    p.stext(egui::pos2(r.min.x + 10.0, r.min.y + 13.0), Align2::LEFT_CENTER, crate::i18n::t(name), reg(11.0), if on { tk.accent } else { tk.text });
+                    let track = Rect::from_min_size(egui::pos2(r.min.x + 10.0, r.max.y - 17.0), egui::vec2(r.width() - 20.0, 8.0));
+                    let clip = p.with_clip_rect(r.shrink(2.0).intersect(p.clip_rect()));
+                    let ctx = crate::bars::Ctx { t, live: true, speed, hist: &hist, parts: None };
+                    crate::bars::paint(&clip, track, frac, key, &ctx);
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        crate::bars::set(key);
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            hint(ui, "How every download's bar moves in its progress window. It changes at once; right-click a downloading bar to come back here.");
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        });
+        ui.add_space(10.0);
+
+    }
+
     fn pane_appearance(&mut self, ui: &mut Ui) {
         h2(ui, "Appearance");
 
@@ -5236,9 +5473,11 @@ impl SettingsApp {
                         ui.selectable_value(&mut ai_level, k.to_string(), n);
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(10.0);
                 hint(ui, "In the assistant's settings (for Claude Desktop: claude_desktop_config.json), add this server:");
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     if button(ui, "Copy the settings", false).clicked() {
                         copy_cfg = true;
                     }
@@ -5555,7 +5794,6 @@ impl SettingsApp {
         ui.add_space(10.0);
         let s = &mut self.s;
         card(ui, "YouTube", None, &mut self.open_youtube, |ui| {
-            sec_head(ui, "Which engine goes first");
             let mut pick = match s.youtube_engine.as_str() {
                 "native" => "App first",
                 "ytdlp" => "yt-dlp first",
@@ -5574,7 +5812,9 @@ impl SettingsApp {
                 let w = c.available_width();
                 input_box(&mut c, "sub_langs_in", &mut s.subtitle_langs, w, true, false, "en.*");
             }
-            ui.add_space(8.0);
+            ui.add_space(10.0);
+            // The heading sits with the choice it names.
+            sec_head(ui, "Which engine goes first");
             if segmented(ui, "yt_engine", &["Auto", "App first", "yt-dlp first"], &mut pick) {
                 s.youtube_engine = match pick.as_str() {
                     "App first" => "native",
@@ -5872,7 +6112,7 @@ impl SettingsApp {
                             if installing {
                                 ui.add(egui::Spinner::new().size(14.0));
                             } else if own {
-                                txt(ui, "✓ Installed (app's own copy)", reg(10.0), pl().success);
+                                txt(ui, "Installed (app's own copy)", reg(10.0), pl().success);
                             }
                         });
                         if !msg.is_empty() {
@@ -6947,5 +7187,23 @@ impl SettingsApp {
         if go_plugins {
             self.pane = PANE_YTDLP;
         }
+    }
+}
+
+#[cfg(test)]
+mod find_tests {
+    use super::find_score;
+
+    #[test]
+    fn finds_short_and_partial_words() {
+        let f = |q: &str, text: &str| find_score(q, "Download Engine", "Storage", text, "");
+        assert!(f("temp", "Temporary folder").is_some());
+        assert!(f("te", "Temporary folder").is_some());
+        assert!(f("fol", "Save folder").is_some());
+        assert!(f("dark", "Theme").is_some(), "another word for it");
+        assert!(f("connction", "Default connections").is_some(), "one letter off");
+        assert!(f("save fold", "Save folder").is_some());
+        assert!(f("zzz", "Save folder").is_none());
+        assert!(f("sav", "Save folder") > f("sav", "Temporary folder"));
     }
 }

@@ -309,6 +309,8 @@ pub(crate) enum ButtonId {
     DCopyPage,
     DMove,
     DVerify,
+    DOpenFolder,
+    DMore,
     AbClose,
     ThemeSystem,
     ThemeDark,
@@ -319,6 +321,9 @@ pub(crate) enum ButtonId {
     GrabPreset,
     /// A file-type chip: the n-th preset.
     GrabPresetPick(u8),
+    GrabRow(u16),
+    GrabAll,
+    GrabMore,
     GrabLevelsDown,
     GrabLevelsUp,
     GrabSave,
@@ -414,16 +419,23 @@ pub(crate) fn msection(ui: &mut egui::Ui, text: &str) {
 /// A text field in a visible box (the bare field was hard to see on the
 /// dialog's background).
 pub(crate) fn mfield(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, width: f32) -> egui::Rect {
-    egui::Frame::new()
-        .fill(pl().surface)
-        .stroke(egui::Stroke::new(1.0_f32, pl().card_bd))
-        .corner_radius(8.0)
-        .inner_margin(egui::Margin::symmetric(10, 7))
-        .show(ui, |ui| {
-            mtext_bare(ui, id, text, hint, (width - 22.0).max(40.0), egui::FontId::proportional(12.5))
-        })
-        .response
-        .rect
+    // The whole box is the text field: a press on its padding selects and
+    // places the cursor too (the padding used to take the focus away).
+    let font = egui::FontId::proportional(12.5);
+    let h = ui.fonts(|f| f.row_height(&font)) + 14.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width.max(60.0), h), egui::Sense::hover());
+    ui.painter().rect(rect, 8.0, pl().surface, egui::Stroke::new(1.0_f32, pl().card_bd), egui::StrokeKind::Inside);
+    let te = egui::TextEdit::singleline(text)
+        .id(egui::Id::new(id))
+        .hint_text(hint)
+        .font(font)
+        .margin(egui::Margin::symmetric(10, 7))
+        .min_size(rect.size())
+        .desired_width(rect.width() - 20.0)
+        .frame(false);
+    let resp = ui.put(rect, te);
+    text_menu(&resp, egui::Id::new(id), text);
+    rect
 }
 
 /// A pill that is either picked (accent) or not.
@@ -662,7 +674,85 @@ pub(crate) fn mtext_bare(
         .font(font)
         .margin(egui::Margin::ZERO)
         .frame(false);
-    ui.add(te).rect
+    let resp = ui.add(te);
+    text_menu(&resp, egui::Id::new(id), text);
+    resp.rect
+}
+
+/// The usual right-click menu of a text box: Cut, Copy, Paste, Delete,
+/// Select all (egui has none of its own).
+pub(crate) fn text_menu(resp: &egui::Response, id: egui::Id, text: &mut String) {
+    use egui::text::{CCursor, CCursorRange};
+    let ctx = resp.ctx.clone();
+    // The right click itself moves the cursor and drops the selection, so
+    // the menu works on the selection from before it (kept each frame while
+    // no menu is open and the right button is up).
+    let keep = id.with("dc_sel");
+    let menu_seen = id.with("dc_menu");
+    let pass = ctx.cumulative_pass_nr();
+    let menu_open = ctx.data(|d| d.get_temp::<u64>(menu_seen)).is_some_and(|f| f + 2 >= pass);
+    let right = ctx.input(|i| i.pointer.secondary_down() || i.pointer.secondary_pressed() || i.pointer.secondary_released());
+    if !menu_open && !right {
+        let r = egui::TextEdit::load_state(&ctx, id)
+            .and_then(|s| s.cursor.char_range())
+            .map(|r| (r.primary.index.min(r.secondary.index), r.primary.index.max(r.secondary.index)));
+        ctx.data_mut(|d| d.insert_temp(keep, r));
+    }
+    resp.context_menu(|ui| {
+        ctx.data_mut(|d| d.insert_temp(menu_seen, pass));
+        let chars = text.chars().count();
+        let (a, b) = ctx
+            .data(|d| d.get_temp::<Option<(usize, usize)>>(keep))
+            .flatten()
+            .map(|(x, y)| (x.min(chars), y.min(chars)))
+            .unwrap_or((chars, chars));
+        let byte = |ci: usize, s: &str| s.char_indices().nth(ci).map_or(s.len(), |(i, _)| i);
+        let picked: String = text.chars().skip(a).take(b - a).collect();
+        let mut put = |new_text: String, caret: usize, t: &mut String| {
+            *t = new_text;
+            let mut st = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+            st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(caret))));
+            st.store(&ctx, id);
+            ctx.memory_mut(|m| m.request_focus(id));
+        };
+        let has_sel = b > a;
+        if ui.add_enabled(has_sel, egui::Button::new("Cut")).clicked() {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                let _ = cb.set_text(picked.clone());
+            }
+            let s = format!("{}{}", &text[..byte(a, text)], &text[byte(b, text)..]);
+            put(s, a, text);
+            ui.close();
+        }
+        if ui.add_enabled(has_sel, egui::Button::new("Copy")).clicked() {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                let _ = cb.set_text(picked.clone());
+            }
+            ui.close();
+        }
+        if ui.button("Paste").clicked() {
+            if let Some(clip) = arboard::Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok()) {
+                let clip = clip.lines().map(str::trim).collect::<Vec<_>>().join(" ").trim().to_string();
+                let n = clip.chars().count();
+                let s = format!("{}{}{}", &text[..byte(a, text)], clip, &text[byte(b, text)..]);
+                put(s, a + n, text);
+            }
+            ui.close();
+        }
+        if ui.add_enabled(has_sel, egui::Button::new("Delete")).clicked() {
+            let s = format!("{}{}", &text[..byte(a, text)], &text[byte(b, text)..]);
+            put(s, a, text);
+            ui.close();
+        }
+        ui.separator();
+        if ui.add_enabled(chars > 0, egui::Button::new("Select all")).clicked() {
+            let mut st = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+            st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(chars))));
+            st.store(&ctx, id);
+            ctx.memory_mut(|m| m.request_focus(id));
+            ui.close();
+        }
+    });
 }
 
 // ---------- compact file-properties dialog (file_properties.html) ----------

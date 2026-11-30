@@ -919,6 +919,7 @@ fn push_loop() {
                         write_value(&serde_json::json!({
                             "type": "pageFetch", "id": id,
                             "url": req.get("url"), "page": req.get("page"),
+                            "mode": req.get("mode"),
                         }));
                     }
                 }
@@ -940,6 +941,12 @@ fn page_fetch_chunk(msg: &Incoming) -> Result<(), String> {
     }
     let part = dir.join(format!("{id}.part"));
     if let Some(err) = msg.error.clone().filter(|e| !e.is_empty()) {
+        // Every browser with the extension gets the request: one without
+        // the page says so, while another may still answer with it. That
+        // is only a note; the asker waits a little for the others.
+        if err.contains("not open") {
+            return std::fs::write(dir.join(format!("{id}.notopen")), err).map_err(|e| e.to_string());
+        }
         let _ = std::fs::remove_file(&part);
         let body = serde_json::json!({ "error": err, "status": msg.status });
         return std::fs::write(dir.join(format!("{id}.err")), body.to_string()).map_err(|e| e.to_string());
@@ -1084,6 +1091,10 @@ fn spawn_confirm(msg: &Incoming) {
     let pick = dialog_referer(msg.page_url.clone(), msg.referer.clone());
     if let Some(r) = pick {
         cmd.arg("--referer").arg(r);
+    }
+    // The page itself too: the referer may be only the site or the player.
+    if let Some(p) = msg.page_url.clone().filter(|p| p.starts_with("http://") || p.starts_with("https://")) {
+        cmd.arg("--page").arg(p);
     }
     // The dialog claims credentials from the owner-only inbox.
     if let Some(m) = msg.mime.clone().filter(|s| !s.trim().is_empty()) {

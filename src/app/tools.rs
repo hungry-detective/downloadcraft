@@ -488,7 +488,7 @@ impl CraftApp {
         self.grab_busy = true;
         self.grab_results.clear();
         self.grab_notice.clear();
-        let exts = crate::grabber::parse_ext_list(&self.grab_exts);
+        let exts = crate::grabber::all_exts(&crate::grabber::parse_ext_list(&self.grab_exts));
         let depth = if self.grab_depth { self.grab_levels.clamp(1, 5) } else { 0 };
         let stay = self.grab_stay;
         let ua = if self.user_agent.trim().is_empty() {
@@ -521,23 +521,54 @@ impl CraftApp {
     /// refresh path as every other capture (P4): re-grabs refresh stale
     /// links instead of colliding, and the queue starts when running.
     pub(crate) fn queue_grab_results(&mut self) {
-        if self.grab_results.is_empty() {
-            self.grab_notice = "Grab a page first.".to_string();
+        let picked: Vec<crate::grabber::GrabLink> = self
+            .grab_shown()
+            .into_iter()
+            .filter(|&i| self.grab_sel.get(i).copied().unwrap_or(false))
+            .filter_map(|i| self.grab_results.get(i).cloned())
+            .collect();
+        if picked.is_empty() {
+            self.grab_notice = "Tick the files to download first.".to_string();
             return;
         }
         let mut n = 0;
-        let results = std::mem::take(&mut self.grab_results);
-        for l in results {
-            let fname = crate::model::apply_rename_template(&self.rename_template, &l.name, &l.url);
-            if self.queue_url(l.url, Some(fname), false, None) {
+        for l in picked {
+            // A name the page gave (a picture's caption) is a file name only
+            // with an extension; otherwise the link or the server names it.
+            let has_ext = l.name.rsplit_once('.').is_some_and(|(_, e)| !crate::grabber::kind_of_ext(e).is_empty());
+            let fname = has_ext.then(|| crate::model::apply_rename_template(&self.rename_template, &l.name, &l.url));
+            if self.queue_url(l.url.clone(), fname, false, None) {
                 n += 1;
+                if let Some(d) = self.downloads.iter_mut().rev().find(|d| d.url == l.url) {
+                    if d.referer.is_empty() {
+                        d.referer = l.page.clone();
+                    }
+                    d.page_url = l.page.clone();
+                    // Found in the browser: if the server refuses the app,
+                    // the browser page fetches it (signed-in pages).
+                    if l.from_browser && d.browser.is_none() {
+                        d.browser = Some(crate::model::BrowserContext { from_extension: true, ..Default::default() });
+                    }
+                }
             }
         }
+        self.save_queue();
         if self.queue_running {
             self.fill_next();
         }
-        self.push_log(format!("Grabber queued {n} link(s)."));
-        self.grab_notice.clear();
+        self.push_log(format!("Grabber queued {n} file(s)."));
+        self.grab_notice = format!("{n} file{} added to the list.", if n == 1 { "" } else { "s" });
+    }
+
+    /// The results the type filter shows (indexes into `grab_results`).
+    pub(crate) fn grab_shown(&self) -> Vec<usize> {
+        let kind = self.grab_preset.checked_sub(1).and_then(|k| crate::grabber::KINDS.get(k)).map(|k| k.0);
+        self.grab_results
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| kind.is_none_or(|k| l.kind == k))
+            .map(|(i, _)| i)
+            .collect()
     }
 
     /// Recompute the live scheduler cap from speed windows (P3.4).

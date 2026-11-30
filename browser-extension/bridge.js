@@ -304,6 +304,153 @@ var DCBridge = (() => {
     } catch (e) { return false; }
   }
 
+  // ---- site grabber: the files on an open page --------------------------------
+  // Runs in the page (every frame). Scrolls the page (or its biggest
+  // scrolling box, as Google Photos uses) a few screens to bring lazy
+  // pictures in, collecting as it goes, then scrolls back. Returns
+  // [{url, kind, name, w, h}]: links to files, pictures (largest srcset
+  // size, CSS backgrounds), videos, sounds; small pictures left out.
+  async function grabPageFiles() {
+    const out = new Map();
+    const EXT = {
+      video: /\.(mp4|webm|mkv|mov|avi|m4v|wmv|flv|mpe?g|3gp|m3u8)$/i,
+      image: /\.(jpe?g|png|gif|webp|avif|bmp|tiff?|heic|heif|jfif)$/i,
+      audio: /\.(mp3|m4a|flac|ogg|opus|wav|aac|wma)$/i,
+      document: /\.(pdf|docx?|xlsx?|pptx?|odt|ods|epub|mobi|txt|csv|rtf)$/i,
+      archive: /\.(zip|rar|7z|tar|gz|tgz|bz2|xz|iso)$/i,
+      program: /\.(exe|msi|apk|dmg|pkg|deb|rpm|appimage|jar)$/i,
+    };
+    const kindOf = (u) => {
+      let path = "";
+      try { path = new URL(u).pathname; } catch (e) { return ""; }
+      for (const k in EXT) if (EXT[k].test(path)) return k;
+      return "";
+    };
+    const google = (u) => /(^|\.)googleusercontent\.com$|(^|\.)ggpht\.com$/i.test(u.hostname);
+    const add = (raw, hint, name, w, h) => {
+      let u;
+      try { u = new URL(raw, document.baseURI); } catch (e) { return; }
+      if (u.protocol !== "http:" && u.protocol !== "https:") return;
+      u.hash = "";
+      let kind = kindOf(u.href) || hint || "";
+      // Google Photos / Blogger pictures: "=w300-h200" asks for a small
+      // copy; "=d" is the original file.
+      if (google(u) && kind === "image" && !u.search) u = new URL(u.href.split("=")[0] + "=d");
+      const url = u.href;
+      if (!kind || url.length > 4000) return;
+      const key = google(u) ? url.split("=")[0] : url;
+      const old = out.get(key);
+      if (old) {
+        if (!old.name && name) old.name = name;
+        if ((w || 0) > (old.w || 0)) { old.w = w; old.h = h; }
+        return;
+      }
+      if (out.size >= 3000) return;
+      out.set(key, { url, kind, name: String(name || "").replace(/\s+/g, " ").trim().slice(0, 150), w: w || 0, h: h || 0 });
+    };
+    const bigFromSrcset = (ss) => {
+      let best = "", bw = 0;
+      for (const part of String(ss || "").split(",")) {
+        const [u, d] = part.trim().split(/\s+/);
+        const n = parseFloat(d) || 1;
+        if (u && n >= bw) { best = u; bw = n; }
+      }
+      return best;
+    };
+    const collect = () => {
+      for (const a of document.querySelectorAll("a[href]")) {
+        const href = a.getAttribute("href");
+        if (kindOf(new URL(href, document.baseURI).href)) {
+          add(href, "", (a.getAttribute("download") || a.innerText || a.getAttribute("title") || "").trim());
+        }
+      }
+      for (const img of document.querySelectorAll("img")) {
+        const w = img.naturalWidth || img.width || 0, h = img.naturalHeight || img.height || 0;
+        if (w && h && w < 160 && h < 160) continue;
+        const src = bigFromSrcset(img.getAttribute("srcset")) || img.currentSrc || img.getAttribute("data-src")
+          || img.getAttribute("data-original") || img.getAttribute("src");
+        if (src && !src.startsWith("data:")) add(src, "image", img.getAttribute("alt") || img.getAttribute("aria-label") || "", w, h);
+      }
+      for (const v of document.querySelectorAll("video, audio")) {
+        const hint = v.tagName === "AUDIO" ? "audio" : "video";
+        const srcs = [v.currentSrc, v.getAttribute("src"), ...[...v.querySelectorAll("source")].map((s) => s.getAttribute("src"))];
+        for (const s of srcs) if (s && !s.startsWith("blob:")) add(s, hint, document.title, v.videoWidth, v.videoHeight);
+      }
+      // Pictures drawn as CSS backgrounds (photo grids).
+      for (const el of document.querySelectorAll("[style*='background-image']")) {
+        const m = /url\(["']?([^"')]+)["']?\)/.exec(el.getAttribute("style") || "");
+        const r = el.getBoundingClientRect();
+        if (m && r.width >= 120 && r.height >= 90) add(m[1], "image", el.getAttribute("aria-label") || "", 0, 0);
+      }
+      for (const meta of document.querySelectorAll("meta[property='og:video'], meta[property='og:video:url'], meta[property='og:image']")) {
+        add(meta.getAttribute("content"), meta.getAttribute("property").includes("video") ? "video" : "image", document.title);
+      }
+    };
+    collect();
+    if (window.top === window) {
+      // The scroller: the page, or its tallest scrolling box.
+      let box = document.scrollingElement || document.documentElement;
+      if (box.scrollHeight <= box.clientHeight + 50) {
+        let best = null;
+        for (const el of document.querySelectorAll("div, main, section")) {
+          if (el.scrollHeight > el.clientHeight + 200 && el.clientHeight > 200) {
+            const ov = getComputedStyle(el).overflowY;
+            if ((ov === "auto" || ov === "scroll") && (!best || el.clientHeight > best.clientHeight)) best = el;
+          }
+        }
+        if (best) box = best;
+      }
+      const back = box.scrollTop;
+      for (let i = 0; i < 24 && box.scrollTop + box.clientHeight < box.scrollHeight - 4; i++) {
+        box.scrollTop += Math.max(300, box.clientHeight * 0.9);
+        await new Promise((r) => setTimeout(r, 450));
+        collect();
+      }
+      box.scrollTop = back;
+    }
+    return [...out.values()];
+  }
+
+  async function grabFor(m, tab, fail) {
+    const id = String(m.id || "");
+    let files = [];
+    try {
+      const res = await api.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: grabPageFiles });
+      const seen = new Set();
+      for (const r of res || []) {
+        for (const f of (r && r.result) || []) {
+          if (f && f.url && !seen.has(f.url)) { seen.add(f.url); files.push(f); }
+        }
+      }
+    } catch (e) {
+      return fail(String((e && e.message) || e));
+    }
+    // Files the extension already caught playing on this tab (streams).
+    try {
+      if (typeof tabMedia !== "undefined" && tabMedia.get(tab.id)) {
+        for (const x of tabMedia.get(tab.id)) {
+          if (x && x.url && /^https?:/i.test(x.url) && !x.segment) {
+            const kind = /^audio\//i.test(x.mime || "") ? "audio" : "video";
+            files.push({ url: x.url, kind, name: tab.title || "" });
+          }
+        }
+      }
+    } catch (e) {}
+    const body = JSON.stringify({ page: tab.url, files });
+    // UTF-8 then base64, in pieces the host accepts.
+    const bytes = new TextEncoder().encode(body);
+    const CH = 256 * 1024;
+    for (let i = 0; i < bytes.length || i === 0; i += CH) {
+      const piece = bytes.subarray(i, i + CH);
+      let bin = "";
+      for (let j = 0; j < piece.length; j += 0x8000) bin += String.fromCharCode.apply(null, piece.subarray(j, j + 0x8000));
+      const last = i + CH >= bytes.length;
+      const r = await send({ type: "pageFetchChunk", fetchId: id, chunk: btoa(bin), done: last });
+      if (!r || r.type !== "ok") return;
+      if (last) break;
+    }
+  }
+
   async function pageFetch(m) {
     const id = String(m.id || "");
     const fail = (error, status) => send({ type: "pageFetchChunk", fetchId: id, error: error || "failed", status: status || null }).catch(() => {});
@@ -311,10 +458,14 @@ var DCBridge = (() => {
     let tab = null;
     try {
       const tabs = await api.tabs.query({});
+      const host = (u) => { try { return new URL(u).hostname.replace(/^www\./, ""); } catch (e) { return ""; } };
       tab = tabs.find((t) => t.url && samePage(t.url, m.page))
-        || tabs.find((t) => { try { return t.url && new URL(t.url).origin === new URL(m.page).origin; } catch (e) { return false; } });
+        || tabs.find((t) => t.active && t.url && host(t.url) === host(m.page))
+        || tabs.find((t) => { try { return t.url && new URL(t.url).origin === new URL(m.page).origin; } catch (e) { return false; } })
+        || (m.mode === "links" && tabs.find((t) => t.url && host(t.url) && host(t.url) === host(m.page)));
     } catch (e) {}
     if (!tab) return fail("the page is not open in the browser any more");
+    if (m.mode === "links") return grabFor(m, tab, fail);
     pendingFetch.add(id);
     try {
       const res = await api.scripting.executeScript({ target: { tabId: tab.id }, func: fetchInPage, args: [id, m.url] });

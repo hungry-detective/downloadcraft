@@ -56,12 +56,25 @@ impl CraftApp {
             ButtonId::GrabClose => {
                 self.show_grabber = false;
             }
+            // The type filter of the results (0 = all).
             ButtonId::GrabPresetPick(i) => {
-                const PRESETS: &[&str] =
-                    &["Mixed", "Video", "Audio", "Images", "Documents", "Archives"];
-                self.grab_preset = (i as usize).min(PRESETS.len() - 1);
-                self.grab_exts = crate::grabber::preset_exts(PRESETS[self.grab_preset]);
+                self.grab_preset = (i as usize).min(crate::grabber::KINDS.len());
             }
+            ButtonId::GrabRow(i) => {
+                if let Some(on) = self.grab_sel.get_mut(i as usize) {
+                    *on = !*on;
+                }
+            }
+            ButtonId::GrabAll => {
+                let shown = self.grab_shown();
+                let all_on = shown.iter().all(|&i| self.grab_sel.get(i).copied().unwrap_or(false));
+                for i in shown {
+                    if let Some(on) = self.grab_sel.get_mut(i) {
+                        *on = !all_on;
+                    }
+                }
+            }
+            ButtonId::GrabMore => self.grab_more = !self.grab_more,
             ButtonId::GrabLevelsDown => self.grab_levels = self.grab_levels.saturating_sub(1).max(1),
             ButtonId::GrabLevelsUp => self.grab_levels = (self.grab_levels + 1).min(5),
             ButtonId::GrabSave => self.grab_save_project(),
@@ -191,6 +204,9 @@ impl CraftApp {
                         open_path(&path, !path.exists());
                     }
                 }
+                // The file is open: the window has done its job.
+                self.details_id = None;
+                self.det_for = None;
             }
             ButtonId::DCopyAddr => {
                 let url = self
@@ -208,7 +224,7 @@ impl CraftApp {
                 let url = self
                     .details_id
                     .and_then(|id| self.downloads.iter().find(|d| d.id == id))
-                    .map(|d| page_url_of(&d.referer))
+                    .map(|d| page_url_of(&d.page()))
                     .filter(|u| !u.is_empty());
                 if let Some(url) = url {
                     if let Ok(mut cb) = arboard::Clipboard::new() {
@@ -269,6 +285,16 @@ impl CraftApp {
                     }
                 }
             }
+            ButtonId::DOpenFolder => {
+                if let Some(did) = self.details_id {
+                    if let Some(d) = self.downloads.iter().find(|d| d.id == did) {
+                        open_path(&d.dest_path(), true);
+                    }
+                }
+                self.details_id = None;
+                self.det_for = None;
+            }
+            ButtonId::DMore => self.det_more = !self.det_more,
             ButtonId::DVerify => {
                 if let Some(did) = self.details_id {
                     self.verify_checksum(did);
@@ -432,6 +458,11 @@ impl CraftApp {
             item("Pause", MI_PAUSE, "", Pause),
             item("Redownload", MI_REPLAY, "", Redownload),
         ]);
+        // A finished file moved or deleted since: find it again (or
+        // Redownload above).
+        if self.missing.contains(&d.id) && !crate::torrent::is_torrent(&d.url) {
+            v.push(item("Find the file…", MI_FOLDER_OPEN, "", LocateFile));
+        }
         if crate::torrent::is_torrent(&d.url) {
             v.push(item("Choose torrent files…", MI_PLAYLIST_ADD, "", TorrentFiles));
             // A finished torrent whose files were deleted (or some of them):
