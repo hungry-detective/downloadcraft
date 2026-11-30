@@ -179,7 +179,7 @@ fn centered_window(title: &str, w: f32, h: f32) -> eframe::NativeOptions {
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
-    crate::platform::native_options(viewport)
+    crate::platform::native_options_drawn_first(viewport)
 }
 
 fn center_on_first(ctx: &egui::Context, done: &mut bool, w: f32, h: f32) {
@@ -381,7 +381,7 @@ impl eframe::App for BasketApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
 
-        crate::platform::frame_cap();
+        crate::platform::frame_cap(ctx);
         use crate::app::pl;
         use crate::dm::*;
         use crate::shaped::ShapeText;
@@ -555,7 +555,7 @@ impl eframe::App for MiniApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
 
-        crate::platform::frame_cap();
+        crate::platform::frame_cap(ctx);
         use crate::app::pl;
         use crate::dm::*;
         use crate::shaped::ShapeText;

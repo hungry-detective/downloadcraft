@@ -506,8 +506,8 @@ pub fn paint(p: &Painter, track: Rect, frac: f32, style: &str, c: &Ctx) {
         "satellite" => {
             base();
             fill_bar(p, track, frac);
-            // The satellite travels with the bar, 5% behind its head.
-            let sx = (x0 + w * (frac - 0.05)).clamp(x0 + 14.0, track.max.x - 14.0);
+            // The satellite travels with the bar, 10% behind its head.
+            let sx = (x0 + w * (frac - 0.10)).clamp(x0 + 14.0, track.max.x - 14.0);
             let s = pos2(sx, track.min.y - ART_H + 6.0);
             p.rect_filled(Rect::from_center_size(s, vec2(7.0, 7.0)), 1.0, LIGHT);
             p.rect_filled(Rect::from_center_size(s - vec2(9.0, 0.0), vec2(8.0, 5.0)), 0.0, acc2());

@@ -796,7 +796,7 @@ impl eframe::App for Host {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
 
-        crate::platform::frame_cap();
+        crate::platform::frame_cap(ctx);
         if self.ended {
             return;
         }

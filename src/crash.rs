@@ -480,7 +480,7 @@ pub fn run() -> eframe::Result<()> {
     }
     eframe::run_native(
         crate::model::APP_NAME,
-        crate::platform::native_options(viewport),
+        crate::platform::native_options_drawn_first(viewport),
         Box::new(|cc| {
             crate::platform::guard_gpu(cc);
             crate::fonts::install(cc, true);
@@ -515,7 +515,7 @@ impl eframe::App for CrashApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
 
-        crate::platform::frame_cap();
+        crate::platform::frame_cap(ctx);
         let h = self.height;
         if !self.placed {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);

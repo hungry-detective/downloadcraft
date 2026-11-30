@@ -392,6 +392,8 @@ pub struct CraftApp {
     list_hoff: f32,
     // ---- power features ----
     max_concurrent: usize,
+    /// The last queue state written for the Queues window.
+    queue_state_last: String,
     /// Named queues besides Main, and the one shown in the Queues window.
     queues: Vec<crate::model::QueueDef>,
     queue_sel: usize,
@@ -723,6 +725,7 @@ impl CraftApp {
             col_shown: Vec::new(),
             list_hoff: 0.0,
             max_concurrent: 3,
+            queue_state_last: String::new(),
         per_host_conns: 0,
             show_complete: true,
             // Starting a download opens its IDM-style progress window by
@@ -1772,7 +1775,7 @@ const DATE_W: f32 = 104.0;
 
 impl eframe::App for CraftApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        crate::platform::frame_cap();
+        crate::platform::frame_cap(ctx);
         // The graphics device is gone (issue #20): this window can never
         // draw again, so save the queue and start a fresh copy of the app,
         // which opens a new device. Downloads resume from their saved parts.
@@ -1913,6 +1916,7 @@ impl eframe::App for CraftApp {
             self.check_wake();
             crate::crash::step("handling requests from other windows");
             self.check_cmd();
+            self.publish_queue_state();
             self.publish_update_state();
             self.refresh_speed_limit();
             // Opt-in update check, once per session (silent unless newer).

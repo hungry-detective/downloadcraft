@@ -30,6 +30,11 @@ pub struct GrabLink {
     pub page: String,
     /// Found by the browser: the download may need the browser's session.
     pub from_browser: bool,
+    /// A small picture to preview it by (the copy a page shows, a video's
+    /// poster); empty when there is none.
+    pub thumb: String,
+    /// A video's or a sound's length in seconds (0: not known).
+    pub dur: u64,
 }
 
 /// The kinds, in the order the grabber's filter shows them.
@@ -82,7 +87,17 @@ pub fn is_junk(url: &str) -> bool {
         "favicon", "icon", "logo", "sprite", "avatar", "emoji", "badge", "spinner", "loader",
         "pixel", "spacer", "blank.", "1x1", "placeholder", "button", "banner-ad", "tracking",
     ];
-    WORDS.iter().any(|w| name.contains(w))
+    // Small sized copies ("20px-Symbol.svg.png", Wikimedia's thumbnails
+    // under 200 px) and drawings turned into pictures (".svg.png").
+    let small_px = name
+        .split_once("px-")
+        .and_then(|(n, _)| n.parse::<u32>().ok())
+        .is_some_and(|n| n < 200);
+    small_px
+        || name.contains(".svg.")
+        || WORDS.iter().any(|w| name.contains(w))
+        || path.contains("/wiki/file:")
+        || path.contains("/wiki/image:")
         || path.contains("/emoji/")
         || path.contains("/icons/")
         || path.contains("/static/images/")
@@ -97,7 +112,47 @@ pub fn same_file_key(url: &str) -> String {
     if low.contains("googleusercontent.com/") || low.contains("ggpht.com/") {
         return low.split('=').next().unwrap_or(&low).to_string();
     }
-    low.split('#').next().unwrap_or(&low).to_string()
+    let low = low.split('#').next().unwrap_or(&low).to_string();
+    // Wikimedia: ".../thumb/a/ab/Cat.jpg/250px-Cat.jpg" is a size of
+    // ".../a/ab/Cat.jpg".
+    if px_of(&low) > 0 {
+        if let Some((dir, _)) = low.rsplit_once('/') {
+            return dir.replacen("/thumb/", "/", 1);
+        }
+    }
+    low
+}
+
+/// The width a sized copy's name gives ("250px-Cat.jpg" → 250; 0: none).
+pub fn px_of(url: &str) -> u32 {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.split_once("px-").and_then(|(n, _)| n.parse().ok()).unwrap_or(0)
+}
+
+/// One link per file: of several sizes of one picture, the largest (and
+/// the original over any sized copy). First-seen order stays.
+pub fn dedupe(all: Vec<GrabLink>) -> Vec<GrabLink> {
+    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut out: Vec<GrabLink> = Vec::new();
+    for l in all {
+        let key = same_file_key(&l.url);
+        match at.get(&key) {
+            Some(&i) => {
+                let (old, new) = (px_of(&out[i].url), px_of(&l.url));
+                let better = (old > 0 && new == 0) || (old > 0 && new > old);
+                if better {
+                    let thumb = std::mem::take(&mut out[i].thumb);
+                    out[i] = GrabLink { thumb: if thumb.is_empty() { l.thumb.clone() } else { thumb }, ..l };
+                }
+            }
+            None => {
+                at.insert(key, out.len());
+                out.push(l);
+            }
+        }
+    }
+    out
 }
 
 /// The file's kind from its address, or "" when it does not say.
@@ -204,7 +259,8 @@ pub fn extract_file_links(html: &str, base_url: &str, exts: &[String]) -> Vec<Gr
             k => k,
         }
         .to_string();
-        out.push(GrabLink { name: file_name_of(&url), kind, page: base_url.to_string(), url, ..Default::default() });
+        let thumb = if kind == "image" { url.clone() } else { String::new() };
+        out.push(GrabLink { name: file_name_of(&url), kind, page: base_url.to_string(), thumb, url, ..Default::default() });
     };
     // Tag attributes: href/src in document order.
     let mut rest = html;
@@ -366,9 +422,10 @@ async fn ask_browser(page: &str) -> Result<Vec<GrabLink>, String> {
     let res = dir.join(format!("{id}.res"));
     let errf = dir.join(format!("{id}.err"));
     let notopen = dir.join(format!("{id}.notopen"));
+    let seen = dir.join(format!("{id}.seen"));
     tokio::fs::write(&req, serde_json::json!({ "url": page, "page": page, "mode": "links" }).to_string()).await.map_err(|e| e.to_string())?;
     let cleanup = || {
-        for f in [&req, &part, &res, &errf, &notopen] {
+        for f in [&req, &part, &res, &errf, &notopen, &seen] {
             let _ = std::fs::remove_file(f);
         }
     };
@@ -386,6 +443,11 @@ async fn ask_browser(page: &str) -> Result<Vec<GrabLink>, String> {
             let why = std::fs::read_to_string(&errf).unwrap_or_default();
             cleanup();
             return Err(why);
+        }
+        // No browser helper picked the request up: none is running.
+        if !seen.exists() && start.elapsed() > std::time::Duration::from_secs(3) {
+            cleanup();
+            return Err("no browser".into());
         }
         // One browser does not have the page: give the others 5 s.
         if notopen.exists() && std::fs::metadata(&part).map_or(true, |m| m.len() == 0) {
@@ -442,7 +504,14 @@ fn browser_files(items: &[serde_json::Value], page: &str) -> Vec<GrabLink> {
             (Some(w), Some(h)) if w > 0 && h > 0 => format!("{w}\u{d7}{h}"),
             _ => String::new(),
         };
-        out.push(GrabLink { url, name, kind, note, page: page.to_string(), from_browser: true });
+        let thumb = it
+            .get("thumb")
+            .and_then(|t| t.as_str())
+            .filter(|t| is_download_url(t) && t.len() < 4000)
+            .unwrap_or_default()
+            .to_string();
+        let dur = it.get("dur").and_then(|d| d.as_f64()).filter(|d| d.is_finite() && *d > 0.0).map_or(0, |d| d.round() as u64);
+        out.push(GrabLink { url, name, kind, note, page: page.to_string(), from_browser: true, thumb, dur });
     }
     out
 }
@@ -491,8 +560,7 @@ pub async fn grab_site(
         Err(e) if !from_browser => return Err(e),
         Err(_) => {}
     }
-    let mut seen = std::collections::HashSet::new();
-    all.retain(|l| seen.insert(same_file_key(&l.url)));
+    let mut all = dedupe(all);
     all.truncate(MAX_LINKS_DEFAULT * 10);
     Ok(all)
 }
@@ -590,6 +658,16 @@ mod tests {
         assert!(is_junk("https://x.example/img/site-logo.png"));
         assert!(is_junk("https://x.example/favicon.ico"));
         assert!(!is_junk("https://x.example/photos/beach.jpg"));
+        assert!(is_junk("https://upload.wikimedia.org/thumb/a/b/20px-Symbol_support_vote.svg.png"));
+        assert!(!is_junk("https://upload.wikimedia.org/thumb/a/b/1280px-Cat.jpg"));
+        assert!(is_junk("https://en.wikipedia.org/wiki/File:Cat.jpg"));
+        let l = |u: &str| GrabLink { url: u.into(), ..Default::default() };
+        let got = dedupe(vec![
+            l("https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Cat.jpg/250px-Cat.jpg"),
+            l("https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Cat.jpg/330px-Cat.jpg"),
+        ]);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].url.ends_with("330px-Cat.jpg"));
         assert_eq!(
             same_file_key("https://lh3.googleusercontent.com/pw/ABC=w300-h200-no"),
             same_file_key("https://lh3.googleusercontent.com/pw/ABC=d")

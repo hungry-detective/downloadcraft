@@ -130,7 +130,7 @@ impl CraftApp {
                     self.remove(id);
                 }
             }
-            8 => self.show_queues = true,
+            8 => crate::queues_window::spawn(),
             9 => Self::open_settings_window(),
             10 => crate::about::spawn(),
             30 => crate::history::spawn(),

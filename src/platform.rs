@@ -32,12 +32,36 @@ pub fn native_options(viewport: egui::ViewportBuilder) -> eframe::NativeOptions 
     options
 }
 
-/// At most ~60 frames a second for each window process (what vsync gave): called first in
-/// every window's `update`. Without vsync, a window asking for a repaint
-/// every frame would otherwise draw as fast as the GPU allows.
-pub fn frame_cap() {
+/// Like [`native_options`], for a window that opens hidden and shows once
+/// its first frames are drawn (by [`frame_cap`]): no black or white box
+/// before the first frame (seen in issue #40's video). Not for windows that
+/// must come to the front at once (Download complete, the confirm window).
+pub fn native_options_drawn_first(viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
+    SHOW_WHEN_DRAWN.store(true, std::sync::atomic::Ordering::Relaxed);
+    native_options(viewport.with_visible(false))
+}
+
+static SHOW_WHEN_DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// At most ~60 frames a second for each window process (what vsync gave):
+/// called first in every window's `update`. Without vsync, a window asking
+/// for a repaint every frame would otherwise draw as fast as the GPU
+/// allows. It also shows a window opened by [`native_options_drawn_first`]
+/// on its third frame.
+pub fn frame_cap(ctx: &egui::Context) {
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
+    static FRAMES: AtomicU32 = AtomicU32::new(0);
+    if SHOW_WHEN_DRAWN.load(Ordering::Relaxed) {
+        let n = FRAMES.fetch_add(1, Ordering::Relaxed);
+        if n >= 2 {
+            SHOW_WHEN_DRAWN.store(false, Ordering::Relaxed);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        ctx.request_repaint();
+    }
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     const MIN: Duration = Duration::from_micros(16_600);
     let Ok(mut last) = LAST.lock() else { return };

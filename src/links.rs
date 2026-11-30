@@ -1185,7 +1185,7 @@ pub fn run() -> eframe::Result<()> {
     }
     eframe::run_native(
         "Download all links",
-        crate::platform::native_options(viewport),
+        crate::platform::native_options_drawn_first(viewport),
         Box::new(|cc| {
             crate::platform::guard_gpu(cc);
             crate::app::setup_fonts(cc);
@@ -1212,7 +1212,7 @@ fn links_size(work: Option<egui::Rect>) -> egui::Vec2 {
 
 impl eframe::App for LinksApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        crate::platform::frame_cap();
+        crate::platform::frame_cap(ctx);
         if let Some(at) = self.queue_pick {
             match queue_picker(ctx, "links", at, &crate::model::queue_names()) {
                 QueuePick::Picked(q) => {

@@ -204,7 +204,7 @@ pub fn run() -> eframe::Result<()> {
     }
     eframe::run_native(
         crate::model::APP_NAME,
-        crate::platform::native_options(viewport),
+        crate::platform::native_options_drawn_first(viewport),
         Box::new(|cc| {
             crate::platform::guard_gpu(cc);
             crate::fonts::install(cc, true);
@@ -221,7 +221,7 @@ impl eframe::App for AboutApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
 
-        crate::platform::frame_cap();
+        crate::platform::frame_cap(ctx);
         // While something moves (an update downloading, a check), the state
         // is read often and the window draws smoothly; otherwise at ease.
         let busy = matches!(self.state.phase.as_str(), "installing" | "checking") || self.pending.is_some();

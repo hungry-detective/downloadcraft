@@ -427,7 +427,7 @@ pub fn run(input: &str) -> eframe::Result<()> {
     }
     eframe::run_native(
         crate::model::APP_NAME,
-        crate::platform::native_options(viewport),
+        crate::platform::native_options_drawn_first(viewport),
         Box::new(|cc| {
             crate::platform::guard_gpu(cc);
             crate::fonts::install(cc, true);
@@ -444,7 +444,7 @@ impl eframe::App for HfApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
 
-        crate::platform::frame_cap();
+        crate::platform::frame_cap(ctx);
         if self.done {
             return;
         }

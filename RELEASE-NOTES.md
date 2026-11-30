@@ -1,4 +1,70 @@
-# Download Craft 0.11.23
+# Download Craft 0.11.24
+
+## What's new
+
+- **Site Grabber in its own window.** It opens as a window of its own
+  (toolbar → Grabber). Every picture and video shows a thumbnail, videos
+  found through your browser show their length, and the type filters
+  count what was found. Of several sizes of one picture only the largest
+  is listed, and small icons and pages that only look like files are left
+  out (a Wikipedia article: 91 files instead of 181). With no browser
+  running, it no longer waits for one.
+- **Queues in their own window.** Your queues are listed on the left (a
+  green dot when running). For the chosen one, one row holds Start / Stop,
+  how many download at once (− 3 +) and what to do when all are done (or
+  the start and stop times of your own queues); below it are the downloads
+  waiting and running in it, in the order they start, with ↑ ↓ to change
+  the order.
+- **Progress bar styles:** the satellite now flies 10% behind the bar.
+- **Browser extension 0.11.41:** sends the grabber each file's thumbnail
+  and a video's length.
+
+## Fixes
+
+- **The window froze or drew badly while the mouse was over its title bar
+  or border** (#40). Windows 11 tools that read whatever is under the
+  mouse asked the window about its contents, and those questions were
+  answered on the window's own thread, which could stall it. Download
+  Craft paints its own controls, so that layer gave screen readers little;
+  it is now off. Checked on Windows 11 with the Windows 10 window code
+  forced on; please tell us how it behaves on your PC.
+- **Windows flashed a black box before their first frame** (History,
+  Subscriptions, Drop Basket, About and others). They now appear once
+  drawn.
+
+## Install
+
+**Windows 10/11.** Run `DownloadCraft-0.11.24-windows-x64-setup.exe` (installs
+for your user, no administrator rights), or extract
+`DownloadCraft-0.11.24-windows-x64-portable.zip` and run `download_craft.exe`.
+Already installed: About → Check again.
+
+**macOS 12+.** Unzip `DownloadCraft-0.11.24-macos-Universal.zip` and move
+`Download Craft.app` into Applications. This build is not notarized: right-click
+→ Open the first time.
+
+**Linux (x86-64, glibc 2.28+).** Ubuntu/Debian/Mint: install
+`downloadcraft_0.11.24_amd64.deb`; Fedora: install
+`downloadcraft-0.11.24-1.x86_64.rpm`; other distributions can use
+`DownloadCraft-0.11.24-x86_64.AppImage`.
+
+**Browser extensions.** Firefox: install
+[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
+or load `DownloadCraft-Firefox-0.11.41.xpi` from
+`about:debugging#/runtime/this-firefox`. Edge: install
+[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
+Chrome and Brave: extract `DownloadCraft-Chrome-0.11.41.zip` and load the
+extracted folder in `chrome://extensions`. With the app running, the
+extension updates itself.
+
+**Server (NAS, home server).** `docker run -d -p 8765:8765 -p 6881:6881 -v dc-data:/data
+-v /path/to/downloads:/downloads ghcr.io/hungry-detective/downloadcraft:0.11.24`, then
+`docker logs` for the address and pairing code. Or run `download_craft --server`.
+
+Settings and queued downloads carry over between versions. Settings → Plugins
+provides yt-dlp, FFmpeg and the JavaScript runtime when needed.
+
+# Earlier: Download Craft 0.11.23
 
 ## What's new
 
@@ -58,37 +124,6 @@
 - A browser without the page no longer ends a request another browser
   could answer (two browsers with the extension open at once).
 
-## Install
-
-**Windows 10/11.** Run `DownloadCraft-0.11.23-windows-x64-setup.exe` (installs
-for your user, no administrator rights), or extract
-`DownloadCraft-0.11.23-windows-x64-portable.zip` and run `download_craft.exe`.
-Already installed: About → Check again.
-
-**macOS 12+.** Unzip `DownloadCraft-0.11.23-macos-Universal.zip` and move
-`Download Craft.app` into Applications. This build is not notarized: right-click
-→ Open the first time.
-
-**Linux (x86-64, glibc 2.28+).** Ubuntu/Debian/Mint: install
-`downloadcraft_0.11.23_amd64.deb`; Fedora: install
-`downloadcraft-0.11.23-1.x86_64.rpm`; other distributions can use
-`DownloadCraft-0.11.23-x86_64.AppImage`.
-
-**Browser extensions.** Firefox: install
-[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
-or load `DownloadCraft-Firefox-0.11.40.xpi` from
-`about:debugging#/runtime/this-firefox`. Edge: install
-[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
-Chrome and Brave: extract `DownloadCraft-Chrome-0.11.40.zip` and load the
-extracted folder in `chrome://extensions`. With the app running, the
-extension updates itself.
-
-**Server (NAS, home server).** `docker run -d -p 8765:8765 -p 6881:6881 -v dc-data:/data
--v /path/to/downloads:/downloads ghcr.io/hungry-detective/downloadcraft:0.11.23`, then
-`docker logs` for the address and pairing code. Or run `download_craft --server`.
-
-Settings and queued downloads carry over between versions. Settings → Plugins
-provides yt-dlp, FFmpeg and the JavaScript runtime when needed.
 
 # Earlier: Download Craft 0.11.22
 

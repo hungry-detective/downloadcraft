@@ -1396,7 +1396,7 @@ impl eframe::App for ConfirmApp {
     /// Same bulletproofing as the progress window: Close can no-op, so back
     /// it with a delayed exit once the dialog is done.
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        crate::platform::frame_cap();
+        crate::platform::frame_cap(ctx);
         if let Some(at) = self.queue_pick {
             match crate::links::queue_picker(ctx, "confirm", at, &crate::model::queue_names()) {
                 crate::links::QueuePick::Picked(q) => {

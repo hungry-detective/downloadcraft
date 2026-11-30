@@ -105,6 +105,31 @@ impl CraftApp {
         }
     }
 
+    /// What the Queues window shows that only the running app knows: which
+    /// queues run, how many at once, the finish action and the start order.
+    /// Written to `queues-state.json` when it changes.
+    pub(crate) fn publish_queue_state(&mut self) {
+        let state = serde_json::json!({
+            "main_running": self.queue_running,
+            "max": self.max_concurrent,
+            "finish": self.finish_action,
+            "active": self.tasks.keys().collect::<Vec<_>>(),
+            "order": self.queued_order(),
+            "queues": self.queues.iter().map(|q| serde_json::json!({
+                "name": q.name, "running": q.running, "max": q.max,
+                "start_at": q.start_at, "stop_at": q.stop_at,
+            })).collect::<Vec<_>>(),
+        })
+        .to_string();
+        if state == self.queue_state_last {
+            return;
+        }
+        if let Some(p) = crate::model::config_dir().map(|d| d.join("queues-state.json")) {
+            Self::atomic_write(&p, state.as_bytes());
+        }
+        self.queue_state_last = state;
+    }
+
     /// Run pause/resume/cancel orders left by standalone progress windows.
     pub(crate) fn check_cmd(&mut self) {
         let path = match crate::model::config_dir() {
@@ -167,6 +192,67 @@ impl CraftApp {
                     }
                 }
                 "resume_all" => self.start_queue(),
+                // The Queues window (its own process): "" is the main queue.
+                "queue_start" | "queue_stop" | "queue_max" | "queue_times" | "queue_add" | "queue_delete" => {
+                    let name = c.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                    let named = self.queues.iter().position(|q| q.name == name);
+                    match (act, named) {
+                        ("queue_start", None) if name.is_empty() => self.start_queue(),
+                        ("queue_stop", None) if name.is_empty() => self.stop_queue(),
+                        ("queue_start", Some(i)) => {
+                            self.queues[i].running = true;
+                            self.fill_next();
+                        }
+                        ("queue_stop", Some(i)) => self.stop_named_queue(i),
+                        ("queue_max", q) => {
+                            let v = c.get("value").and_then(|x| x.as_u64()).unwrap_or(3).clamp(1, 16) as usize;
+                            match q {
+                                Some(i) => self.queues[i].max = v,
+                                None => self.max_concurrent = v,
+                            }
+                            self.fill_next();
+                            self.save_ui_state();
+                        }
+                        ("queue_times", Some(i)) => {
+                            let t = |k: &str| c.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                            let ok = |s: &str| s.is_empty() || crate::model::parse_hhmm(s).is_some();
+                            let (a, b) = (t("start_at"), t("stop_at"));
+                            if ok(&a) && ok(&b) {
+                                self.queues[i].start_at = a;
+                                self.queues[i].stop_at = b;
+                                self.save_ui_state();
+                            }
+                        }
+                        ("queue_add", None) if !name.is_empty() && name != "Main" => {
+                            self.queues.push(crate::model::QueueDef { name, max: 2, ..Default::default() });
+                            self.save_ui_state();
+                        }
+                        ("queue_delete", Some(i)) => {
+                            let qn = self.queues[i].name.clone();
+                            self.stop_named_queue(i);
+                            for d in self.downloads.iter_mut().filter(|d| d.queue == qn) {
+                                d.queue.clear();
+                            }
+                            self.queues.remove(i);
+                            self.save_queue();
+                            self.save_ui_state();
+                        }
+                        _ => {}
+                    }
+                }
+                "queue_move" => {
+                    let dir = c.get("dir").and_then(|x| x.as_i64()).unwrap_or(0).clamp(-1, 1) as i32;
+                    if dir != 0 {
+                        self.move_in_queue(id, dir);
+                    }
+                }
+                // Take a row out of its named queue (back to Main).
+                "queue_unassign" => {
+                    if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
+                        d.queue.clear();
+                    }
+                    self.save_queue();
+                }
                 // A progress window's limit for its own download.
                 "limit_one" => {
                     if let Some(k) = c.get("kbps").and_then(|x| x.as_u64()) {

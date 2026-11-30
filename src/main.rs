@@ -10,6 +10,8 @@ mod basket;
 mod cnl;
 mod bars;
 mod hf;
+mod grab_window;
+mod queues_window;
 mod linkdrop;
 mod social;
 mod history;
@@ -164,6 +166,15 @@ fn main() -> eframe::Result<()> {
     }
     // "Get ready": what the app needs, with one-click fixes.
     // Hugging Face models: find one, pick its files, queue them.
+    // Queues in their own window.
+    if args.iter().any(|a| a == "--queues") {
+        return window_result(queues_window::run());
+    }
+    // The Site Grabber in its own window.
+    if let Some(i) = args.iter().position(|a| a == "--grabber") {
+        let url = args.get(i + 1).filter(|a| !a.starts_with("--")).cloned().unwrap_or_default();
+        return window_result(grab_window::run(&url));
+    }
     if let Some(i) = args.iter().position(|a| a == "--hf") {
         let input = args.get(i + 1).filter(|a| !a.starts_with("--")).cloned().unwrap_or_default();
         return window_result(hf::run(&input));

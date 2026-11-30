@@ -1280,7 +1280,7 @@ fn read_settings_scale() -> f32 {
 
 impl eframe::App for SettingsApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        crate::platform::frame_cap();
+        crate::platform::frame_cap(ctx);
         // The saved interface size (what Save stored), not the slider being
         // dragged: the window would otherwise jump under the pointer.
         let zoom = settings_scale();

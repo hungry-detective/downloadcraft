@@ -921,6 +921,9 @@ fn push_loop() {
                             "url": req.get("url"), "page": req.get("page"),
                             "mode": req.get("mode"),
                         }));
+                        // A browser has it: the asker can tell "no browser
+                        // running" from "the browser is still working".
+                        let _ = std::fs::write(dir.join(format!("{id}.seen")), b"");
                     }
                 }
             }

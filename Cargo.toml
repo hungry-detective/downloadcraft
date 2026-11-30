@@ -1,6 +1,6 @@
 [package]
 name = "download_craft"
-version = "0.11.23"
+version = "0.11.24"
 edition = "2021"
 description = "Download Craft — a lightweight, offline-first download manager (egui GUI + CLI)"
 license = "MIT"
@@ -28,8 +28,14 @@ members = [".", "crates/downloadcraft-engine"]
 
 [dependencies]
 tokio-socks = "0.5"
+# eframe's default window features, which turning eframe's defaults off
+# (no AccessKit, below) would otherwise drop.
+winit = { version = "0.30", features = ["default"] }
 downloadcraft-engine = { path = "crates/downloadcraft-engine", version = "0.1.0" }
-eframe = "0.32"
+# No AccessKit (issue #40): Windows tools that read whatever is under the
+# mouse query it on the window's own thread, which stalled the window; the
+# app paints its own controls, so it gave screen readers little anyway.
+eframe = { version = "0.32", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui = "0.32"
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream", "json", "http2", "socks"] }
@@ -63,7 +69,7 @@ clap = { version = "4", features = ["derive"] }
 notify-rust = "4"
 rfd = "0.15"
 raw-window-handle = "0.6"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 rustybuzz = "0.20.1"
 unicode-segmentation = "1.13.3"
 flate2 = "1"
@@ -79,10 +85,12 @@ unrar = "0.5"
 
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.8"
+# wgpu's backends (Direct3D 12), which eframe's defaults used to bring.
+egui-wgpu = "0.32"
 tray-icon = "0.20"
 # The fallback renderer for PCs whose OpenGL driver cannot open the window
 # (old Intel GPUs on Windows 11): Direct3D 12, or Windows' WARP rasterizer.
-eframe = { version = "0.32", features = ["wgpu"] }
+eframe = { version = "0.32", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "wgpu"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_Debug", "Win32_Security_Cryptography", "Win32_Networking_WinHttp", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Registry", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_SystemInformation", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_System_Power"] }
 
 [target.'cfg(unix)'.dependencies]

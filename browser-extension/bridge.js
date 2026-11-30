@@ -327,12 +327,19 @@ var DCBridge = (() => {
       return "";
     };
     const google = (u) => /(^|\.)googleusercontent\.com$|(^|\.)ggpht\.com$/i.test(u.hostname);
-    const add = (raw, hint, name, w, h) => {
+    // extra: { thumb, dur } — a small picture to preview it by (the copy
+    // the page shows, a video's poster) and a video's length in seconds.
+    const add = (raw, hint, name, w, h, extra) => {
       let u;
       try { u = new URL(raw, document.baseURI); } catch (e) { return; }
       if (u.protocol !== "http:" && u.protocol !== "https:") return;
       u.hash = "";
       let kind = kindOf(u.href) || hint || "";
+      let thumb = (extra && extra.thumb) || "";
+      if (!thumb && kind === "image") thumb = u.href;
+      try { if (thumb) thumb = new URL(thumb, document.baseURI).href; } catch (e) { thumb = ""; }
+      if (thumb.startsWith("data:") || thumb.length > 4000) thumb = "";
+      const dur = Math.round((extra && extra.dur) || 0);
       // Google Photos / Blogger pictures: "=w300-h200" asks for a small
       // copy; "=d" is the original file.
       if (google(u) && kind === "image" && !u.search) u = new URL(u.href.split("=")[0] + "=d");
@@ -343,10 +350,12 @@ var DCBridge = (() => {
       if (old) {
         if (!old.name && name) old.name = name;
         if ((w || 0) > (old.w || 0)) { old.w = w; old.h = h; }
+        if (!old.thumb && thumb) old.thumb = thumb;
+        if (!old.dur && dur) old.dur = dur;
         return;
       }
       if (out.size >= 3000) return;
-      out.set(key, { url, kind, name: String(name || "").replace(/\s+/g, " ").trim().slice(0, 150), w: w || 0, h: h || 0 });
+      out.set(key, { url, kind, name: String(name || "").replace(/\s+/g, " ").trim().slice(0, 150), w: w || 0, h: h || 0, thumb, dur });
     };
     const bigFromSrcset = (ss) => {
       let best = "", bw = 0;
@@ -369,18 +378,21 @@ var DCBridge = (() => {
         if (w && h && w < 160 && h < 160) continue;
         const src = bigFromSrcset(img.getAttribute("srcset")) || img.currentSrc || img.getAttribute("data-src")
           || img.getAttribute("data-original") || img.getAttribute("src");
-        if (src && !src.startsWith("data:")) add(src, "image", img.getAttribute("alt") || img.getAttribute("aria-label") || "", w, h);
+        // The copy on screen is the preview; the largest is the file.
+        const shown = img.currentSrc || img.getAttribute("src") || "";
+        if (src && !src.startsWith("data:")) add(src, "image", img.getAttribute("alt") || img.getAttribute("aria-label") || "", w, h, { thumb: shown.startsWith("data:") ? "" : shown });
       }
       for (const v of document.querySelectorAll("video, audio")) {
         const hint = v.tagName === "AUDIO" ? "audio" : "video";
         const srcs = [v.currentSrc, v.getAttribute("src"), ...[...v.querySelectorAll("source")].map((s) => s.getAttribute("src"))];
-        for (const s of srcs) if (s && !s.startsWith("blob:")) add(s, hint, document.title, v.videoWidth, v.videoHeight);
+        const extra = { thumb: v.getAttribute("poster") || "", dur: isFinite(v.duration) ? v.duration : 0 };
+        for (const s of srcs) if (s && !s.startsWith("blob:")) add(s, hint, document.title, v.videoWidth, v.videoHeight, extra);
       }
       // Pictures drawn as CSS backgrounds (photo grids).
       for (const el of document.querySelectorAll("[style*='background-image']")) {
         const m = /url\(["']?([^"')]+)["']?\)/.exec(el.getAttribute("style") || "");
         const r = el.getBoundingClientRect();
-        if (m && r.width >= 120 && r.height >= 90) add(m[1], "image", el.getAttribute("aria-label") || "", 0, 0);
+        if (m && r.width >= 120 && r.height >= 90) add(m[1], "image", el.getAttribute("aria-label") || "", 0, 0, { thumb: m[1] });
       }
       for (const meta of document.querySelectorAll("meta[property='og:video'], meta[property='og:video:url'], meta[property='og:image']")) {
         add(meta.getAttribute("content"), meta.getAttribute("property").includes("video") ? "video" : "image", document.title);

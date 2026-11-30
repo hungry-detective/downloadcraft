@@ -766,7 +766,7 @@ impl CraftApp {
                             ToolId::StopQueue if !idle => self.stop_queue(),
                             ToolId::StopAll if !idle => self.stop_all(),
                             ToolId::StopQueue | ToolId::StopAll => {}
-                            ToolId::Queues => self.show_queues = true,
+                            ToolId::Queues => crate::queues_window::spawn(),
                             ToolId::Settings => Self::open_settings_window(),
                             ToolId::ViewCards => {
                                 self.petal_table = false;
@@ -778,10 +778,8 @@ impl CraftApp {
                             }
                             ToolId::Batch => self.do_menu_act(ctx, 11),
                             ToolId::ClearDone => self.do_menu_act(ctx, 7),
-                            ToolId::Grabber => {
-                                self.grab_notice.clear();
-                                self.show_grabber = true;
-                            }
+                            // Its own window (process), like History.
+                            ToolId::Grabber => crate::grab_window::spawn(""),
                             ToolId::ResumeSel => {
                                 // Resume what is checked; with nothing checked,
                                 // every paused row (so the button never sits
@@ -851,7 +849,7 @@ impl CraftApp {
                 HitKind::SideRow(key) => {
                     if clk {
                         if key == "Queues" {
-                            self.show_queues = true;
+                            crate::queues_window::spawn();
                         } else {
                             self.filter = key.clone();
                         }
