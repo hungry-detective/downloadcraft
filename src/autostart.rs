@@ -42,6 +42,51 @@ pub fn sync(enabled: bool) {
     }
 }
 
+/// Magnet links open in Download Craft. It is listed in Windows' "Select an
+/// app to open this 'magnet' link" and in Settings → Default apps (as a
+/// registered application with a magnet capability), and it takes magnet
+/// links itself only while no other program has them: a torrent client the
+/// user set up keeps them. A click on a magnet link runs `exe /d <link>`
+/// (the IDM-style command line), which opens the torrent's start window.
+/// Rewritten on every launch, so a moved portable copy keeps working.
+pub fn register_magnet() {
+    #[cfg(windows)]
+    {
+        let Ok(exe) = crate::platform::launch_path() else { return };
+        let open = format!("\"{}\" /d \"%1\"", exe.display());
+        let icon = format!("\"{}\",0", exe.display());
+        const PROG: &str = r"HKCU\Software\Classes\DownloadCraft.Magnet";
+        const CAPS: &str = r"HKCU\Software\DownloadCraft\Capabilities";
+        let current = reg(&["query", &format!(r"{PROG}\shell\open\command"), "/ve"])
+            .filter(|o| o.status.success())
+            .and_then(|o| parse_query(&String::from_utf8_lossy(&o.stdout)));
+        if current.as_deref() != Some(open.as_str()) {
+            let _ = reg(&["add", PROG, "/ve", "/d", "Magnet link", "/f"]);
+            let _ = reg(&["add", PROG, "/v", "URL Protocol", "/d", "", "/f"]);
+            let _ = reg(&["add", &format!(r"{PROG}\DefaultIcon"), "/ve", "/d", &icon, "/f"]);
+            let _ = reg(&["add", &format!(r"{PROG}\shell\open\command"), "/ve", "/d", &open, "/f"]);
+            let _ = reg(&["add", CAPS, "/v", "ApplicationName", "/d", "Download Craft", "/f"]);
+            let _ = reg(&["add", CAPS, "/v", "ApplicationDescription", "/d", "Download manager: files, videos and torrents", "/f"]);
+            let _ = reg(&["add", &format!(r"{CAPS}\URLAssociations"), "/v", "magnet", "/d", "DownloadCraft.Magnet", "/f"]);
+            let _ = reg(&["add", r"HKCU\Software\RegisteredApplications", "/v", "Download Craft", "/d", r"Software\DownloadCraft\Capabilities", "/f"]);
+        }
+        // Nobody opens magnet links yet (no client for this user or the
+        // PC): take them, so a click on one just works.
+        let taken = |root: &str| reg(&["query", &format!(r"{root}\magnet\shell\open\command"), "/ve"]).is_some_and(|o| o.status.success());
+        let ours = reg(&["query", r"HKCU\Software\Classes\magnet\shell\open\command", "/ve"])
+            .filter(|o| o.status.success())
+            .and_then(|o| parse_query(&String::from_utf8_lossy(&o.stdout)))
+            .is_some_and(|v| v.to_ascii_lowercase().contains("download_craft"));
+        if ours || (!taken(r"HKCU\Software\Classes") && !taken(r"HKLM\Software\Classes")) {
+            const M: &str = r"HKCU\Software\Classes\magnet";
+            let _ = reg(&["add", M, "/ve", "/d", "URL:Magnet link", "/f"]);
+            let _ = reg(&["add", M, "/v", "URL Protocol", "/d", "", "/f"]);
+            let _ = reg(&["add", &format!(r"{M}\DefaultIcon"), "/ve", "/d", &icon, "/f"]);
+            let _ = reg(&["add", &format!(r"{M}\shell\open\command"), "/ve", "/d", &open, "/f"]);
+        }
+    }
+}
+
 /// Whether this launch came from sign-in.
 pub fn is_startup_launch(args: &[String]) -> bool {
     args.iter().any(|a| a == STARTUP_ARG)

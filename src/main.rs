@@ -8,6 +8,8 @@ mod archive;
 mod app;
 mod basket;
 mod cnl;
+mod hf;
+mod social;
 mod history;
 mod subs;
 mod hosts;
@@ -159,9 +161,14 @@ fn main() -> eframe::Result<()> {
         return window_result(settings::run());
     }
     // "Get ready": what the app needs, with one-click fixes.
+    // Hugging Face models: find one, pick its files, queue them.
+    if let Some(i) = args.iter().position(|a| a == "--hf") {
+        let input = args.get(i + 1).filter(|a| !a.starts_with("--")).cloned().unwrap_or_default();
+        return window_result(hf::run(&input));
+    }
     if let Some(i) = args.iter().position(|a| a == "--torrent-files") {
         let id = args.get(i + 1).cloned().unwrap_or_default();
-        return window_result(torrent_pick::run(&id));
+        return window_result(torrent_pick::run(&id, args.iter().any(|a| a == "--start")));
     }
     if args.iter().any(|a| a == "--crash-report") {
         return window_result(crash::run());

@@ -45,7 +45,7 @@ with tempfile.TemporaryDirectory() as temp:
     if osname=='macos':
         resources=contents/'Resources';resources.mkdir(parents=True,exist_ok=True)
         stage_extensions(repo,resources)
-        (resources/'AppIcon.icns').write_bytes(icns_from_png((repo/'assets/icon.png').read_bytes()))
+        (resources/'AppIcon.icns').write_bytes(icns_from_png((repo/'assets/icon-1024.png').read_bytes()))  # 1024 px: sharp in the Dock and Finder
     shutil.copy2(repo/'RELEASE-NOTES.md',root/'README.md')
     shutil.copy2(repo/'LICENSE',root/'LICENSE')
     for license_file in (repo/'assets/fonts').glob('OFL-*.txt'):

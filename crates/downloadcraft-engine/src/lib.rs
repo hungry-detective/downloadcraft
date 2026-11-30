@@ -1,7 +1,7 @@
 ﻿//! # downloadcraft-engine
 //!
-//! A multi-connection HTTP(S) download engine â€” the one inside
-//! [Download Craft](https://github.com/hungry-detective/downloadcraft) â€” built
+//! A multi-connection HTTP(S) download engine — the one inside
+//! [Download Craft](https://github.com/hungry-detective/downloadcraft) — built
 //! on `tokio` and `reqwest`, free to use in your own downloader (MIT).
 //!
 //! What makes it fast and robust:
@@ -26,7 +26,7 @@
 //!   original URL, then through your own refresh hook (for example "resolve
 //!   the video page again"), keeping everything downloaded so far.
 //! - **Checks every reply.** Wrong `Content-Range`, a different file size, an
-//!   HTML error page instead of the file â€” all caught before they corrupt it.
+//!   HTML error page instead of the file — all caught before they corrupt it.
 //!
 //! ```no_run
 //! use downloadcraft_engine::{Control, Downloader, Job, Progress};
@@ -81,7 +81,7 @@ pub type EventFn = Arc<dyn Fn(&Event) + Send + Sync>;
 /// Tuning knobs. `Config::default()` suits most servers.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Most connections one download may use (1â€“32). Default 8.
+    /// Most connections one download may use (1–32). Default 8.
     pub connections: usize,
     /// Never split a segment into parts smaller than this. Default 1 MiB.
     pub min_split: u64,
@@ -325,24 +325,41 @@ pub enum Event {
     Restarted { reason: String },
 }
 
+/// A size as people read it: "742 B", "1.5 KB", "288.0 MB", "1.12 GB".
+fn size(n: u64) -> String {
+    const K: f64 = 1024.0;
+    let v = n as f64;
+    if v < K {
+        format!("{n} B")
+    } else if v < K * K {
+        format!("{:.1} KB", v / K)
+    } else if v < K * K * K {
+        format!("{:.1} MB", v / (K * K))
+    } else {
+        format!("{:.2} GB", v / (K * K * K))
+    }
+}
+
 impl std::fmt::Display for Event {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Event::Resumed { bytes } => write!(f, "resuming with {bytes} bytes already downloaded"),
+            Event::Resumed { bytes } => write!(f, "resuming: {} already downloaded", size(*bytes)),
+            // Sizes as people read them ("288.0 MB – 432.0 MB"), the exact
+            // bytes after them for whoever debugs a range.
             Event::Connecting { worker, from, to } => {
                 if *to == u64::MAX {
-                    write!(f, "connection {worker}: bytes {from}-")
+                    write!(f, "connection {worker}: from {} to the end  [bytes {from}-]", size(*from))
                 } else {
-                    write!(f, "connection {worker}: bytes {from}-{}", to.saturating_sub(1))
+                    write!(f, "connection {worker}: {} – {} ({})  [bytes {from}-{}]", size(*from), size(*to), size(to - from), to.saturating_sub(1))
                 }
             }
-            Event::RangesUnsupported => write!(f, "server ignores ranges: one connection, no resume"),
-            Event::Retry { worker, error } => write!(f, "connection {worker}: {error} â€” retrying"),
-            Event::ConnectionsReduced { to, reason } => write!(f, "using {to} connection(s): {reason}"),
-            Event::ConnectionsAdded { to } => write!(f, "trying {to} connections"),
-            Event::ConnectionsSettled { at } => write!(f, "{at} connections: more did not raise the speed"),
-            Event::SlowRestart { worker } => write!(f, "connection {worker} was very slow â€” reopened"),
-            Event::UrlRefreshed { url } => write!(f, "link refreshed: {url}"),
+            Event::RangesUnsupported => write!(f, "the server sends the file only whole: one connection, and no resume"),
+            Event::Retry { worker, error } => write!(f, "connection {worker} lost: {error} — trying again"),
+            Event::ConnectionsReduced { to, reason } => write!(f, "fewer connections, now {to}: {reason}"),
+            Event::ConnectionsAdded { to } => write!(f, "more connections raised the speed: trying {to}"),
+            Event::ConnectionsSettled { at } => write!(f, "staying at {at} connections: more did not raise the speed"),
+            Event::SlowRestart { worker } => write!(f, "connection {worker} was much slower than the others: reopened it"),
+            Event::UrlRefreshed { url } => write!(f, "the link expired: got a fresh one ({})", url.split('?').next().unwrap_or(url)),
             Event::Restarted { reason } => write!(f, "starting over: {reason}"),
         }
     }
@@ -513,7 +530,7 @@ impl Downloader {
         self
     }
 
-    /// Every connection holds a permit of this semaphore while it runs â€” a
+    /// Every connection holds a permit of this semaphore while it runs — a
     /// cap on connections to one server across many downloads.
     pub fn connection_gate(mut self, gate: Arc<tokio::sync::Semaphore>) -> Self {
         self.gate = Some(gate);

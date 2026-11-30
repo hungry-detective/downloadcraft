@@ -154,13 +154,15 @@ fn launch_main() {
 }
 
 fn centered_window(title: &str, w: f32, h: f32) -> eframe::NativeOptions {
+    let own = !crate::platform::system_title_bar();
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id(crate::platform::app_id())
         .with_title(title)
-        .with_inner_size([w, h])
-        .with_min_inner_size([w - 40.0, h - 40.0])
+        .with_inner_size([w, if own { h } else { h - 40.0 }])
         .with_always_on_top()
-        .with_resizable(true);
+        .with_resizable(false)
+        .with_decorations(!own)
+        .with_transparent(own);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
@@ -172,13 +174,80 @@ fn center_on_first(ctx: &egui::Context, done: &mut bool, w: f32, h: f32) {
         return;
     }
     // Retries until the monitor geometry is known, then lands in the middle of
-    // the work area (taskbar excluded).
+    // the work area (taskbar excluded), in front.
     if crate::model::center_window(ctx, egui::vec2(w, h)) {
         *done = true;
+        crate::platform::bring_to_front();
     }
 }
 
+/// The card and title bar these small windows share with the app's other
+/// windows. Returns the card's top-left (as if the title bar were there)
+/// and whether the window was closed.
+fn frame_and_title(ui: &mut egui::Ui, title: &str, w: f32) -> (egui::Pos2, bool) {
+    use crate::app::pl;
+    use crate::dm::*;
+    use crate::shaped::ShapeText;
+    let own = !crate::platform::system_title_bar();
+    let ctx = ui.ctx().clone();
+    let card = ui.max_rect();
+    let o = card.min - egui::vec2(0.0, if own { 0.0 } else { 40.0 });
+    let p = ui.painter().clone();
+    p.rect(card, if own { 8.0 } else { 0.0 }, pl().dm_card, egui::Stroke::new(1.0_f32, pl().dm_line), egui::StrokeKind::Inside);
+    if !own {
+        return (o, false);
+    }
+    dm_mark(&p, egui::Rect::from_min_size(o + egui::vec2(15.0, 11.0), egui::Vec2::splat(18.0)));
+    p.stext(o + egui::vec2(41.0, 20.0), egui::Align2::LEFT_CENTER, title, semi(13.0), pl().dm_txt);
+    p.line_segment([o + egui::vec2(1.0, 39.5), o + egui::vec2(w - 1.0, 39.5)], egui::Stroke::new(1.0_f32, pl().dm_line));
+    if ui.interact(egui::Rect::from_min_size(o, egui::vec2(w - 50.0, 39.0)), egui::Id::new("small-head"), egui::Sense::click_and_drag()).drag_started() {
+        crate::platform::start_drag(&ctx);
+    }
+    let r = egui::Rect::from_center_size(o + egui::vec2(w - 21.0, 20.0), egui::Vec2::splat(12.0));
+    let b = ui.interact(r.expand(6.0), egui::Id::new("small-close"), egui::Sense::click());
+    if b.hovered() {
+        p.rect_filled(r.expand(4.0), DM_RAD, pl().dm_hover2);
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    dm_icon(&p, r, DmIcon::Close, pl().dm_dim, 2.0);
+    (o, b.clicked())
+}
+
+/// A button in the app's style: filled in the accent (`primary`) or flat.
+fn small_btn(ui: &egui::Ui, r: egui::Rect, id: &str, label: &str, primary: bool) -> bool {
+    use crate::app::pl;
+    use crate::dm::*;
+    use crate::shaped::ShapeText;
+    let p = ui.painter();
+    let b = ui.interact(r, egui::Id::new(("small-btn", id)), egui::Sense::click());
+    if b.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if primary {
+        dm_gradient(p, r, DM_RAD, DM_ACC(), DM_ACC2());
+        if b.hovered() {
+            p.rect_filled(r, DM_RAD, egui::Color32::from_white_alpha(22));
+        }
+        p.stext(r.center(), egui::Align2::CENTER_CENTER, label, semi(12.5), egui::Color32::WHITE);
+    } else {
+        btn_flat(p, r, b.hovered(), label);
+    }
+    let _ = pl();
+    b.clicked()
+}
+
+fn close_now(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        std::process::exit(0);
+    });
+}
+
 // ---------------------------------------------------------------- basket ---
+
+const BW: f32 = 420.0;
+const BH: f32 = 500.0;
 
 struct BasketApp {
     url: String,
@@ -229,13 +298,25 @@ impl BasketApp {
         };
         self.refresh();
     }
+
+    fn add(&mut self) {
+        if self.url.trim().is_empty() {
+            return;
+        }
+        let r = queue_one(&self.url);
+        self.notice = if r == "queued" { "Queued.".to_string() } else { r.to_string() };
+        if r == "queued" {
+            self.url.clear();
+        }
+        self.refresh();
+    }
 }
 
 /// Entry point for `--basket`.
 pub fn run_basket() -> eframe::Result<()> {
     let mut app = BasketApp {
         url: String::new(),
-        notice: "Paste a URL, or drop .txt / .url files here.".to_string(),
+        notice: "Paste a link, or drop .txt / .url files here.".to_string(),
         centered: false,
         items: Vec::new(),
         last: std::time::Instant::now() - std::time::Duration::from_secs(10),
@@ -243,10 +324,10 @@ pub fn run_basket() -> eframe::Result<()> {
     app.refresh();
     eframe::run_native(
         "Drop Basket",
-        centered_window("Drop Basket", 420.0, 520.0),
+        centered_window("Drop Basket", BW, BH),
         Box::new(|cc| {
             crate::platform::guard_gpu(cc);
-            crate::app::setup_fonts(cc);
+            crate::fonts::install(cc, true);
             // Spawned as its own process: pick up whatever theme `ui.json`
             // holds (written by the main app / the Settings window).
             crate::app::apply_theme(&cc.egui_ctx, &crate::app::stored_theme());
@@ -256,52 +337,83 @@ pub fn run_basket() -> eframe::Result<()> {
 }
 
 impl eframe::App for BasketApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        center_on_first(ctx, &mut self.centered, 420.0, 520.0);
+        use crate::app::pl;
+        use crate::dm::*;
+        use crate::shaped::ShapeText;
+        center_on_first(ctx, &mut self.centered, BW, BH);
         self.ingest_drops(ctx);
         if self.last.elapsed() >= std::time::Duration::from_secs(2) {
             self.refresh();
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Drop Basket");
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.url)
-                        .hint_text("https://…")
-                        .desired_width(f32::INFINITY),
-                );
-                if ui.button("Add").clicked() && !self.url.trim().is_empty() {
-                    self.notice = queue_one(&self.url).to_string();
-                    if self.notice == "queued" {
-                        self.url.clear();
-                    }
-                    self.refresh();
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close_now(ctx);
+            return;
+        }
+        let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+            let (o, closed) = frame_and_title(ui, "Drop Basket", BW);
+            if closed {
+                close_now(ui.ctx());
+                return;
+            }
+            let p = ui.painter().clone();
+            let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(o + egui::vec2(x, y), egui::vec2(w, h));
+            let wi = BW - 2.0 * DM_X;
+            // ---- a link ----
+            let field = at(DM_X, 52.0, wi - 84.0, DM_BOX_H);
+            dm_field(ui, "basket-url", field, field.max.x - 13.0, &mut self.url, "https://…", false);
+            if small_btn(ui, at(DM_X + wi - 76.0, 52.0, 76.0, DM_BOX_H), "add", "Add", true) || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                self.add();
+            }
+            p.stext(o + egui::vec2(DM_X, 52.0 + DM_BOX_H + 14.0), egui::Align2::LEFT_CENTER, elide_mid(&p, &self.notice, reg(11.0), wi), reg(11.0), pl().dm_dim);
+            // ---- the drop area ----
+            let drop = at(DM_X, 116.0, wi, 70.0);
+            let edge = if hovering_files { DM_ACC() } else { pl().dm_box_bd };
+            p.rect_filled(drop, DM_RAD, if hovering_files { DM_ACC().gamma_multiply(0.12) } else { pl().dm_line.gamma_multiply(0.4) });
+            p.add(egui::Shape::dashed_line(
+                &[drop.left_top(), drop.right_top(), drop.right_bottom(), drop.left_bottom(), drop.left_top()],
+                egui::Stroke::new(1.2_f32, edge),
+                6.0,
+                4.0,
+            ));
+            p.stext(drop.center() - egui::vec2(0.0, 8.0), egui::Align2::CENTER_CENTER, "Drop .txt or .url files here", semi(12.0), if hovering_files { DM_ACC() } else { pl().dm_txt });
+            p.stext(drop.center() + egui::vec2(0.0, 12.0), egui::Align2::CENTER_CENTER, "every link in them is queued", reg(10.5), pl().dm_dim);
+            // ---- the queue, newest first ----
+            let ly = 200.0;
+            p.stext(o + egui::vec2(DM_X, ly + 8.0), egui::Align2::LEFT_CENTER, format!("{} in the queue", self.items.len()), reg(11.0), pl().dm_lbl);
+            let list = at(DM_X, ly + 22.0, wi, BH - ly - 22.0 - 16.0);
+            dm_box(&p, list);
+            let mut y = list.min.y + 6.0;
+            for d in self.items.iter().rev().take(10) {
+                if y + 26.0 > list.max.y {
+                    break;
                 }
-            });
-            ui.small(&self.notice);
-            ui.separator();
-            ui.label(format!("{} item(s) in queue", self.items.len()));
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                let mut rev: Vec<&DownloadItem> = self.items.iter().collect();
-                rev.reverse();
-                for d in rev.iter().take(12) {
-                    ui.horizontal(|ui| {
-                        ui.label(d.status.label());
-                        ui.monospace(d.filename.clone());
-                    });
-                }
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Close").clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            });
+                let dot = match d.status {
+                    crate::model::Status::Completed => DM_OK,
+                    crate::model::Status::Downloading => DM_ACC(),
+                    crate::model::Status::Failed(_) => egui::Color32::from_rgb(0xef, 0x44, 0x44),
+                    _ => DM_YEL,
+                };
+                p.circle_filled(egui::pos2(list.min.x + 14.0, y + 12.0), 3.5, dot);
+                crate::fonts::ensure_text(ui.ctx(), &d.filename);
+                p.stext(egui::pos2(list.min.x + 26.0, y + 12.0), egui::Align2::LEFT_CENTER, elide_mid(&p, &d.filename, reg(11.5), wi - 110.0), reg(11.5), pl().dm_txt);
+                p.stext(egui::pos2(list.max.x - 10.0, y + 12.0), egui::Align2::RIGHT_CENTER, d.status.label(), reg(10.5), pl().dm_dim);
+                y += 26.0;
+            }
         });
     }
 }
 
 // ------------------------------------------------------------------ mini ---
+
+const MW: f32 = 360.0;
+const MH: f32 = 210.0;
 
 struct MiniApp {
     centered: bool,
@@ -317,10 +429,10 @@ pub fn run_mini() -> eframe::Result<()> {
     refresh_mini(&mut app);
     eframe::run_native(
         "Download Craft Mini",
-        centered_window("Download Craft Mini", 340.0, 230.0),
+        centered_window("Download Craft Mini", MW, MH),
         Box::new(|cc| {
             crate::platform::guard_gpu(cc);
-            crate::app::setup_fonts(cc);
+            crate::fonts::install(cc, true);
             // Spawned as its own process: pick up whatever theme `ui.json`
             // holds (written by the main app / the Settings window).
             crate::app::apply_theme(&cc.egui_ctx, &crate::app::stored_theme());
@@ -381,35 +493,56 @@ fn refresh_mini(app: &mut MiniApp) {
 }
 
 impl eframe::App for MiniApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        center_on_first(ctx, &mut self.centered, 340.0, 230.0);
+        use crate::app::pl;
+        use crate::dm::*;
+        use crate::shaped::ShapeText;
+        center_on_first(ctx, &mut self.centered, MW, MH);
         refresh_mini(self);
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading(format!("{} active · {} queued", self.active, self.queued));
-            ui.label(if self.speed > 0.0 {
-                format!("{}/s", crate::model::format_bytes(self.speed as u64))
-            } else {
-                "-".to_string()
-            });
-            ui.add(egui::ProgressBar::new(self.frac).desired_height(10.0).show_percentage());
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.button("Open main").clicked() {
-                    launch_main();
-                }
-                if ui.button("Pause all").clicked() {
-                    send_cmd("pause_all");
-                }
-                if ui.button("Resume").clicked() {
-                    send_cmd("resume_all");
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Close").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                });
-            });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close_now(ctx);
+            return;
+        }
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+            let (o, closed) = frame_and_title(ui, "Download Craft Mini", MW);
+            if closed {
+                close_now(ui.ctx());
+                return;
+            }
+            let p = ui.painter().clone();
+            let wi = MW - 2.0 * DM_X;
+            let line = format!(
+                "{} downloading · {} waiting",
+                self.active, self.queued
+            );
+            p.stext(o + egui::vec2(DM_X, 62.0), egui::Align2::LEFT_CENTER, line, semi(14.0), pl().dm_txt);
+            let speed = if self.speed > 0.0 { format!("{}/s", crate::model::format_bytes(self.speed as u64)) } else { "idle".to_string() };
+            p.stext(o + egui::vec2(DM_X + wi, 62.0), egui::Align2::RIGHT_CENTER, speed, semi(13.0), DM_ACC());
+            // ---- everything running, as one bar ----
+            let bar = egui::Rect::from_min_size(o + egui::vec2(DM_X, 84.0), egui::vec2(wi, 10.0));
+            p.rect_filled(bar, 5.0, pl().dm_trough);
+            let frac = crate::app::smooth_frac(ui.ctx(), 0, self.frac);
+            if frac > 0.0 {
+                dm_gradient_x(&p, egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * frac, bar.height())), 5.0, DM_ACC(), DM_ACC2());
+            }
+            p.stext(o + egui::vec2(DM_X + wi, 108.0), egui::Align2::RIGHT_CENTER, format!("{:.0}%", self.frac * 100.0), reg(11.0), pl().dm_dim);
+            // ---- what to do ----
+            let by = MH - 58.0;
+            let bw = (wi - 16.0) / 3.0;
+            if small_btn(ui, egui::Rect::from_min_size(o + egui::vec2(DM_X, by), egui::vec2(bw, 36.0)), "open", "Open app", true) {
+                launch_main();
+            }
+            if small_btn(ui, egui::Rect::from_min_size(o + egui::vec2(DM_X + bw + 8.0, by), egui::vec2(bw, 36.0)), "pause", "Pause all", false) {
+                send_cmd("pause_all");
+            }
+            if small_btn(ui, egui::Rect::from_min_size(o + egui::vec2(DM_X + 2.0 * (bw + 8.0), by), egui::vec2(bw, 36.0)), "resume", "Resume", false) {
+                send_cmd("resume_all");
+            }
         });
     }
 }

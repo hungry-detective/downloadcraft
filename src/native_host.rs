@@ -412,6 +412,57 @@ fn recording_name_ok(name: &str, ext: &str) -> bool {
     (ext == "mp4" || ext == "webm") && name.contains("[recording]")
 }
 
+/// A long recording (a meeting) written to disk as it is made, so the
+/// browser holds none of it: `{"type":"recChunk","fetchId":<id>,"chunk":
+/// <base64>}` appends a piece to `<download folder>/Recordings/.<id>.part`;
+/// the last one (`"done":true`, with `"title"` and `"mime"`) names the file
+/// "<title> [recording].mp4", tidies it (FFmpeg, no re-encoding) and lists
+/// it as a finished download. `"action":"abort"` throws the piece file away.
+fn rec_chunk(msg: &Incoming) -> Result<serde_json::Value, String> {
+    use std::io::Write;
+    let id: String = msg.fetch_id.as_deref().unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect();
+    if id.is_empty() {
+        return Err("no recording id".into());
+    }
+    let save = crate::model::ui_pref_str("save_dir", "");
+    let root = if save.trim().is_empty() { dirs::download_dir().ok_or("no download folder")? } else { std::path::PathBuf::from(save.trim()) };
+    let dir = root.join("Recordings");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("could not make the Recordings folder: {e}"))?;
+    let part = dir.join(format!(".{id}.part"));
+    if msg.action.as_deref() == Some("abort") {
+        let _ = std::fs::remove_file(&part);
+        return Ok(serde_json::json!({ "ok": true }));
+    }
+    if let Some(b64) = msg.chunk.as_deref().filter(|c| !c.is_empty()) {
+        let bytes = crate::model::base64_decode(b64).ok_or("a piece of the recording was damaged")?;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&part).map_err(|e| format!("could not write the recording: {e}"))?;
+        f.write_all(&bytes).map_err(|e| format!("could not write the recording: {e}"))?;
+    }
+    if !msg.done {
+        let len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        return Ok(serde_json::json!({ "ok": true, "size": len }));
+    }
+    if !part.is_file() {
+        return Err("nothing was recorded".into());
+    }
+    let ext = if msg.mime.as_deref().unwrap_or("").contains("mp4") { "mp4" } else { "webm" };
+    let title = crate::engine::sanitize_filename(msg.title.as_deref().unwrap_or("Recording").trim());
+    let title: String = title.chars().take(90).collect();
+    let dest = crate::model::conflict_free_dest(&dir.join(format!("{title} [recording].{ext}")));
+    std::fs::rename(&part, &dest).map_err(|e| format!("could not name the recording: {e}"))?;
+    // Length and seeking that work in every player; kept as it is without FFmpeg.
+    let _ = remux_recording(&dest.to_string_lossy());
+    let len = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+    let name = dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut item = crate::model::DownloadItem::new(0, format!("file:///{}", dest.display()), name, dir.to_string_lossy().to_string(), 1);
+    item.total_bytes = Some(len);
+    item.downloaded_bytes = len;
+    item.referer = msg.page_url.clone().unwrap_or_default();
+    item.description = "Recorded in the browser".into();
+    let _ = crate::model::record_finished(&mut item);
+    Ok(serde_json::json!({ "ok": true, "path": dest.to_string_lossy(), "size": len }))
+}
+
 fn record_browser_download(msg: &Incoming) -> Result<(), String> {
     let url = msg.url.clone().filter(|u| u.starts_with("http")).unwrap_or_default();
     let path = std::path::PathBuf::from(msg.filename.clone().unwrap_or_default());
@@ -1097,6 +1148,10 @@ pub fn run() -> eframe::Result<()> {
             }
             "setPrefs" => match msg.prefs.as_ref().map(set_prefs).unwrap_or(Ok(())) {
                 Ok(()) => write_message(&Reply::ok()),
+                Err(e) => write_message(&Reply::err(e)),
+            },
+            "recChunk" => match rec_chunk(&msg) {
+                Ok(v) => write_value(&v),
                 Err(e) => write_message(&Reply::err(e)),
             },
             "pageFetchChunk" => match page_fetch_chunk(&msg) {

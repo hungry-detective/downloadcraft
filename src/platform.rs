@@ -29,7 +29,7 @@ pub fn native_options(viewport: egui::ViewportBuilder) -> eframe::NativeOptions 
 
 /// The processes whose window keeps Windows' own title bar and frame.
 #[cfg(windows)]
-pub const FRAMED_ARGS: [&str; 6] = ["--links", "--basket", "--mini", "--torrent-files", "--history", "--subs"];
+pub const FRAMED_ARGS: [&str; 1] = ["--links"];
 
 /// A window with Windows' frame, on Windows 10, draws with Direct3D (issue
 /// #29). With OpenGL, some Windows 10 drivers keep the compositor from
@@ -68,6 +68,15 @@ pub fn software_renderer() -> bool {
     renderer_file()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .is_some_and(|s| s.trim() == "d3d")
+}
+
+/// Settings → Appearance → Draw with: Direct3D (`true`) or OpenGL, for the
+/// windows opened from the next start on.
+#[cfg(windows)]
+pub fn set_renderer(direct3d: bool) {
+    if let Some(p) = renderer_file() {
+        let _ = std::fs::write(p, if direct3d { "d3d" } else { "gl" });
+    }
 }
 
 /// Remember that OpenGL failed: every later window (and launch) uses Direct3D.
@@ -298,6 +307,21 @@ pub fn open(path: &Path, reveal: bool) {
 }
 /// A short system sound: "done" or "failed" (best effort, never blocks).
 pub fn play_sound(ok: bool) {
+    // Windows' own notification sounds: "Asterisk"/"Critical Stop" are
+    // silent in many sound schemes, so the finished sound was often nothing.
+    #[cfg(windows)]
+    {
+        let media = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into()).join("Media");
+        let names: &[&str] = if ok {
+            &["Windows Notify System Generic.wav", "notify.wav", "tada.wav"]
+        } else {
+            &["Windows Critical Stop.wav", "Windows Foreground.wav", "chord.wav"]
+        };
+        if let Some(f) = names.iter().map(|n| media.join(n)).find(|p| p.is_file()) {
+            play_wav(&f.to_string_lossy());
+            return;
+        }
+    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
@@ -321,11 +345,78 @@ pub fn play_sound(ok: bool) {
 /// One of the Sounds page's events ("complete", "failed", "queue_start",
 /// "queue_done"), when it is switched on there.
 pub fn play_event(event: &str) {
-    let legacy = crate::model::ui_pref_bool("sounds", false) && (event == "complete" || event == "failed");
+    // The same defaults as the Sounds page shows: finished and failed on
+    // (they read as on there but played nothing until switched by hand),
+    // unless the switch from before that page was turned off.
+    let main = event == "complete" || event == "failed";
+    let legacy = crate::model::ui_pref_bool("sounds", main) && main;
     if !crate::model::ui_pref_bool(&format!("sound_{event}"), legacy) {
         return;
     }
     play_sound_file(event, &crate::model::ui_pref_str(&format!("sound_{event}_file"), ""));
+}
+
+#[cfg(windows)]
+fn play_wav(file: &str) {
+    #[link(name = "winmm")]
+    extern "system" {
+        fn PlaySoundW(sound: *const u16, module: isize, flags: u32) -> i32;
+    }
+    const SND_ASYNC: u32 = 0x0001;
+    const SND_NODEFAULT: u32 = 0x0002;
+    const SND_FILENAME: u32 = 0x0002_0000;
+    let wide: Vec<u16> = file.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is NUL-terminated; SND_ASYNC copies what it needs.
+    unsafe { PlaySoundW(wide.as_ptr(), 0, SND_FILENAME | SND_ASYNC | SND_NODEFAULT) };
+}
+
+/// Bring this process's window in front of whatever app the user is in.
+/// A window opened by a background app (the Download complete dialog, the
+/// start windows) is not allowed to take the focus, so Windows left it
+/// behind the app in use. Joining the input of the app in front for a
+/// moment lets it come forward; it is also raised to the top of the stack.
+pub fn bring_to_front() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+        use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        static FOUND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+        unsafe extern "system" fn each(hwnd: HWND, _: LPARAM) -> i32 {
+            let mut pid = 0u32;
+            let thread = GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != std::process::id() || thread != GetCurrentThreadId() || IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut r: RECT = std::mem::zeroed();
+            if GetWindowRect(hwnd, &mut r) == 0 || r.right - r.left < 40 || r.bottom - r.top < 40 {
+                return 1;
+            }
+            FOUND.store(hwnd as isize, std::sync::atomic::Ordering::SeqCst);
+            0
+        }
+        FOUND.store(0, std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: an enumeration of this thread's own windows, then plain
+        // window calls on the one found.
+        unsafe {
+            EnumWindows(Some(each), 0);
+            let hwnd = FOUND.load(std::sync::atomic::Ordering::SeqCst) as HWND;
+            if hwnd.is_null() {
+                return;
+            }
+            let fg = GetForegroundWindow();
+            let me = GetCurrentThreadId();
+            let other = if fg.is_null() { 0 } else { GetWindowThreadProcessId(fg, std::ptr::null_mut()) };
+            let joined = other != 0 && other != me && AttachThreadInput(me, other, 1) != 0;
+            ShowWindow(hwnd, SW_SHOW);
+            SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            if joined {
+                AttachThreadInput(me, other, 0);
+            }
+        }
+    }
 }
 
 /// Play `file` (a .wav), or the system sound for `event` when it is empty
@@ -1252,6 +1343,13 @@ pub fn keep_system_awake(_on: bool) {}
 /// mark set, and every later drag and resize was ignored: the window stayed
 /// stuck where it was (issue #28). The system command has no such state.
 pub fn start_drag(ctx: &egui::Context) {
+    // Only while the mouse button is still held (issue #38). On a slow
+    // frame a quick click on the title bar is already over when the app
+    // sees it; a move started then has no button to end it, so Windows
+    // glued the window to the mouse until the next click.
+    if !primary_button_held(ctx) {
+        return;
+    }
     #[cfg(windows)]
     if let Some(hwnd) = active_window() {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
@@ -1294,6 +1392,27 @@ pub fn begin_resize(ctx: &egui::Context, dir: egui::viewport::ResizeDirection) {
         return;
     }
     ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+}
+
+/// Whether the primary mouse button is down right now: asked of Windows
+/// (what the mouse is doing now, not what this frame's input said), with
+/// swapped buttons honoured; elsewhere, egui's own state.
+fn primary_button_held(ctx: &egui::Context) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+        let _ = ctx;
+        // SAFETY: plain queries.
+        unsafe {
+            let key = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+            (GetAsyncKeyState(key as i32) as u16 & 0x8000) != 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        ctx.input(|i| i.pointer.primary_down())
+    }
 }
 
 /// This thread's active window: the one the user just pressed on (each of

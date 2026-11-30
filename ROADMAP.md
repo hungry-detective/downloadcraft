@@ -35,19 +35,15 @@ What is known to be unfinished, in no particular order. Remove an entry when it 
 ## Speed
 
 - **Benchmark against MDM** on the same files and servers, and record the numbers.
-- More connections by default (8 now) when a server allows them.
 - Keep a connection's TCP/TLS session when its part is split, instead of
-  opening a new one for the next piece.
-- Less locking per received chunk (one shared map lock today), and socket
-  receive buffers sized for fast links.
+  opening a new one for the next piece. (Connections now grow 8 → 12 → 16
+  within about 4 s: `tools/bench/grow.py` measures it.)
+- `app/mod.rs` still holds `update()`, one 3,400-line function that draws
+  the whole main window: split it into parts (toolbar, list, side bar,
+  dialogs) one at a time, checking the window after each.
 
 ## Smaller items
 
-- **The command line cannot download a torrent while the app runs:** both want
-  the same DHT port ("Only one usage of each socket address"). The CLI should
-  hand torrents to the running app, or use another port.
-- **macOS icon:** `assets/icon.png` is 256×256, so the largest Dock and Finder
-  sizes are soft. A 1024×1024 source would fix it.
 - **Not yet checked in the running app:** the four layout thumbnails in
   Settings → Appearance at small widths, the torrent peer table's Client column,
   the restore icon of a maximized window, and the search box when focused.

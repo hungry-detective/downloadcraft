@@ -94,7 +94,7 @@ fn recent_activity() -> String {
     lines[lines.len().saturating_sub(12)..].iter().map(|l| redact(l)).collect::<Vec<_>>().join("\n")
 }
 
-fn system() -> String {
+pub(crate) fn system() -> String {
     #[cfg(windows)]
     {
         let build = crate::platform::windows_build();
@@ -113,7 +113,7 @@ fn look() -> String {
     let scale = crate::model::ui_pref_str("ui_scale", "");
     let lang = crate::model::ui_pref_str("language", "en");
     #[cfg(windows)]
-    let renderer = if crate::platform::software_renderer() { "Direct3D 12 / WARP" } else { "OpenGL" };
+    let renderer = if crate::platform::software_renderer() { "Direct3D 12" } else { "OpenGL" };
     #[cfg(not(windows))]
     let renderer = "OpenGL";
     let frame = if crate::platform::system_title_bar() { "Windows title bar" } else { "app title bar" };
@@ -322,6 +322,46 @@ The next start draws with Direct3D instead of OpenGL."
     Some(path)
 }
 
+/// The app's own reader for a site (YouTube, X, TikTok, Facebook) could not
+/// read a video for a reason it does not know, and yt-dlp downloaded it
+/// instead: the site has probably changed and the reader needs a fix. The
+/// report window opens so the user can say so in one click. Expected
+/// refusals (a sign-in, a private or removed post, a live stream, an age
+/// check) are not reported, and each site's at most once a day.
+pub fn reader_failed(site: &str, error: &str) {
+    let low = error.to_ascii_lowercase();
+    const EXPECTED: &[&str] = &[
+        "sign", "log in", "login", "private", "removed", "age", "live", "cancelled", "members", "premiere",
+        "not available", "unavailable", "does not show", "no video", "has no", "copyright", "region", "country",
+        "network", "timed out", "dns", "connect", "proxy", "drm",
+    ];
+    if EXPECTED.iter().any(|w| low.contains(w)) {
+        return;
+    }
+    let Some(dir) = reports_dir() else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    let stamp = dir.join(format!("reader-{}.txt", site.to_ascii_lowercase()));
+    let fresh = std::fs::metadata(&stamp)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().map_or(true, |e| e < Duration::from_secs(24 * 3600)));
+    if fresh || dir.join("pending.txt").is_file() {
+        return;
+    }
+    let _ = std::fs::write(&stamp, b"");
+    let report = compose(
+        "reader",
+        &redact(error),
+        &format!("the app's own {site} reader"),
+        "What happened",
+        &format!("The app could not read the video itself; yt-dlp downloaded it instead (slower). {site} has probably changed."),
+    );
+    let name = format!("reader-{}-{}.txt", site.to_ascii_lowercase(), chrono::Local::now().format("%Y%m%d-%H%M%S"));
+    if std::fs::write(dir.join(&name), &report).is_ok() {
+        let _ = std::fs::write(dir.join("pending.txt"), name);
+        offer_if_pending();
+    }
+}
+
 /// At start: a crash is waiting to be reported, so open the report window.
 pub fn offer_if_pending() {
     let Some(dir) = reports_dir() else { return };
@@ -354,18 +394,25 @@ pub(crate) fn issue_url(report: &str) -> String {
         let at = cut.rfind(' ').unwrap_or(cut.len());
         format!("{}…", cut[..at].trim_end_matches([',', ';', ':', ' ']))
     };
-    let what = if field("Kind") == "freeze" { "Freeze" } else { "Crash" };
+    let what = match field("Kind").as_str() {
+        "freeze" => "Freeze",
+        "reader" => "Reader",
+        _ => "Crash",
+    };
     let title = format!("{what} in {}: {}", crate::model::APP_VERSION, if short.is_empty() { "unexpected error".into() } else { short });
     let mut details = report.to_string();
     // GitHub refuses very long new-issue links.
     if details.chars().count() > 5200 {
         details = details.chars().take(5200).collect::<String>() + "\n…";
     }
-    let body = format!(
+    let body = if what == "Reader" { format!(
+        "**The video's page**\n<!-- Paste the address of a public video or post that shows it, if you can -->\n\n\n\
+         **Details filled in by Download Craft**\n```\n{details}\n```\n"
+    ) } else { format!(
         "**What I was doing when it happened**\n<!-- For example: downloading a YouTube video, pausing a download, opening Settings -->\n\n\n\
          **Can it happen again?**\n<!-- Every time / sometimes / once -->\n\n\n\
          **Details filled in by Download Craft**\n```\n{details}\n```\n"
-    );
+    ) };
     let enc = |s: &str| -> String {
         s.bytes()
             .map(|b| match b {
@@ -374,7 +421,7 @@ pub(crate) fn issue_url(report: &str) -> String {
             })
             .collect()
     };
-    let label = if what == "Freeze" { "freeze" } else { "crash" };
+    let label = what.to_ascii_lowercase();
     format!("{REPO}/issues/new?title={}&body={}&labels={label}", enc(&title), enc(&body))
 }
 
@@ -385,6 +432,8 @@ struct CrashApp {
     part: String,
     /// The window froze (rather than crashed).
     freeze: bool,
+    /// A site reader needs a fix: the site's name ("TikTok").
+    reader: Option<String>,
     details: bool,
     placed: bool,
     height: f32,
@@ -414,7 +463,10 @@ pub fn run() -> eframe::Result<()> {
         .unwrap_or_default();
     let part = field("Part").unwrap_or_else(|| "Download Craft".into());
     let freeze = field("Kind").as_deref() == Some("freeze");
-    let app = CrashApp { name, report, error, part, freeze, details: false, placed: false, height: H_SHORT };
+    let reader = (field("Kind").as_deref() == Some("reader")).then(|| {
+        field("Where").unwrap_or_default().trim_start_matches("the app's own ").trim_end_matches(" reader").to_string()
+    });
+    let app = CrashApp { name, report, error, part, freeze, reader, details: false, placed: false, height: H_SHORT };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Download Craft — problem report")
         .with_app_id(crate::platform::app_id())
@@ -512,8 +564,16 @@ impl CrashApp {
         p.circle_filled(mark, 20.0, warn.gamma_multiply(0.18));
         p.stext(mark, egui::Align2::CENTER_CENTER, "!", semi(22.0), warn);
         let tx = x0 + 56.0;
-        p.stext(egui::pos2(tx, y + 4.0), egui::Align2::LEFT_TOP, if self.freeze { "Download Craft stopped responding" } else { "Download Craft ran into a problem last time" }, semi(15.5), t.txt);
-        let what = format!("In the {}", self.part);
+        let headline = match &self.reader {
+            Some(site) => format!("The app's {site} reader needs a fix"),
+            None if self.freeze => "Download Craft stopped responding".to_string(),
+            None => "Download Craft ran into a problem last time".to_string(),
+        };
+        p.stext(egui::pos2(tx, y + 4.0), egui::Align2::LEFT_TOP, headline, semi(15.5), t.txt);
+        let what = match &self.reader {
+            Some(site) => format!("yt-dlp downloaded the video instead, more slowly. {site} has probably changed."),
+            None => format!("In the {}", self.part),
+        };
         p.stext(egui::pos2(tx, y + 26.0), egui::Align2::LEFT_TOP, &what, reg(12.5), t.dim);
         y += 58.0;
 

@@ -498,6 +498,8 @@ struct ProgressApp {
     speed_hist: std::collections::VecDeque<f64>,
     /// Tail of this download's log (Log tab), re-read once a second.
     log_lines: Vec<String>,
+    /// When "Copy log" was pressed (a short "Copied").
+    log_copied: Option<Instant>,
     log_at: Instant,
     /// Where the window opens and stays: where the user last left it
     /// (issue #27), else the middle of the work area.
@@ -553,7 +555,7 @@ impl ProgressApp {
             self.log_at = Instant::now();
             self.log_lines = crate::engine::job_log_path(&self.id.to_string())
                 .and_then(|p| std::fs::read_to_string(p).ok())
-                .map(|t| t.lines().rev().take(13).map(str::to_string).collect::<Vec<_>>().into_iter().rev().collect())
+                .map(|t| t.lines().rev().take(600).map(str::to_string).collect::<Vec<_>>().into_iter().rev().collect())
                 .unwrap_or_default();
         }
         // Queue file lags live counters: prefer the snapshot while active.
@@ -745,6 +747,7 @@ fn new_window(id: u64, cascade: f32) -> Option<ProgressApp> {
         frames: 0,
         speed_hist: Default::default(),
         log_lines: Vec::new(),
+        log_copied: None,
         log_at: Instant::now().checked_sub(Duration::from_secs(5)).unwrap_or_else(Instant::now),
         id,
         spot: crate::model::WindowSpot::new("pos_progress"),
@@ -1506,17 +1509,54 @@ impl ProgressApp {
             );
             return;
         }
-        let font = egui::FontId::monospace(10.0);
-        for (i, line) in self.log_lines.iter().enumerate() {
-            let shown = elide_mid(&p, line, font.clone(), PROG_W);
-            p.stext(
-                egui::pos2(o.x + PAD_X, o.y + 80.0 + i as f32 * 13.5),
-                egui::Align2::LEFT_TOP,
-                shown,
-                font.clone(),
-                pl().dm_txt,
-            );
+        // Copy the whole log (to paste into a report), or open its file.
+        let ctx = ui.ctx().clone();
+        let mut right = o.x + PAD_X + PROG_W;
+        for (label, act) in [("Open file", 1u8), ("Copy log", 0u8)] {
+            let w = p.layout_no_wrap(label.to_string(), reg(10.5), pl().dm_dim).size().x + 14.0;
+            let r = egui::Rect::from_min_size(egui::pos2(right - w, o.y + 76.0), egui::vec2(w, 20.0));
+            let b = ui.interact(r, egui::Id::new(("log-act", act)), egui::Sense::click());
+            if b.hovered() {
+                p.rect_filled(r, 5.0, pl().dm_hover);
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            p.stext(r.center(), egui::Align2::CENTER_CENTER, label, reg(10.5), if b.hovered() { pl().dm_txt } else { pl().dm_dim });
+            if b.clicked() {
+                let path = crate::engine::job_log_path(&self.id.to_string());
+                if act == 0 {
+                    let all = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_else(|| self.log_lines.join("
+"));
+                    ctx.copy_text(all);
+                    self.log_copied = Some(Instant::now());
+                } else if let Some(p) = path {
+                    open_path(&p);
+                }
+            }
+            right -= w + 6.0;
         }
+        if self.log_copied.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            p.stext(egui::pos2(right - 4.0, o.y + 86.0), egui::Align2::RIGHT_CENTER, "Copied", reg(10.5), DM_OK);
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
+        // Every line, wrapped and scrollable, the newest at the bottom.
+        let area = egui::Rect::from_min_size(egui::pos2(o.x + PAD_X, o.y + 100.0), egui::vec2(PROG_W, 160.0));
+        let font = egui::FontId::monospace(10.0);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        egui::ScrollArea::vertical().id_salt("log-lines").stick_to_bottom(true).auto_shrink([false, false]).show(&mut child, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for line in &self.log_lines {
+                let col = if line.contains("failed") || line.contains("gave up") || line.contains(" lost:") {
+                    egui::Color32::from_rgb(0xf0, 0x80, 0x70)
+                } else if line.contains("what to try") {
+                    DM_YEL
+                } else if line.contains("] done:") {
+                    DM_OK
+                } else {
+                    pl().dm_txt
+                };
+                ui.add(egui::Label::new(egui::RichText::new(line).font(font.clone()).color(col)).wrap().selectable(true));
+            }
+        });
     }
 
     /// Concept Settings tab: what happens when the queue drains.

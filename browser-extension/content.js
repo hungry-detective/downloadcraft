@@ -7,7 +7,7 @@
   // Must match manifest version + background.js EXT_VER. The background
   // rejects messages from any other version with a "reload this tab"
   // error, so a stale script can never fail mysteriously.
-  const EXT_VER = "0.11.32";
+  const EXT_VER = "0.11.39";
   // Promise-style calls (the `await api.*` one below) go through this handle
   // so one file serves both engines: Firefox exposes the promise-returning
   // `browser` namespace, Chrome only has `chrome` (promise-capable under MV3).
@@ -1866,6 +1866,40 @@
     }
     if (btn.style.display === "none") btn.style.display = "block";
     if(applySavedBarPosition(btn)){positionDraggedPanel(btn,panel);return true;}
+    // The full button sits just above the player's top-right corner,
+    // outside the video (nothing of the picture is covered), and follows the
+    // page as it scrolls; once the player has scrolled away it hides. With
+    // no room above (the player at the window's top) it goes just inside the
+    // corner. The small button and full screen keep the corner inside.
+    if (player && player.id !== "shorts-player" && !btn.hasAttribute("data-dc-small") && !document.fullscreenElement) {
+      const r = player.getBoundingClientRect();
+      const vw = document.documentElement.clientWidth || window.innerWidth;
+      const vh = window.innerHeight;
+      // YouTube's top bar (search) stays pinned over the page: the button
+      // never goes there. Above the player only with room below that bar;
+      // inside the corner while the player's top shows; once the player's
+      // top has scrolled under the bar, hidden.
+      let barBottom = 0;
+      try {
+        const mh = document.querySelector("#masthead-container, ytd-masthead");
+        const q = mh && mh.getBoundingClientRect();
+        if (q && q.height > 0 && q.bottom > 0) barBottom = q.bottom;
+      } catch (e) { barBottom = 0; }
+      const away = r.width < 120 || r.top < barBottom || r.bottom < barBottom + 60 || r.top > vh - 40;
+      btn.style.position = "fixed";
+      btn.style.left = "auto";
+      btn.style.bottom = "auto";
+      btn.style.width = "";
+      btn.style.right = Math.max(8, vw - r.right + 4) + "px";
+      // A player as wide as the window (theater mode) would put it over the
+      // site's own buttons at the top right: inside the corner then.
+      const above = r.top - 36 >= barBottom + 4 && vw - r.right > 40;
+      btn.style.top = (above ? r.top - 36 : r.top + 10) + "px";
+      btn.style.display = away ? "none" : "block";
+      setArrow("top");
+      if (btn.parentElement !== document.documentElement) document.documentElement.appendChild(btn);
+      return true;
+    }
     if (player) {
       btn.style.position = "absolute";
       // Shorts keep their own More / Full screen buttons in the top-right
@@ -2034,7 +2068,7 @@
     const set = (k, v) => bar.style.setProperty(k, v);
     set("--bg", T.card);
     set("--glass", light ? "rgba(255,255,255,.92)" : "rgba(14,16,24,.86)");
-    set("--acc", light ? "#6d5df5" : "#7c6cf6");
+    set("--acc", light ? "#2563eb" : "#3b82f6");
     set("--fg", T.text);
     set("--line", T.border);
     set("--hover", T.hover);
@@ -2081,14 +2115,13 @@
          only × keeps a hover of its own. */
       :host(:hover) .bar { box-shadow:var(--shadow), inset 0 0 0 999px var(--hover); }
       button:focus-visible { outline:2px solid var(--acc);outline-offset:-2px; }
-      .grip { flex:0 0 0;width:0;opacity:0;height:22px;border-radius:11px;cursor:grab;color:var(--dim);touch-action:none;
-        transition:width .15s ease,opacity .15s ease; }
-      :host(:hover) .grip, .bar:focus-within .grip { flex-basis:16px;width:16px;opacity:1; }
-      .grip:active { cursor:grabbing; }
-      .download { touch-action:none;flex:0 0 auto;gap:7px;height:24px;padding:0 11px 0 4px;border-radius:12px; }
+      /* No grip: the bar is moved by holding the Download button and
+         dragging it (a click still downloads). */
+      .grip { display:none !important; }
+      .download { touch-action:none;flex:0 0 auto;gap:7px;height:24px;padding:0 6px 0 4px;border-radius:12px; }
       .dot { width:18px;height:18px;border-radius:9px;background:var(--acc);color:#fff;display:flex;align-items:center;justify-content:center;flex:none; }
       .label { white-space:nowrap; }
-      .close { flex:0 0 22px;width:22px;height:22px;border-radius:11px;color:var(--dim); }
+      .close { flex:0 0 20px;width:20px;height:20px;border-radius:10px;color:var(--dim);margin-left:-1px; }
       .more { flex:0 0 20px;width:20px;height:22px;border-radius:11px;color:var(--dim); }
       :host([data-dc-compact]:not(:hover)) .bar:not(:focus-within) .more { display:none; }
       /* Small download button (popup setting): only an empty circle with the
@@ -2120,7 +2153,7 @@
     `;
     const bar = document.createElement("div");bar.className="bar";
     const main = document.createElement("button");main.type="button";main.className="download";
-    main.title=title;main.setAttribute("aria-label","Download this video");
+    main.title=title+" · hold and drag to move";main.setAttribute("aria-label","Download this video");
     const dot=document.createElement("span");dot.className="dot";
     dot.appendChild(svgIcon(11,ICON_DOWN,2.8));
     // The small button's arrow: the same arrow, drawn about the middle of
@@ -2191,6 +2224,24 @@
     } catch (e) { /* best effort */ }
   }
   let lastScrollWake = 0;
+  // The YouTube button sits outside the player on the page: it follows
+  // the player as the page scrolls or resizes (once a frame at most).
+  let ytPlaceQueued = false;
+  function followPlayer() {
+    if (ytPlaceQueued) return;
+    ytPlaceQueued = true;
+    requestAnimationFrame(() => {
+      ytPlaceQueued = false;
+      try {
+        const yt = document.getElementById("dc-yt-btn");
+        if (yt && !onShorts()) placeInPlayer(yt, document.getElementById("dc-yt-panel"));
+      } catch (e) { /* gone */ }
+    });
+  }
+  try {
+    window.addEventListener("scroll", followPlayer, { capture: true, passive: true });
+    window.addEventListener("resize", followPlayer, { passive: true });
+  } catch (e) { /* best effort */ }
   try {
     window.addEventListener("scroll", () => {
       if (onShorts()) {
@@ -2848,6 +2899,7 @@
       for(let y=r.top+24;y<=Math.min(r.bottom-40,r.top+240);y+=16)tries.push(y);
       for(const y of tries){if(free(y)){top=y;break;}}
       const shown=top>=0 && r.width>=120 && r.height>=70 && visW>0 && visH>=Math.min(r.height*0.35,200)
+        && !(typeof previewOnly === "function" && previewOnly(video))
         && (!fbActive || video===fbActive)
         && !videoOccluded(video,host);
       if(top<0)top=Math.max(8,Math.min(vh-32,r.top+8));
@@ -3440,6 +3492,12 @@
           else if (v.__dcKey === key) continue;
           else { if(v.__dcBtn.__dcClose)v.__dcBtn.__dcClose.remove(); v.__dcBtn.remove();v.__dcBtn=null; }
         }
+        if (previewOnly(v)) continue;
+        // A live call or camera (a MediaStream, no file behind it): nothing
+        // to download. On Meet the meeting recorder takes its place.
+        // (Only a MediaStream: Facebook plays reels through srcObject too,
+        // from a MediaSource, and those are files.)
+        try { if (/(^|\.)meet\.google\.com$/i.test(location.hostname) || (v.srcObject && typeof v.srcObject.getTracks === "function" && !mediaUrlOf(v))) continue; } catch (e) {}
         // Skip anything inside YouTube's player (covered by its own button).
         try { if (v.closest && v.closest(".html5-video-player")) continue; } catch (e) {}
         // Skip tiny preview thumbnails.
@@ -3459,6 +3517,10 @@
           // rows with sizes) instead of firing one mystery download — the
           // player only holds a blob: URL and every reel needs no reload.
           if (isFacebookPage()) {
+            // A second click on the same button closes its menu (as on
+            // YouTube) instead of opening it again.
+            const open = document.getElementById("dc-fb-panel");
+            if (open && open.style.display !== "none" && open.__dcPill === pill) { open.remove(); return; }
             handleFbPill(pill);
             return;
           }
@@ -3657,6 +3719,30 @@
   }
   // Every <video> on the page, including those inside a player's open
   // shadow DOM (Reddit's shreddit-player keeps its video there).
+  // A video nobody is watching as a video: a hover preview on a search
+  // page (Google's result thumbnails play a few silent seconds that link
+  // to the real video), or a player hidden by the page (fully see-through
+  // or hidden, waiting for a hover). Its button sat over the text and did
+  // nothing useful.
+  function previewOnly(v) {
+    try {
+      // Search result pages: every video there is a preview of a page.
+      if (/(^|\.)google\.[a-z.]+$/i.test(location.hostname) && /^\/(search|webhp)?$/.test(location.pathname)) return true;
+      if (/(^|\.)bing\.com$/i.test(location.hostname) && /^\/(search|videos)/.test(location.pathname)) return true;
+      // Hidden by the page: invisible, or nearly see-through.
+      let op = 1;
+      for (let el = v, d = 0; el && el.nodeType === 1 && d < 12; el = el.parentElement, d++) {
+        const cs = getComputedStyle(el);
+        if (cs.visibility === "hidden" || cs.display === "none") return true;
+        op *= Number(cs.opacity || 1);
+      }
+      if (op < 0.15) return true;
+      // A short silent loop with no controls of its own: a hover preview.
+      const dur = Number(v.duration);
+      if (v.loop && v.muted && !v.controls && Number.isFinite(dur) && dur > 0 && dur < 12) return true;
+    } catch (e) { /* keep it */ }
+    return false;
+  }
   function pageVideos() {
     const out = [...document.querySelectorAll("video")];
     try {
@@ -3819,6 +3905,7 @@
       },
     });
     api.panel.id = "dc-fb-panel";
+    api.panel.__dcPill = pill;
     api.addChip({
       label: "⏺ " + dcT("chipRecord", "Record"),
       tip: dcT("chipRecordTip", "Record this video as it plays: only the player's picture and sound (no mouse, no buttons), saved as MP4"),
@@ -3912,6 +3999,27 @@
       }
     }, 14, 600);
   }
+  // An open reel panel follows the feed: scrolled on to the next reel, the
+  // panel shows that reel instead of staying on the one scrolled away from.
+  let fbFollowT = 0;
+  function fbPanelFollows() {
+    clearTimeout(fbFollowT);
+    fbFollowT = setTimeout(() => {
+      try {
+        if (!isFacebookPage()) return;
+        const panel = document.getElementById("dc-fb-panel");
+        if (!panel || panel.style.display === "none" || !panel.__dcPill) return;
+        const now = fbActiveVideo();
+        const was = panel.__dcPill.__dcVideo;
+        if (!now || now === was) return;
+        const pill = now.__dcBtn && now.__dcBtn.isConnected ? now.__dcBtn : null;
+        panel.remove();
+        if (pill) handleFbPill(pill);
+      } catch (e) { /* best effort */ }
+    }, 450);
+  }
+  try { window.addEventListener("scroll", fbPanelFollows, { capture: true, passive: true }); } catch (e) { /* ignore */ }
+
   function pullNetworkMedia() {
     try {
       chrome.runtime.sendMessage({ type: "getMedia", pageUrl: location.href }, (res) => {
@@ -4241,9 +4349,14 @@
       if (!st.discard) toast("Nothing was recorded: the video did not play.", { kind: "info" });
       return;
     }
-    const ext = /mp4/i.test(st.mime) ? "mp4" : "webm";
-    const blob = new Blob(st.chunks, { type: st.mime.split(";")[0] });
-    const base = String(pageTitle() || document.title || "video").replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").replace(/\s+/g, " ").trim().slice(0, 80) || "video";
+    saveRecording(st.chunks, st.mime, pageTitle() || document.title || "video", st.ms);
+  }
+  // Save what a recorder made as "<name> [recording].mp4" (WebM where the
+  // browser cannot make MP4); the app then tidies the file.
+  function saveRecording(chunks, mime, title, ms) {
+    const ext = /mp4/i.test(mime) ? "mp4" : "webm";
+    const blob = new Blob(chunks, { type: String(mime || "video/webm").split(";")[0] });
+    const base = String(title || "video").replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").replace(/\s+/g, " ").trim().slice(0, 80) || "video";
     const name = `${base} [recording].${ext}`;
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -4258,9 +4371,286 @@
     } catch (e) { /* the browser keeps the file as it is */ }
     a.click();
     setTimeout(() => { try { a.remove(); URL.revokeObjectURL(url); } catch (e) {} }, 120000);
-    toast(`Saved the recording (${recClock(st.ms)}) as "${name}".`, { kind: "info", title: "Download Craft · Recording" });
+    toast(`Saved the recording (${recClock(ms)}) as "${name}".`, { kind: "info", title: "Download Craft · Recording" });
   }
   // ---------- end Record this video ----------
+
+  // ---------- Record a meeting or call ----------
+  // A call's videos are live streams, not files: there is nothing to
+  // download. Instead a "Record meeting" button records the call as you see
+  // and hear it: the tab's picture and everyone's voices (Chrome asks to
+  // share this tab - keep "Also share tab audio" on), with your own
+  // microphone mixed in (on Meet only while Meet has you unmuted). Pause and
+  // Resume any time; Stop saves everything recorded as one file. It all
+  // stays on this computer. Google Meet, Zoom's web client, Microsoft Teams,
+  // Messenger and WhatsApp Web calls, Discord: the button shows while a
+  // call is live in the tab.
+  const IS_MEET = IS_TOP && /(^|\.)meet\.google\.com$/i.test(location.hostname);
+  const CALL_SITE = IS_TOP && (IS_MEET
+    || /(^|\.)zoom\.us$/i.test(location.hostname)
+    || /(^|\.)teams\.(microsoft|live)\.com$/i.test(location.hostname)
+    || /(^|\.)messenger\.com$/i.test(location.hostname)
+    || (/(^|\.)facebook\.com$/i.test(location.hostname) && /\/(groupcall|videocall|calls?)\b/i.test(location.pathname))
+    || /^web\.whatsapp\.com$/i.test(location.hostname)
+    || /(^|\.)discord\.com$/i.test(location.hostname));
+  // A call is live in the tab: a video or sound playing a live stream.
+  function liveCall() {
+    try {
+      for (const el of document.querySelectorAll("video, audio")) {
+        const st = el.srcObject;
+        if (st && typeof st.getTracks === "function" && st.getTracks().some((t) => t.readyState === "live")) return true;
+      }
+    } catch (e) { /* none found */ }
+    return false;
+  }
+  let meetRec = null;
+  // A meeting's page: /abc-defg-hij (not the landing page).
+  const meetInCall = () => /^\/[a-z]{3,}-[a-z]{3,}-[a-z]{3,}/i.test(location.pathname);
+  // Meet's own microphone button says whether you are muted.
+  function meetMicMuted() {
+    try {
+      const b = document.querySelector('[data-is-muted][aria-label*="icrophone" i], button[aria-label*="microphone" i][data-is-muted]');
+      if (b) return b.getAttribute("data-is-muted") === "true";
+      const t = document.querySelector('button[aria-label^="Turn on microphone" i]');
+      return !!t;
+    } catch (e) { return false; }
+  }
+  function meetBar() {
+    let host = document.getElementById("dc-meet-rec");
+    if (host) return host.__dc;
+    host = document.createElement("div");
+    host.id = "dc-meet-rec";
+    host.style.cssText = "all:initial;position:fixed;z-index:2147483647;left:50%;top:10px;transform:translateX(-50%);";
+    const root = host.attachShadow({ mode: "open" });
+    const style = document.createElement("style");
+    style.textContent = `
+      .b { display:flex; align-items:center; gap:6px; height:34px; padding:0 5px 0 12px; border-radius:17px;
+        background:rgba(17,19,26,.9); color:#fff; font:600 12.5px/1 system-ui,sans-serif; box-shadow:0 4px 16px rgba(0,0,0,.4);
+        border:1px solid rgba(255,255,255,.12); user-select:none; }
+      .d { width:10px; height:10px; border-radius:50%; background:#3b82f6; flex:none; }
+      .on .d { background:#ef4444; animation:p 1.6s ease-in-out infinite; }
+      .paused .d { background:#f59e0b; animation:none; }
+      @keyframes p { 0%,100% { opacity:1 } 50% { opacity:.35 } }
+      .t { min-width:52px; font-variant-numeric:tabular-nums; }
+      button { all:unset; cursor:pointer; height:26px; padding:0 12px; border-radius:13px; font:600 12px/26px system-ui,sans-serif;
+        color:#fff; background:rgba(255,255,255,.12); }
+      button:hover { background:rgba(255,255,255,.2); }
+      button.go { background:#3b82f6; } button.go:hover { background:#2563eb; }
+      button.stop { background:#ef4444; } button.stop:hover { background:#dc2626; }
+      [hidden] { display:none !important; }`;
+    const bar = document.createElement("div"); bar.className = "b";
+    const dot = document.createElement("span"); dot.className = "d";
+    const txt = document.createElement("span"); txt.className = "t"; txt.textContent = "Record";
+    const go = document.createElement("button"); go.className = "go"; go.textContent = "Record meeting";
+    go.title = "Record this meeting: its picture, everyone's voices and your microphone. Saved on this computer when you press Stop.";
+    const pause = document.createElement("button"); pause.textContent = "Pause"; pause.hidden = true;
+    const stop = document.createElement("button"); stop.className = "stop"; stop.textContent = "Stop"; stop.hidden = true;
+    stop.title = "Stop and save the recording";
+    bar.append(dot, txt, go, pause, stop);
+    root.append(style, bar);
+    const ui = {
+      host,
+      show(state, text) {
+        bar.className = "b " + (state === "rec" ? "on" : state === "paused" ? "on paused" : "");
+        txt.textContent = text;
+        txt.hidden = state === "idle";
+        dot.hidden = state === "idle";
+        go.hidden = state !== "idle";
+        pause.hidden = state === "idle";
+        stop.hidden = state === "idle";
+        pause.textContent = state === "paused" ? "Resume" : "Pause";
+      },
+    };
+    const click = (el, fn) => el.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); fn(); }, true);
+    click(go, () => { startMeetRecording(); });
+    click(pause, () => { if (meetRec) meetRec.togglePause(); });
+    click(stop, () => { if (meetRec) meetRec.stop(); });
+    host.__dc = ui;
+    (document.body || document.documentElement).appendChild(host);
+    ui.show("idle", "");
+    return ui;
+  }
+  async function startMeetRecording() {
+    if (meetRec) return;
+    const md = navigator.mediaDevices;
+    if (!md || !md.getDisplayMedia || typeof MediaRecorder === "undefined") {
+      toast("This browser cannot record the meeting.", { kind: "info" });
+      return;
+    }
+    let display;
+    try {
+      display = await md.getDisplayMedia({
+        video: { frameRate: 30 },
+        audio: { suppressLocalAudioPlayback: false, echoCancellation: false, noiseSuppression: false },
+        preferCurrentTab: true,
+        selfBrowserSurface: "include",
+        surfaceSwitching: "exclude",
+        systemAudio: "include",
+      });
+    } catch (e) {
+      return; // the user closed Chrome's share window
+    }
+    // The meeting's voices come with the tab's sound.
+    if (!display.getAudioTracks().length) {
+      toast('No meeting sound: in Chrome\'s share window, keep "Also share tab audio" on. Recording the picture and your microphone.', { kind: "info", title: "Download Craft · Recording" });
+    }
+    let mic = null;
+    try { mic = await md.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); } catch (e) { mic = null; }
+    const ac = new AudioContext();
+    const mix = ac.createMediaStreamDestination();
+    if (display.getAudioTracks().length) ac.createMediaStreamSource(new MediaStream(display.getAudioTracks())).connect(mix);
+    let micGain = null;
+    if (mic) {
+      micGain = ac.createGain();
+      ac.createMediaStreamSource(mic).connect(micGain).connect(mix);
+    }
+    const stream = new MediaStream([...display.getVideoTracks(), ...mix.stream.getAudioTracks()]);
+    const mime = recMime();
+    let rec;
+    try {
+      rec = new MediaRecorder(stream, Object.assign(mime ? { mimeType: mime } : {}, { videoBitsPerSecond: 1500000, audioBitsPerSecond: 128000 }));
+    } catch (e) {
+      rec = new MediaRecorder(stream);
+    }
+    // Pieces wait here until the app has written them to disk (every 5 s):
+    // a long meeting never sits in the browser's memory. Without the app
+    // (or when it stops answering) they stay here and the browser saves
+    // the file at the end, as for "Record this video".
+    const chunks = [];
+    const recId = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    // Closing the call's window (Messenger and WhatsApp open one) ends this
+    // page: the extension sees its line drop and has the app finish the
+    // file from what it already has (all but the last few seconds).
+    let line = null;
+    try { line = api.runtime.connect({ name: "dcrec:" + recId }); } catch (e) { line = null; }
+    let toDisk = true, sentAny = false, sending = false, failures = 0;
+    const b64 = (blob) => new Promise((res, rej) => {
+      const r = new FileReader();
+      r.onload = () => res(String(r.result).replace(/^data:[^,]*,/, ""));
+      r.onerror = () => rej(r.error);
+      r.readAsDataURL(blob);
+    });
+    const ask = (m) => new Promise((res) => {
+      try {
+        if (typeof browser !== "undefined" && api === browser) {
+          api.runtime.sendMessage(m).then((r) => res(r || { ok: false }), () => res({ ok: false }));
+        } else {
+          api.runtime.sendMessage(m, (r) => { void api.runtime.lastError; res(r || { ok: false }); });
+        }
+      } catch (e) { res({ ok: false }); }
+    });
+    async function flush(last, title) {
+      if (sending) return null;
+      sending = true;
+      try {
+        const n = chunks.length;
+        const piece = n ? await b64(new Blob(chunks.slice(0, n))) : "";
+        const r = await ask({ type: "recChunk", fetchId: recId, chunk: piece, done: !!last, title: title || "", mime: rec.mimeType || mime });
+        if (r && r.ok) { chunks.splice(0, n); sentAny = true; failures = 0; return r; }
+        failures++;
+        // The app never answered: keep everything here from now on.
+        if (!sentAny && failures >= 2) toDisk = false;
+        return null;
+      } catch (e) { failures++; return null; } finally { sending = false; }
+    }
+    let ms = 0, since = Date.now(), paused = false, done = false;
+    const bar = meetBar();
+    const pump = setInterval(() => { if (toDisk && chunks.length) flush(false); }, 3000);
+    const recTitle = () => {
+      const d = new Date();
+      const when = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}.${String(d.getMinutes()).padStart(2, "0")}`;
+      const site = IS_MEET ? "Meet" : (location.hostname.replace(/^(www|web|app)\./i, "").split(".")[0] || "Call");
+      const name = String(document.title || "").replace(/^Meet\s*[-–]\s*/i, "").replace(/^\(\d+\)\s*/, "").trim().slice(0, 50) || site;
+      return `Meeting ${name} ${when}`;
+    };
+    // The name the app gives the file if this window closes first.
+    const startTitle = recTitle();
+    try { if (line) line.postMessage({ title: startTitle, mime: rec.mimeType || mime }); } catch (e) {}
+    const clock = () => ms + (paused ? 0 : Date.now() - since);
+    const tick = setInterval(() => {
+      // Your voice only while Meet has you unmuted (other sites do not say).
+      if (micGain && IS_MEET) micGain.gain.value = meetMicMuted() ? 0 : 1;
+      bar.show(paused ? "paused" : "rec", (paused ? "Paused " : "REC ") + recClock(clock()));
+    }, 500);
+    const leaving = (e) => { e.preventDefault(); e.returnValue = ""; };
+    window.addEventListener("beforeunload", leaving);
+    rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+    rec.onstop = async () => {
+      clearInterval(tick);
+      clearInterval(pump);
+      window.removeEventListener("beforeunload", leaving);
+      try { display.getTracks().forEach((t) => t.stop()); } catch (e) {}
+      try { if (mic) mic.getTracks().forEach((t) => t.stop()); } catch (e) {}
+      try { ac.close(); } catch (e) {}
+      meetRec = null;
+      bar.show("idle", "");
+      if (!chunks.length && !sentAny) return;
+      const title = startTitle;
+      // Finished here: the window closing now must not finish it again.
+      try { if (line) { line.postMessage({ finished: true }); line.disconnect(); } } catch (e) {}
+      if (toDisk) {
+        // The rest, and the file's name: a few tries while the app is busy.
+        let r = null;
+        for (let i = 0; i < 6 && !r; i++) {
+          while (sending) await new Promise((w) => setTimeout(w, 200));
+          r = await flush(true, title);
+          if (!r) await new Promise((w) => setTimeout(w, 1500));
+        }
+        if (r && r.path) {
+          toast(`Saved the recording (${recClock(ms)}) in Recordings: "${String(r.path).split(/[\\/]/).pop()}".`, { kind: "info", title: "Download Craft · Recording" });
+          return;
+        }
+        if (sentAny) {
+          toast("The app stopped answering: the start of the recording is in the Recordings folder, the rest is saved by the browser.", { kind: "info", title: "Download Craft · Recording" });
+        }
+      }
+      if (chunks.length) saveRecording(chunks, rec.mimeType || mime, title, ms);
+    };
+    meetRec = {
+      togglePause() {
+        if (done) return;
+        if (paused) { rec.resume(); since = Date.now(); paused = false; }
+        else { rec.pause(); ms += Date.now() - since; paused = true; }
+        bar.show(paused ? "paused" : "rec", (paused ? "Paused " : "REC ") + recClock(clock()));
+      },
+      stop() {
+        if (done) return;
+        done = true;
+        if (!paused) ms += Date.now() - since;
+        paused = true;
+        try { rec.stop(); } catch (e) { rec.onstop(); }
+      },
+    };
+    // Chrome's own "Stop sharing" ends the recording and saves it.
+    display.getVideoTracks().forEach((t) => t.addEventListener("ended", () => { if (meetRec) meetRec.stop(); }));
+    rec.start(1000);
+    bar.show("rec", "REC 0:00");
+    toast("Recording the meeting. Pause or Stop at the top of the page; Stop saves it. Let the others know you are recording.", { kind: "info", title: "Download Craft · Recording" });
+  }
+  // The button shows in a meeting or call (and stays while recording).
+  let callGoneFor = 0;
+  if (CALL_SITE) {
+    const sync = () => {
+      try {
+        const host = document.getElementById("dc-meet-rec");
+        const inCall = IS_MEET ? meetInCall() : liveCall();
+        // The call ended (no live picture or sound for 6 s) while recording:
+        // stop and save, as Stop would. (Not on Meet: a meeting where nobody
+        // shows a camera can look like that; leaving Meet's page saves it.)
+        if (meetRec && !IS_MEET && !liveCall()) {
+          callGoneFor += 1500;
+          if (callGoneFor >= 6000) { callGoneFor = 0; meetRec.stop(); toast("The call ended: the recording is saved.", { kind: "info", title: "Download Craft · Recording" }); }
+        } else {
+          callGoneFor = 0;
+        }
+        if (inCall || meetRec) meetBar();
+        else if (host) host.remove();
+      } catch (e) { /* best effort */ }
+    };
+    setInterval(sync, 1500);
+    sync();
+  }
+  // ---------- end Record a meeting or call ----------
 
   // Right-click → "Download video with Download Craft": the video under the
   // pointer (sites cover it with their own layers, so the click target is

@@ -138,6 +138,8 @@ struct Settings {
     /// Interface font: a name from `fonts::UI_FONTS`, a .ttf path, or empty
     /// for the default (`ui_font` in ui.json).
     ui_font: String,
+    /// Accent colour, "#RRGGBB" ("" = the theme's own; `accent` in ui.json).
+    accent: String,
     // Proxy page: "none" | "system" | "pac" | "manual". Saved as the one
     // `proxy_url` value the engine reads (see `engine::proxy_choice`).
     proxy_mode: String,
@@ -211,6 +213,9 @@ struct Settings {
     browser_fallback: bool,
     /// YouTube engine order: "auto", "native" or "ytdlp".
     youtube_engine: String,
+    /// X, TikTok and Facebook posts: "auto" (the app's readers first) or
+    /// "ytdlp" (`social_engine` in ui.json).
+    social_engine: String,
     /// Saved site logins (kept in logins.json, passwords protected).
     logins: Vec<crate::model::SiteLogin>,
     // Updates
@@ -227,6 +232,7 @@ impl Default for Settings {
             system_title_bar: crate::platform::frame_unsupported(),
             ui_scale: 100,
             ui_font: String::new(),
+            accent: String::new(),
             proxy_mode: "system".into(),
             proxy_pac: String::new(),
             proxy_kind: "http".into(),
@@ -290,6 +296,7 @@ impl Default for Settings {
             notify_done: true,
             browser_fallback: true,
             youtube_engine: "auto".to_string(),
+            social_engine: "auto".to_string(),
             logins: Vec::new(),
             update_check_on: true,
         }
@@ -331,6 +338,7 @@ fn load() -> Settings {
     }
     load_proxy(&mut s, &v);
     str_in("ui_font", &mut s.ui_font);
+    str_in("accent", &mut s.accent);
     for ev in s.sounds_ev.iter_mut() {
         // Before the Sounds page one switch covered finished and failed.
         let legacy = if ev.0 == "complete" || ev.0 == "failed" { g("sounds").and_then(|x| x.as_bool()) } else { None };
@@ -463,6 +471,9 @@ fn load() -> Settings {
     }
     if let Some(b) = g("browser_fallback").and_then(|x| x.as_bool()) {
         s.browser_fallback = b;
+    }
+    if let Some(v @ ("auto" | "ytdlp")) = g("social_engine").and_then(|x| x.as_str()) {
+        s.social_engine = v.to_string();
     }
     match g("youtube_engine").and_then(|x| x.as_str()) {
         Some(v @ ("auto" | "native" | "ytdlp")) => s.youtube_engine = v.to_string(),
@@ -634,6 +645,7 @@ fn save(s: &Settings) -> bool {
     set(obj, "system_title_bar", s.system_title_bar.into());
     set(obj, "ui_scale", s.ui_scale.into());
     set(obj, "ui_font", s.ui_font.trim().into());
+    set(obj, "accent", s.accent.trim().into());
     set(obj, "extract_auto", s.extract_auto.into());
     set(obj, "extract_types", s.extract_types.clone().into());
     set(obj, "extract_into_folder", s.extract_into_folder.into());
@@ -697,6 +709,7 @@ fn save(s: &Settings) -> bool {
     set(obj, "notify_done", s.notify_done.into());
     set(obj, "browser_fallback", s.browser_fallback.into());
     set(obj, "youtube_engine", s.youtube_engine.clone().into());
+    set(obj, "social_engine", s.social_engine.clone().into());
     set(obj, "update_check_on", s.update_check_on.into());
     set(obj, "folder_rules", serde_json::to_value(&s.folder_rules).unwrap_or_default());
     set(
@@ -764,6 +777,7 @@ struct SettingsApp {
     open_capture: bool,
     /// Plugins -> YouTube card expanded.
     open_youtube: bool,
+    open_social: bool,
     open_perf: bool,
     open_network: bool,
     open_complete: bool,
@@ -931,6 +945,7 @@ pub fn run() -> eframe::Result<()> {
         open_storage: false,
         open_capture: true,
         open_youtube: true,
+        open_social: true,
         open_perf: false,
         open_network: false,
         open_complete: false,
@@ -4681,6 +4696,85 @@ impl SettingsApp {
             hint(ui, "Text, icons and spacing of the main window and this Settings window, from 75% to 200%. Applies as soon as you let go of the slider.");
         });
 
+        // ---- Draw with: the graphics the windows are drawn with ----
+        #[cfg(windows)]
+        {
+            let mut open_draw = true;
+            card(ui, "Draw with", None, &mut open_draw, |ui| {
+                let now = crate::platform::software_renderer();
+                let mut pick = if now { "Direct3D" } else { "OpenGL" }.to_string();
+                if segmented(ui, "draw_with", &["OpenGL", "Direct3D"], &mut pick) {
+                    crate::platform::set_renderer(pick == "Direct3D");
+                }
+                ui.add_space(4.0);
+                wrapped(
+                    ui,
+                    "OpenGL uses less memory (about 200 MB a window). Direct3D is Windows' own and steadier with some graphics drivers (older Intel ones above all): pick it if a window freezes, flickers or stays black. After a freeze while drawing, Download Craft switches to Direct3D by itself. Applies when Download Craft starts again.",
+                    reg(9.5),
+                    tok().muted,
+                );
+            });
+            ui.add_space(10.0);
+        }
+
+        // ---- Accent colour: the user's own colour in every window ----
+        let mut open_acc = true;
+        let mut acc_pick: Option<String> = None;
+        let cur = self.s.accent.trim().to_string();
+        card(ui, "Accent colour", None, &mut open_acc, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                const PRESETS: &[(&str, &str)] = &[
+                    ("", "The theme's own colour"),
+                    ("#2563EB", "Blue"),
+                    ("#7C3AED", "Purple"),
+                    ("#DB2777", "Pink"),
+                    ("#DC2626", "Red"),
+                    ("#EA580C", "Orange"),
+                    ("#CA8A04", "Gold"),
+                    ("#16A34A", "Green"),
+                    ("#0D9488", "Teal"),
+                ];
+                for (hex, name) in PRESETS {
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+                    let p = ui.painter();
+                    let on = cur.eq_ignore_ascii_case(hex);
+                    match crate::app::parse_accent(hex) {
+                        Some(c) => {
+                            p.circle_filled(r.center(), 10.0, c);
+                        }
+                        None => {
+                            // The theme's own: a ring split by a line.
+                            let dim = ui.visuals().weak_text_color();
+                            p.circle_stroke(r.center(), 9.0, egui::Stroke::new(1.5_f32, dim));
+                            p.line_segment([r.center() + egui::vec2(-6.0, 6.0), r.center() + egui::vec2(6.0, -6.0)], egui::Stroke::new(1.5_f32, dim));
+                        }
+                    }
+                    if on {
+                        p.circle_stroke(r.center(), 13.0, egui::Stroke::new(2.0_f32, ui.visuals().strong_text_color()));
+                    } else if resp.hovered() {
+                        p.circle_stroke(r.center(), 13.0, egui::Stroke::new(1.0_f32, ui.visuals().weak_text_color()));
+                    }
+                    if resp.on_hover_text(*name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        acc_pick = Some(hex.to_string());
+                    }
+                }
+                ui.add_space(8.0);
+                let mut c = crate::app::parse_accent(&cur).unwrap_or(crate::app::pl().primary);
+                if egui::color_picker::color_edit_button_srgba(ui, &mut c, egui::color_picker::Alpha::Opaque)
+                    .on_hover_text("Any colour")
+                    .changed()
+                {
+                    acc_pick = Some(format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b()));
+                }
+                ui.label("Custom");
+            });
+            ui.add_space(4.0);
+            hint(ui, "Buttons, progress bars, selection and highlights in every window. The crossed circle keeps each theme's own colour. Applies when you press Save.");
+        });
+        if let Some(h) = acc_pick {
+            self.s.accent = h;
+        }
+
         // ---- Font: the interface typeface ----
         let mut open_font = true;
         // Every installed family, read off this thread the first time.
@@ -5493,6 +5587,23 @@ impl SettingsApp {
             wrapped(
                 ui,
                 "Auto and App first read YouTube with the app itself, every quality up to 4K, on its own connections; yt-dlp takes over for what it cannot read (a sign-in, an age check, a live stream) and makes Audio only (MP3). yt-dlp first always asks yt-dlp. Whichever goes first, the other takes over when it fails, and a download sent from the browser falls back to the extension's own browser download last.",
+                reg(9.5),
+                tok().muted,
+            );
+        });
+        ui.add_space(10.0);
+        let s = &mut self.s;
+        card(ui, "X, TikTok and Facebook", None, &mut self.open_social, |ui| {
+            sec_head(ui, "Which engine goes first");
+            let mut pick = if s.social_engine == "ytdlp" { "yt-dlp first" } else { "App first" }.to_string();
+            ui.add_space(8.0);
+            if segmented(ui, "social_engine", &["App first", "yt-dlp first"], &mut pick) {
+                s.social_engine = if pick == "yt-dlp first" { "ytdlp" } else { "auto" }.to_string();
+            }
+            ui.add_space(4.0);
+            wrapped(
+                ui,
+                "App first reads a post on X, TikTok or Facebook with the app itself and downloads it on its own connections, the picture and sound merged: it starts in a second or two. yt-dlp takes over for what the app cannot read (a private post, a sign-in) and makes Audio only (MP3). Instagram is always read by yt-dlp.",
                 reg(9.5),
                 tok().muted,
             );

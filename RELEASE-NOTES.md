@@ -1,4 +1,110 @@
-# Download Craft 0.11.20
+# Download Craft 0.11.21
+
+## What's new
+
+- **X, TikTok and Facebook videos, read by the app itself.** A post's video
+  now starts in a second or two and downloads on the app's own connections,
+  as YouTube already did: X's posts in every quality with sound, TikTok's
+  videos (after the "Please wait" check TikTok gives every visitor), and
+  public Facebook videos up to 1080p, the picture and the sound merged.
+  Anything the app cannot read (a private post, a sign-in) goes to yt-dlp as
+  before, and Instagram stays with yt-dlp. Settings → Plugins → "X, TikTok
+  and Facebook" can put yt-dlp first.
+- **When the app's own reader needs a fix, you can say so in one click.**
+  If YouTube, X, TikTok or Facebook change and the app cannot read a video,
+  yt-dlp downloads it as usual, and the problem report window opens (at
+  most once a day per site) with a ready GitHub issue.
+- **Record a meeting or a call.** On Google Meet, Zoom's web client,
+  Microsoft Teams, Messenger, WhatsApp Web and Discord, a "Record meeting"
+  bar records the call as you see and hear it: everyone's voices and your
+  microphone (on Meet only while you are unmuted). Pause and Resume any
+  time; Stop saves it in the Recordings folder. It is written to disk as
+  you record, so long meetings take no memory, and closing the call's
+  window or the call ending still saves it. Chrome asks to share the tab:
+  keep "Also share tab audio" on. Please tell the others you are recording.
+- **Torrents start in their own window.** The usual Download File Info
+  window no longer opens for a torrent: its file list opens in front, in
+  the middle of the screen, to tick the files and press Start download.
+  Double-click a torrent to see its files; files you moved or deleted show
+  as missing, with "Download missing files".
+- **Magnet links open in Download Craft.** It is listed in Windows' "Open
+  with" and Default apps for magnet links, and takes them only when no
+  other program has.
+- **Hugging Face models.** Tools → Hugging Face model… (or paste a model's
+  link into Add URL): type a name like Qwen/Qwen3-8B, its link, or words to
+  search. The files you need are ticked (one GGUF version, or the weights
+  in one format with their config files), downloaded on many connections
+  and checked by SHA-256. Gated models work with an access token.
+- **Your own accent colour** (Settings → Appearance), and **Draw with:
+  OpenGL or Direct3D** for PCs whose graphics driver freezes or flickers
+  with one of them.
+- **Clearer download logs.** Each log starts with the file, the folder, the
+  settings used and what the server answered, shows sizes in MB, a progress
+  line every 30 seconds, and ends with the time and average speed (or what
+  to try). The progress window's Log tab shows all of it, with Copy log and
+  Open file. Links' private parts (after "?") are never written.
+- **Faster on servers that limit each connection:** connections grow from
+  8 to 16 in about 4 seconds instead of 13 (300 MB: 8.7 s → 6.6 s).
+- **Browser extension 0.11.39:** the video button sits outside YouTube's
+  player and is blue, drags by itself (no grip), and no longer shows on
+  search-page previews or live calls; Facebook's menu follows the reel you
+  scroll to and closes on a second click; the Now playing card shows the
+  whole picture beside every quality.
+- **History, YouTube subscriptions, Drop Basket and Mini** look like the
+  rest of the app and open in the middle of the screen; the Download
+  complete window comes to the front with its sound.
+
+## Fixes
+
+- **The window stuck to the mouse** (#38): a quick click on the title bar
+  of a busy window started a move after the button was already up, and
+  Windows glued the window to the mouse until the next click. A move now
+  starts only while the button is held.
+- **Torrents: the progress bar ran ahead of the download** and the speed
+  sat at 0: while checking its files, the torrent reported the bytes it had
+  checked, not the bytes it had.
+- **Google Sheets and Docs "Download as PDF"** sometimes failed with HTTP
+  400: Google's export answers 400 to a request for part of a file; such a
+  file now comes in one request.
+- **Signed links that expire within minutes** (Amazon S3, Google Cloud,
+  itch.io) are read in one request, before they expire; a resumed file is
+  checked to be the same file on the server (If-Range).
+- The command line can download a torrent while the app runs; the macOS
+  icon is sharp in the Dock.
+
+## Install
+
+**Windows 10/11.** Run `DownloadCraft-0.11.21-windows-x64-setup.exe` (installs
+for your user, no administrator rights), or extract
+`DownloadCraft-0.11.21-windows-x64-portable.zip` and run `download_craft.exe`.
+Already installed: About → Check again.
+
+**macOS 12+.** Unzip `DownloadCraft-0.11.21-macos-Universal.zip` and move
+`Download Craft.app` into Applications. This build is not notarized: right-click
+→ Open the first time.
+
+**Linux (x86-64, glibc 2.28+).** Ubuntu/Debian/Mint: install
+`downloadcraft_0.11.21_amd64.deb`; Fedora: install
+`downloadcraft-0.11.21-1.x86_64.rpm`; other distributions can use
+`DownloadCraft-0.11.21-x86_64.AppImage`.
+
+**Browser extensions.** Firefox: install
+[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
+or load `DownloadCraft-Firefox-0.11.39.xpi` from
+`about:debugging#/runtime/this-firefox`. Edge: install
+[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
+Chrome and Brave: extract `DownloadCraft-Chrome-0.11.39.zip` and load the
+extracted folder in `chrome://extensions`. With the app running, the
+extension updates itself.
+
+**Server (NAS, home server).** `docker run -d -p 8765:8765 -p 6881:6881 -v dc-data:/data
+-v /path/to/downloads:/downloads ghcr.io/hungry-detective/downloadcraft:0.11.21`, then
+`docker logs` for the address and pairing code. Or run `download_craft --server`.
+
+Settings and queued downloads carry over between versions. Settings → Plugins
+provides yt-dlp, FFmpeg and the JavaScript runtime when needed.
+
+# Earlier: Download Craft 0.11.20
 
 ## What's new
 
@@ -44,38 +150,6 @@
   with Direct3D from the next start, and freeze reports now say exactly
   where it stopped and whether the window was on screen, minimized or in
   the tray.
-
-## Install
-
-**Windows 10/11.** Run `DownloadCraft-0.11.20-windows-x64-setup.exe` (installs
-for your user, no administrator rights), or extract
-`DownloadCraft-0.11.20-windows-x64-portable.zip` and run `download_craft.exe`.
-Already installed: About → Check again.
-
-**macOS 12+.** Unzip `DownloadCraft-0.11.20-macos-Universal.zip` and move
-`Download Craft.app` into Applications. This build is not notarized: right-click
-→ Open the first time.
-
-**Linux (x86-64, glibc 2.28+).** Ubuntu/Debian/Mint: install
-`downloadcraft_0.11.20_amd64.deb`; Fedora: install
-`downloadcraft-0.11.20-1.x86_64.rpm`; other distributions can use
-`DownloadCraft-0.11.20-x86_64.AppImage`.
-
-**Browser extensions.** Firefox: install
-[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
-or load `DownloadCraft-Firefox-0.11.32.xpi` from
-`about:debugging#/runtime/this-firefox`. Edge: install
-[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
-Chrome and Brave: extract `DownloadCraft-Chrome-0.11.32.zip` and load the
-extracted folder in `chrome://extensions`. With the app running, the
-extension updates itself.
-
-**Server (NAS, home server).** `docker run -d -p 8765:8765 -p 6881:6881 -v dc-data:/data
--v /path/to/downloads:/downloads ghcr.io/hungry-detective/downloadcraft:0.11.20`, then
-`docker logs` for the address and pairing code. Or run `download_craft --server`.
-
-Settings and queued downloads carry over between versions. Settings → Plugins
-provides yt-dlp, FFmpeg and the JavaScript runtime when needed.
 
 # Earlier: Download Craft 0.11.19
 

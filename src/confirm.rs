@@ -1337,6 +1337,25 @@ pub fn run() -> eframe::Result<()> {
         std::thread::spawn(launch_main_app_quietly);
     }
 
+    // A torrent has its own start window (its files, Start download), which
+    // opens as it starts: this one is skipped. It goes to the app at once,
+    // into the usual folder; only when the app does not come up, or the
+    // link is already in the list, does this window show after all.
+    if crate::torrent::is_torrent(app.url.trim()) {
+        let until = std::time::Instant::now() + START_WAIT;
+        while !main_app_running() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        if main_app_running() {
+            app.app_warming = None;
+            app.notice.clear();
+            app.commit(true);
+            if app.done {
+                return Ok(());
+            }
+        }
+    }
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Add download")
         .with_app_id(crate::platform::app_id())
@@ -1443,7 +1462,13 @@ impl eframe::App for ConfirmApp {
         self.maybe_prestart();
         // Where the user last left it, else the middle of the work area
         // (taskbar excluded); Windows would otherwise cascade the window.
-        self.spot.tick(ctx, egui::vec2(DM_W, DM_H));
+        let placed = self.spot.tick(ctx, egui::vec2(DM_W, DM_H));
+        // Once placed: in front of the app the user is in (it opens from the
+        // browser, which keeps the focus otherwise).
+        if placed && !ctx.data(|d| d.get_temp::<bool>(egui::Id::new("dc-front")).unwrap_or(false)) {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("dc-front"), true));
+            crate::platform::bring_to_front();
+        }
         // Collect probe result.
         if let Some(rx) = self.probe_rx.as_ref() {
             while let Ok((sz, nm, facts)) = rx.try_recv() {

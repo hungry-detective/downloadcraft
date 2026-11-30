@@ -81,7 +81,7 @@ async fn session() -> Result<Arc<Session>> {
             // more peers, sooner. Not when locked to an adapter (a VPN) or
             // on a fixed server port (Docker maps that one itself).
             listen.enable_upnp_port_forwarding = bind.is_none() && port == 0;
-            let opts = SessionOptions {
+            let make = |device: Option<String>, listen: ListenerOptions| SessionOptions {
                 bind_device_name: device,
                 listen: Some(listen),
                 // Public torrents also ask well-known public trackers: a
@@ -93,7 +93,20 @@ async fn session() -> Result<Arc<Session>> {
                 client_name_and_version: Some(format!("DownloadCraft {}", crate::model::APP_VERSION)),
                 ..Default::default()
             };
-            Session::new_with_opts(dir, opts).await.context("could not start BitTorrent")
+            match Session::new_with_opts(dir.clone(), make(device.clone(), listen.clone())).await {
+                Ok(s) => Ok(s),
+                // Another Download Craft (the command line while the app
+                // runs) holds the DHT port saved in the shared folder: this
+                // process keeps its own, with a free port.
+                Err(first) => {
+                    let own = dir.join(format!("process-{}", std::process::id()));
+                    std::fs::create_dir_all(&own).ok();
+                    Session::new_with_opts(own, make(device, listen))
+                        .await
+                        .map_err(|_| first)
+                        .context("could not start BitTorrent")
+                }
+            }
         })
         .await
         .cloned()
@@ -154,13 +167,28 @@ pub async fn download(url: &str, dest: &Path, shared: Arc<SharedState>, log: &st
     let folder: PathBuf = dest.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
     std::fs::create_dir_all(&folder).ok();
 
+    // 0. A torrent's first start opens its start window at once (in place
+    //    of Download File Info): it shows the file list as soon as it is
+    //    read, and the download waits for its Start download.
+    let mut picker = None;
+    if crate::torrent_pick::picked(log).is_none() && !crate::torrent_pick::asked(log) {
+        crate::torrent_pick::mark_asked(log);
+        crate::torrent_pick::forget_files(log);
+        picker = crate::torrent_pick::spawn_child(log, true);
+    }
+
     // 1. The metadata (a magnet link asks the peers for it): the torrent's
     //    name, size and whether it is one file or a folder of files.
     set_phase(&shared, "Finding peers");
     crate::engine::job_log_pub(log, format!("torrent: getting the file list for {url}"));
     let listed = tokio::select! {
         r = session.add_torrent(source(url)?, Some(AddTorrentOptions { list_only: true, ..Default::default() })) => r,
-        _ = cancelled(&shared) => return Err(anyhow!("cancelled")),
+        _ = cancelled(&shared) => {
+            if let Some(mut c) = picker.take() {
+                let _ = c.kill();
+            }
+            return Err(anyhow!("cancelled"));
+        }
     }
     .map_err(|e| anyhow!("{e:#}"))
     .context("could not read the torrent")?;
@@ -178,28 +206,25 @@ pub async fn download(url: &str, dest: &Path, shared: Arc<SharedState>, log: &st
     // files chosen there (all when none were).
     let list: Vec<(String, u64)> = meta.info.iter_file_details().map(|f| (f.filename.to_string(), f.len)).collect();
     crate::torrent_pick::save_files(log, &list);
-    // A torrent of several files asks which to download, once, as soon as
-    // its list is known (closing the window keeps them all). Saving there
-    // restarts this download with the choice.
-    if list.len() > 1 && crate::torrent_pick::picked(log).is_none() && !crate::torrent_pick::asked(log) {
-        crate::torrent_pick::mark_asked(log);
-        let single_folder = meta.info.info().length.is_some();
+    // The start window: where the files go, then wait for its answer.
+    if let Some(mut child) = picker {
         let tname = meta.info.name().map(|n| crate::engine::sanitize_filename(&n)).unwrap_or_default();
-        crate::torrent_pick::save_folder(log, &if single_folder { folder.clone() } else { folder.join(&tname) });
-        if let Some(mut child) = crate::torrent_pick::spawn_child(log) {
-            set_phase(&shared, "Choose the files to download");
-            loop {
-                if shared.cancelled.load(Ordering::SeqCst) {
-                    let _ = child.kill();
-                    return Err(anyhow!("cancelled"));
-                }
-                if !matches!(child.try_wait(), Ok(None)) {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        crate::torrent_pick::save_folder(log, &if single { folder.clone() } else { folder.join(&tname) });
+        set_phase(&shared, "Choose the files to download");
+        loop {
+            if shared.cancelled.load(Ordering::SeqCst) {
+                let _ = child.kill();
+                return Err(anyhow!("cancelled"));
             }
-            set_phase(&shared, "Finding peers");
+            if !matches!(child.try_wait(), Ok(None)) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
+        if crate::torrent_pick::take_cancelled(log) {
+            return Err(anyhow!("cancelled"));
+        }
+        set_phase(&shared, "Finding peers");
     }
     let only = crate::torrent_pick::picked(log).map(|v| v.into_iter().filter(|i| *i < list.len()).collect::<Vec<_>>()).filter(|v| !v.is_empty());
     let total: u64 = match &only {
@@ -271,8 +296,14 @@ pub async fn download(url: &str, dest: &Path, shared: Arc<SharedState>, log: &st
         if let Some(e) = st.error.clone() {
             break Err(anyhow!("torrent error: {e}"));
         }
-        shared.downloaded.store(st.progress_bytes, Ordering::SeqCst);
-        if st.total_bytes > 0 {
+        // While librqbit checks the files on disk, its "progress" is the
+        // bytes it has *checked*, not the bytes it has: the bar ran ahead of
+        // the real download. Only a live or paused torrent's count is used.
+        let checking = matches!(st.state, librqbit::TorrentStatsState::Initializing { .. });
+        if !checking {
+            shared.downloaded.store(st.progress_bytes, Ordering::SeqCst);
+        }
+        if st.total_bytes > 0 && !checking {
             shared.total.store(st.total_bytes, Ordering::SeqCst);
         }
         let (speed, peers) = st
@@ -297,7 +328,8 @@ pub async fn download(url: &str, dest: &Path, shared: Arc<SharedState>, log: &st
             format!("{peers} peer(s)")
         };
         set_phase(&shared, &phase);
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // The list reads the speed four times a second.
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     };
     set_phase(&shared, "");
     if let Ok(mut t) = shared.torrent.lock() {

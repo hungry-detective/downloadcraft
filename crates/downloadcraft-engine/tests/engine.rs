@@ -23,6 +23,8 @@ fn body(size: usize, version: u8) -> Vec<u8> {
 struct Behaviour {
     size: usize,
     no_ranges: bool,
+    /// Any request with a Range header gets 400 (Google Docs' PDF export).
+    range_is_400: bool,
     /// Bytes/s for the first connection that asks for byte 0 (0 = full speed).
     slow_first: u64,
     /// Bytes/s for every connection (0 = full speed).
@@ -179,6 +181,10 @@ impl Server {
                 let r = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n", page.len());
                 sock.write_all(r.as_bytes()).await?;
                 sock.write_all(page).await?;
+                return Ok(true);
+            }
+            if b.range_is_400 && range.is_some() {
+                sock.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await?;
                 return Ok(true);
             }
             let (mut start, mut end) = (0usize, size - 1);
@@ -344,9 +350,10 @@ async fn connections_stop_growing_when_they_do_not_help() {
     assert_eq!(std::fs::metadata(&dest).unwrap().len(), size as u64);
     let peak = srv.peak.load(Ordering::SeqCst);
     let log = log.lock().unwrap();
-    // 8, one step of 2, and a finishing connection overlapping its next one.
-    assert!(peak <= 12, "one step at most: server saw {peak}, log {log:?}");
-    assert!(!log.iter().any(|e| e.contains("ConnectionsAdded { to: 12")), "no second step: {log:?}");
+    // 8, one step (half again: 12), and finishing connections overlapping
+    // their next ones.
+    assert!(peak <= 14, "one step at most: server saw {peak}, log {log:?}");
+    assert!(!log.iter().any(|e| e.contains("ConnectionsAdded { to: 16")), "no second step: {log:?}");
 }
 
 #[tokio::test]
@@ -390,6 +397,19 @@ async fn a_dead_connection_is_replaced_before_the_stall_timeout() {
     get(&Downloader::new(reqwest::Client::new()).config(cfg), job).await.unwrap();
     assert!(t0.elapsed() < Duration::from_secs(15), "took {:?}", t0.elapsed());
     assert_eq!(std::fs::read(&dest).unwrap(), body(8 * MIB, 1));
+}
+
+#[tokio::test]
+async fn a_server_that_refuses_ranges_with_400_gets_one_plain_request() {
+    let srv = Server::start(Behaviour { size: 300 * 1024, range_is_400: true, ..Default::default() }).await;
+    let dest = tmp("range400");
+    let job = Job::new(srv.url("/f"), &dest);
+    Downloader::new(reqwest::Client::new())
+        .config(quick())
+        .download(job, Arc::new(Progress::default()), Arc::new(Control::default()))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), body(300 * 1024, 1));
 }
 
 #[tokio::test]
@@ -710,4 +730,31 @@ async fn a_server_that_ignores_extra_connections_is_handled() {
     get(&Downloader::new(reqwest::Client::new()).config(cfg).on_event(ev), job).await.unwrap();
     assert_eq!(std::fs::read(&dest).unwrap(), body(6 * MIB, 1));
     assert!(log.lock().unwrap().iter().any(|e| e.contains("ConnectionsReduced")));
+}
+
+/// Timing study (not run by default): how soon connections grow on a server
+/// that caps each one. `cargo test --release -p downloadcraft-engine
+/// --test engine growth_timeline -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn growth_timeline() {
+    let size = 320 * MIB;
+    let srv = Server::start(Behaviour { size, rate: 4 * MIB as u64, ..Default::default() }).await;
+    let dest = tmp("growtime");
+    let job = Job::new(srv.url("/f"), &dest);
+    let t0 = std::time::Instant::now();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let l = log.clone();
+    let ev: downloadcraft_engine::EventFn = Arc::new(move |e: &Event| {
+        let s = format!("{e:?}");
+        if !s.starts_with("Connecting") {
+            l.lock().unwrap().push(format!("{:>6.2}s {s}", t0.elapsed().as_secs_f64()));
+        }
+    });
+    let cfg = Config { connections: std::env::var("GT_CONNS").ok().and_then(|v| v.parse().ok()).unwrap_or(16), ..Config::default() };
+    get(&Downloader::new(reqwest::Client::new()).config(cfg).on_event(ev), job).await.unwrap();
+    for line in log.lock().unwrap().iter() {
+        eprintln!("{line}");
+    }
+    eprintln!("done in {:.2}s (16 x 4 MB/s ideal {:.2}s)", t0.elapsed().as_secs_f64(), size as f64 / (64.0 * MIB as f64));
 }

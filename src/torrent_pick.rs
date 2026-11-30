@@ -2,10 +2,16 @@
 //! listing the torrent's files with tick boxes. What is saved is read when
 //! the torrent next starts; a running one starts again at once with it.
 //!
+//! With `--start` it is the torrent's start window (in place of Download
+//! File Info): it opens as the torrent starts, fills in once the file list
+//! arrives, and its Start download lets the waiting torrent go on.
+//!
 //! The torrent module writes the file list (`torrent/files-<id>.json`) when
 //! it reads the torrent's metadata; the choice is `torrent/pick-<id>.json`.
 
 use crate::app::pl;
+use crate::dm::*;
+use crate::shaped::ShapeText;
 use crate::model::config_dir;
 
 fn dir() -> Option<std::path::PathBuf> {
@@ -42,23 +48,115 @@ fn save_pick(id: &str, v: &[usize]) {
     }
 }
 
+/// A start window's Cancel: the waiting torrent stops instead of starting.
+fn cancel_file(id: &str) -> Option<std::path::PathBuf> {
+    dir().map(|d| d.join(format!("cancel-{id}")))
+}
+
+/// Whether the start window was cancelled (and forget it).
+pub fn take_cancelled(id: &str) -> bool {
+    cancel_file(id).is_some_and(|p| std::fs::remove_file(p).is_ok())
+}
+
+/// Forget an old file list, so a start window waits for this run's.
+pub fn forget_files(id: &str) {
+    if let Some(d) = dir() {
+        let _ = std::fs::remove_file(d.join(format!("files-{id}.json")));
+        let _ = std::fs::remove_file(d.join(format!("cancel-{id}")));
+    }
+}
+
 struct PickApp {
     id: String,
     list: Vec<(String, u64)>,
     on: Vec<bool>,
-    note: String,
     /// Each file there whole on disk (None: not known yet).
     present: Vec<Option<bool>>,
+    /// The torrent's start window (Start download / Cancel).
+    start: bool,
+    folder: Option<std::path::PathBuf>,
+    placed: bool,
+    last_look: f64,
+    done: bool,
+}
+
+impl PickApp {
+    fn load(&mut self) {
+        self.list = files(&self.id);
+        let chosen = picked(&self.id);
+        self.on = (0..self.list.len()).map(|i| chosen.as_ref().is_none_or(|c| c.contains(&i))).collect();
+        self.folder = folder(&self.id);
+        // Which files are missing matters for a torrent that ran before.
+        // Only files that were chosen can be missing.
+        self.present = if self.start {
+            vec![None; self.list.len()]
+        } else {
+            self.list
+                .iter()
+                .enumerate()
+                .map(|(i, (n, s))| if self.on[i] { on_disk(self.folder.as_deref(), n, *s) } else { None })
+                .collect()
+        };
+    }
+
+    fn save(&mut self, ctx: &egui::Context) {
+        let chosen: Vec<usize> = self.on.iter().enumerate().filter(|(_, o)| **o).map(|(i, _)| i).collect();
+        let all = chosen.len() == self.list.len();
+        save_pick(&self.id, if all { &[] } else { &chosen });
+        mark_asked(&self.id);
+        // A start window's torrent waits for this window to close and reads
+        // the choice then. Otherwise the torrent starts again with the new
+        // choice: a running one at once, a finished one too (its files on
+        // disk are checked and kept, missing ones fetched).
+        if !self.start {
+            if let Ok(id) = self.id.parse::<u64>() {
+                let _ = crate::native_host::app_control(Some(id), "restart");
+            }
+        }
+        self.close(ctx);
+    }
+
+    /// Cancel: a start window's torrent is not downloaded at all (its row
+    /// goes, as after Download File Info's Cancel); otherwise nothing changes.
+    fn cancel(&mut self, ctx: &egui::Context) {
+        if self.start {
+            mark_asked(&self.id);
+            if let Some(p) = cancel_file(&self.id) {
+                let _ = std::fs::write(p, b"");
+            }
+            if let Ok(id) = self.id.parse::<u64>() {
+                let _ = crate::native_host::app_control(Some(id), "remove");
+            }
+        }
+        self.close(ctx);
+    }
+
+    fn close(&mut self, ctx: &egui::Context) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            std::process::exit(0);
+        });
+    }
 }
 
 pub fn spawn(id: u64) {
-    let _ = spawn_child(&id.to_string());
+    let _ = spawn_child(&id.to_string(), false);
 }
 
 /// The window as a child process, so a starting torrent can wait for it.
-pub fn spawn_child(id: &str) -> Option<std::process::Child> {
+pub fn spawn_child(id: &str, start: bool) -> Option<std::process::Child> {
     let exe = crate::platform::launch_path().ok()?;
-    std::process::Command::new(exe).arg("--torrent-files").arg(id).spawn().ok()
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--torrent-files").arg(id);
+    if start {
+        cmd.arg("--start");
+    }
+    cmd.spawn().ok()
 }
 
 /// The torrent has asked which files to download once already (it is not
@@ -87,6 +185,32 @@ fn folder(id: &str) -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(s.trim()))
 }
 
+/// How many of the chosen files are not on disk (moved or deleted) for a
+/// torrent that has run before: 0 when none, or when that is not known.
+pub fn missing_count(id: &str) -> usize {
+    // Asked on every frame a row menu is open: looked at once per 2 s.
+    thread_local! {
+        static SEEN: std::cell::RefCell<Option<(String, std::time::Instant, usize)>> = const { std::cell::RefCell::new(None) };
+    }
+    if let Some(n) = SEEN.with(|s| s.borrow().as_ref().filter(|(k, t, _)| k == id && t.elapsed().as_secs() < 2).map(|x| x.2)) {
+        return n;
+    }
+    let n = count_missing(id);
+    SEEN.with(|s| *s.borrow_mut() = Some((id.to_string(), std::time::Instant::now(), n)));
+    n
+}
+
+fn count_missing(id: &str) -> usize {
+    let Some(base) = folder(id) else { return 0 };
+    let chosen = picked(id);
+    files(id)
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| chosen.as_ref().is_none_or(|c| c.contains(i)))
+        .filter(|(_, (n, s))| on_disk(Some(&base), n, *s) == Some(false))
+        .count()
+}
+
 /// A file's state on disk: None while unknown (no folder yet), else
 /// whether it is there whole.
 fn on_disk(base: Option<&std::path::Path>, name: &str, size: u64) -> Option<bool> {
@@ -97,22 +221,31 @@ fn on_disk(base: Option<&std::path::Path>, name: &str, size: u64) -> Option<bool
     Some(len.is_some_and(|l| l == size))
 }
 
-pub fn run(id: &str) -> eframe::Result<()> {
-    let list = files(id);
-    let chosen = picked(id);
-    let on = (0..list.len()).map(|i| chosen.as_ref().is_none_or(|c| c.contains(&i))).collect();
-    let note = if list.is_empty() {
-        "The file list arrives once the torrent has started (it reads it from the peers). Start it, then open this again.".into()
-    } else {
-        String::new()
+const W: f32 = 560.0;
+const H: f32 = 470.0;
+
+pub fn run(id: &str, start: bool) -> eframe::Result<()> {
+    let mut app = PickApp {
+        id: id.to_string(),
+        list: Vec::new(),
+        on: Vec::new(),
+        present: Vec::new(),
+        start,
+        folder: None,
+        placed: false,
+        last_look: 0.0,
+        done: false,
     };
-    let base = folder(id);
-    let present = list.iter().map(|(n, s)| on_disk(base.as_deref(), n, *s)).collect();
-    let app = PickApp { id: id.to_string(), list, on, note, present };
+    app.load();
+    let own = !crate::platform::system_title_bar();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Torrent files")
+        .with_title(if start { "Download torrent" } else { "Torrent files" })
         .with_app_id(crate::platform::app_id())
-        .with_inner_size([560.0, 440.0]);
+        .with_inner_size([W, if own { H } else { H - 40.0 }])
+        .with_resizable(false)
+        .with_decorations(!own)
+        .with_transparent(own)
+        .with_always_on_top();
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
@@ -128,71 +261,276 @@ pub fn run(id: &str) -> eframe::Result<()> {
     )
 }
 
+/// A long name with its middle left out.
+fn short(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    let keep = max.saturating_sub(1) / 2;
+    let head: String = s.chars().take(keep).collect();
+    let tail: String = s.chars().skip(n - keep).collect();
+    format!("{head}…{tail}")
+}
+
 impl eframe::App for PickApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::TopBottomPanel::bottom("pick_actions").frame(egui::Frame::new().fill(pl().surface).inner_margin(12)).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let chosen: Vec<usize> = self.on.iter().enumerate().filter(|(_, o)| **o).map(|(i, _)| i).collect();
-                let size: u64 = chosen.iter().map(|i| self.list[*i].1).sum();
-                ui.label(format!("{} of {} file(s), {}", chosen.len(), self.list.len(), crate::model::format_bytes(size)));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let ok = !chosen.is_empty();
-                    if ui.add_enabled(ok, egui::Button::new("Save")).clicked() {
-                        let all = chosen.len() == self.list.len();
-                        save_pick(&self.id, if all { &[] } else { &chosen });
-                        mark_asked(&self.id);
-                        // The torrent starts again with the new choice: a
-                        // running one at once, a finished one too (its files
-                        // on disk are checked and kept, missing ones fetched).
-                        if let Ok(id) = self.id.parse::<u64>() {
-                            let _ = crate::native_host::app_control(Some(id), "restart");
-                        }
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    if ui.button("None").clicked() {
-                        self.on.iter_mut().for_each(|o| *o = false);
-                    }
-                    if ui.button("All").clicked() {
-                        self.on.iter_mut().for_each(|o| *o = true);
-                    }
-                    // A finished torrent with files deleted since: tick
-                    // just those, to download them again.
-                    if self.present.iter().any(|p| *p == Some(false)) && ui.button("Missing").clicked() {
+        if self.done {
+            return;
+        }
+        // In front, in the middle of the screen, once its size is known.
+        if !self.placed {
+            self.placed = crate::model::center_window(ctx, egui::vec2(W, H));
+            if self.placed {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                crate::platform::bring_to_front();
+            }
+            ctx.request_repaint();
+        }
+        // A start window opens before the file list is read: look for it.
+        let now = ctx.input(|i| i.time);
+        if self.list.is_empty() || self.folder.is_none() {
+            if now - self.last_look >= 0.3 {
+                self.last_look = now;
+                if self.list.is_empty() {
+                    self.load();
+                } else {
+                    self.folder = folder(&self.id);
+                }
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.start {
+                // Closing the start window is its Cancel.
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.cancel(ctx);
+            } else {
+                self.done = true;
+            }
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.cancel(ctx);
+            return;
+        }
+        let own = !crate::platform::system_title_bar();
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| self.draw(ui, own));
+    }
+}
+
+impl PickApp {
+    fn draw(&mut self, ui: &mut egui::Ui, own: bool) {
+        let ctx = ui.ctx().clone();
+        let card = ui.max_rect();
+        let o = card.min - egui::vec2(0.0, if own { 0.0 } else { 40.0 });
+        let p = ui.painter().clone();
+        let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(egui::pos2(o.x + x, o.y + y), egui::vec2(w, h));
+        p.rect(card, if own { 8.0 } else { 0.0 }, pl().dm_card, egui::Stroke::new(1.0_f32, pl().dm_line), egui::StrokeKind::Inside);
+        let x0 = DM_X;
+        let wi = W - 2.0 * DM_X;
+
+        // ---- header: mark, title, close (drag to move) ----
+        if own {
+            dm_mark(&p, at(15.0, 11.0, 18.0, 18.0));
+            p.stext(
+                egui::pos2(o.x + 41.0, o.y + 20.0),
+                egui::Align2::LEFT_CENTER,
+                if self.start { "Download torrent" } else { "Torrent files" },
+                semi(13.0),
+                pl().dm_txt,
+            );
+            p.line_segment([egui::pos2(o.x + 1.0, o.y + 39.5), egui::pos2(o.x + W - 1.0, o.y + 39.5)], egui::Stroke::new(1.0_f32, pl().dm_line));
+            if ui.interact(at(0.0, 0.0, W - 50.0, 39.0), egui::Id::new("tp-head"), egui::Sense::click_and_drag()).drag_started() {
+                crate::platform::start_drag(&ctx);
+            }
+            let close_r = egui::Rect::from_center_size(egui::pos2(o.x + W - 21.0, o.y + 20.0), egui::Vec2::splat(12.0));
+            let close_b = ui.interact(close_r.expand(6.0), egui::Id::new("tp-close"), egui::Sense::click());
+            if close_b.hovered() {
+                p.rect_filled(close_r.expand(4.0), DM_RAD, pl().dm_hover2);
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            dm_icon(&p, close_r, DmIcon::Close, pl().dm_dim, 2.0);
+            if close_b.clicked() {
+                self.cancel(&ctx);
+                return;
+            }
+        }
+
+        // ---- the torrent: its name, files and size ----
+        let total: u64 = self.list.iter().map(|(_, s)| *s).sum();
+        let name = self
+            .folder
+            .as_ref()
+            .and_then(|f| f.file_name().map(|n| n.to_string_lossy().to_string()))
+            .filter(|_| self.list.len() > 1)
+            .or_else(|| self.list.first().map(|(n, _)| n.rsplit(['/', '\\']).next().unwrap_or(n).to_string()))
+            .unwrap_or_else(|| "Reading the torrent…".to_string());
+        crate::fonts::ensure_text(&ctx, &name);
+        let info = at(x0, 52.0, wi, 50.0);
+        dm_box(&p, info);
+        let ic = egui::Rect::from_center_size(egui::pos2(info.min.x + 24.0, info.center().y), egui::Vec2::splat(18.0));
+        dm_icon(&p, ic, if self.list.len() > 1 { DmIcon::Folder } else { DmIcon::Doc }, DM_ACC(), 2.0);
+        p.stext(egui::pos2(info.min.x + 46.0, info.min.y + 16.0), egui::Align2::LEFT_CENTER, short(&name, 60), semi(13.0), pl().dm_txt);
+        let missing = self.present.iter().filter(|p| **p == Some(false)).count();
+        let sub = if self.list.is_empty() {
+            "Getting the file list from the peers…".to_string()
+        } else {
+            let mut t = format!(
+                "{} file{} · {}",
+                self.list.len(),
+                if self.list.len() == 1 { "" } else { "s" },
+                crate::model::format_bytes(total)
+            );
+            if missing > 0 && self.present.iter().any(|p| *p == Some(true)) {
+                t.push_str(&format!(" · {missing} not on disk"));
+            }
+            t
+        };
+        p.stext(egui::pos2(info.min.x + 46.0, info.min.y + 35.0), egui::Align2::LEFT_CENTER, sub, reg(11.0), pl().dm_dim);
+
+        // ---- where it is saved ----
+        let to_r = at(x0, 110.0, wi, 30.0);
+        p.stext(egui::pos2(to_r.min.x, to_r.center().y), egui::Align2::LEFT_CENTER, "Save to", reg(11.0), pl().dm_dim);
+        if let Some(f) = &self.folder {
+            let text = f.to_string_lossy().to_string();
+            crate::fonts::ensure_text(&ctx, &text);
+            p.stext(egui::pos2(to_r.min.x + 60.0, to_r.center().y), egui::Align2::LEFT_CENTER, elide_left(&text, 70), reg(11.0), pl().dm_txt);
+        }
+
+        // ---- the files: tick the ones to download ----
+        let bar = at(x0, 144.0, wi, 26.0);
+        p.stext(egui::pos2(bar.min.x, bar.center().y), egui::Align2::LEFT_CENTER, "Files", semi(12.0), pl().dm_txt);
+        let mut right = bar.max.x;
+        let mut links: Vec<&str> = vec!["All", "None"];
+        if missing > 0 {
+            links.push("Missing");
+        }
+        for label in links.iter().rev() {
+            let w = p.layout_no_wrap(label.to_string(), reg(11.0), pl().dm_dim).size().x + 16.0;
+            let r = egui::Rect::from_min_max(egui::pos2(right - w, bar.min.y + 1.0), egui::pos2(right, bar.max.y - 1.0));
+            let b = ui.interact(r, egui::Id::new(("tp-link", *label)), egui::Sense::click());
+            if b.hovered() {
+                p.rect_filled(r, DM_RAD, pl().dm_hover);
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            p.stext(r.center(), egui::Align2::CENTER_CENTER, *label, reg(11.0), if b.hovered() { pl().dm_txt } else { pl().dm_dim });
+            if b.clicked() {
+                match *label {
+                    "All" => self.on.iter_mut().for_each(|o| *o = true),
+                    "None" => self.on.iter_mut().for_each(|o| *o = false),
+                    _ => {
                         for (o, p) in self.on.iter_mut().zip(&self.present) {
                             *o = *p == Some(false);
                         }
                     }
-                });
-            });
-        });
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(pl().bg).inner_margin(12)).show(ctx, |ui| {
-            if !self.note.is_empty() {
-                ui.label(&self.note);
-                return;
+                }
             }
-            // How many files the torrent has, and how many are not on disk.
-            let missing = self.present.iter().filter(|p| **p == Some(false)).count();
-            let total: u64 = self.list.iter().map(|(_, s)| *s).sum();
-            let head = if missing > 0 && self.present.iter().any(|p| *p == Some(true)) {
-                format!("{} files in this torrent ({}) · {missing} not on disk", self.list.len(), crate::model::format_bytes(total))
-            } else {
-                format!("{} files in this torrent ({})", self.list.len(), crate::model::format_bytes(total))
-            };
-            ui.label(egui::RichText::new(head).strong());
-            ui.add_space(6.0);
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                for (i, (name, size)) in self.list.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.on[i], name.as_str());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(egui::RichText::new(crate::model::format_bytes(*size)).color(pl().dim));
-                            if self.present[i] == Some(false) && missing < self.list.len() {
-                                ui.label(egui::RichText::new("missing").color(egui::Color32::from_rgb(0xE0, 0x9A, 0x2B)));
-                            }
-                        });
-                    });
+            right -= w + 4.0;
+        }
+        let list_r = at(x0, 174.0, wi, H - 174.0 - 70.0);
+        dm_box(&p, list_r);
+        if self.list.is_empty() {
+            let t = ctx.input(|i| i.time) as f32;
+            let a = (t * 360.0) % 360.0;
+            let c = list_r.center() - egui::vec2(0.0, 12.0);
+            dm_arc(&p, c, 9.0, a, a + 270.0, egui::Stroke::new(2.0_f32, DM_ACC()));
+            p.stext(c + egui::vec2(0.0, 26.0), egui::Align2::CENTER_CENTER, "Reading the torrent's file list…", reg(11.0), pl().dm_dim);
+            ctx.request_repaint();
+        } else {
+            let inner = list_r.shrink2(egui::vec2(2.0, 3.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut child, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let row_w = ui.available_width();
+                for i in 0..self.list.len() {
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(row_w, 30.0), egui::Sense::click());
+                    let pp = ui.painter();
+                    if resp.hovered() {
+                        pp.rect_filled(rect.shrink2(egui::vec2(2.0, 1.0)), 4.0, pl().dm_hover);
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        self.on[i] = !self.on[i];
+                    }
+                    let (name, size) = (&self.list[i].0, self.list[i].1);
+                    crate::fonts::ensure_text(&ctx, name);
+                    dm_check(pp, egui::Rect::from_min_size(egui::pos2(rect.min.x + 10.0, rect.center().y - 8.0), egui::Vec2::splat(16.0)), self.on[i]);
+                    let col = if self.on[i] { pl().dm_txt } else { pl().dm_dim };
+                    pp.stext(egui::pos2(rect.min.x + 36.0, rect.center().y), egui::Align2::LEFT_CENTER, short(name, 58), reg(12.0), col);
+                    pp.stext(
+                        egui::pos2(rect.max.x - 10.0, rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        crate::model::format_bytes(size),
+                        reg(11.0),
+                        pl().dm_dim,
+                    );
+                    if self.present.get(i).copied().flatten() == Some(false) && missing < self.list.len() {
+                        pp.stext(egui::pos2(rect.max.x - 90.0, rect.center().y), egui::Align2::RIGHT_CENTER, "missing", reg(11.0), DM_YEL);
+                    }
+                    if i + 1 < self.list.len() {
+                        pp.line_segment(
+                            [egui::pos2(rect.min.x + 10.0, rect.max.y - 0.5), egui::pos2(rect.max.x - 10.0, rect.max.y - 0.5)],
+                            egui::Stroke::new(1.0_f32, pl().dm_line),
+                        );
+                    }
                 }
             });
-        });
+        }
+
+        // ---- actions ----
+        let chosen: Vec<usize> = self.on.iter().enumerate().filter(|(_, o)| **o).map(|(i, _)| i).collect();
+        let size: u64 = chosen.iter().map(|i| self.list[*i].1).sum();
+        let act_y = H - 54.0;
+        if !self.list.is_empty() {
+            p.stext(
+                egui::pos2(o.x + x0, o.y + act_y + 18.0),
+                egui::Align2::LEFT_CENTER,
+                format!("{} of {} selected · {}", chosen.len(), self.list.len(), crate::model::format_bytes(size)),
+                reg(11.0),
+                pl().dm_dim,
+            );
+        }
+        let cancel_r = at(W - DM_X - 100.0, act_y, 100.0, 36.0);
+        let go_w = if !self.start && missing > 0 { 190.0 } else { 150.0 };
+        let go_r = egui::Rect::from_min_size(egui::pos2(cancel_r.min.x - 8.0 - go_w, cancel_r.min.y), egui::vec2(go_w, 36.0));
+        let ok = !chosen.is_empty();
+        let go = ui.interact(go_r, egui::Id::new("tp-go"), if ok { egui::Sense::click() } else { egui::Sense::hover() });
+        let x_b = ui.interact(cancel_r, egui::Id::new("tp-cancel"), egui::Sense::click());
+        if ok {
+            dm_gradient(&p, go_r, DM_RAD, DM_ACC(), DM_ACC2());
+            if go.hovered() {
+                p.rect_filled(go_r, DM_RAD, egui::Color32::from_white_alpha(22));
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        } else {
+            p.rect_filled(go_r, DM_RAD, pl().dm_box_bd);
+        }
+        p.stext(
+            go_r.center(),
+            egui::Align2::CENTER_CENTER,
+            if self.start {
+                "Start download"
+            } else if chosen.iter().any(|i| self.present.get(*i).copied().flatten() == Some(false)) {
+                "Download missing files"
+            } else {
+                "Save"
+            },
+            semi(13.0),
+            if ok { egui::Color32::WHITE } else { pl().dm_dim },
+        );
+        btn_flat(&p, cancel_r, x_b.hovered(), "Cancel");
+        if x_b.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if ok && go.clicked() {
+            self.save(&ctx);
+        } else if x_b.clicked() {
+            self.cancel(&ctx);
+        }
     }
 }

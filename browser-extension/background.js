@@ -11,7 +11,7 @@ let lastFallbackError = "";
 // Must match manifest version + content.js EXT_VER. Tabs running an older
 // content script are rejected with a "reload the tab" error instead of
 // failing mysteriously (their extension APIs are gone after a reload).
-const EXT_VER = "0.11.32";
+const EXT_VER = "0.11.39";
 
 // Promise-style calls (the `await api.*` ones below) go through this handle so
 // one file serves both engines: Firefox exposes the promise-returning
@@ -1680,8 +1680,29 @@ try {
   });
 } catch (e) { /* downloads API unavailable */ }
 
+// A call recording's page closed (its window was closed, or the browser
+// quit) before Stop: the app names and tidies what it already wrote.
+try {
+  api.runtime.onConnect.addListener((port) => {
+    if (!port || !String(port.name || "").startsWith("dcrec:")) return;
+    const id = port.name.slice(6);
+    let info = { title: "", mime: "", finished: false };
+    port.onMessage.addListener((m) => { if (m && typeof m === "object") info = Object.assign(info, m); });
+    port.onDisconnect.addListener(() => {
+      if (info.finished) return;
+      hostSend({ type: "recChunk", fetchId: id, chunk: "", done: true, title: info.title || "Meeting", mime: info.mime || "" }).catch(() => {});
+    });
+  });
+} catch (e) { /* no ports */ }
+
 // ---- popup / content-script messages ----
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  // A meeting recording written to disk by the app as it is made.
+  if (msg && msg.type === "recChunk" && typeof msg.fetchId === "string") {
+    hostSend({ type: "recChunk", fetchId: msg.fetchId, chunk: msg.chunk || "", done: !!msg.done, title: msg.title || "", mime: msg.mime || "", action: msg.action || null, pageUrl: (sender && sender.tab && sender.tab.url) || null })
+      .then((r) => sendResponse(r || { ok: false }), (e) => sendResponse({ ok: false, error: String((e && e.message) || e) }));
+    return true;
+  }
   if (msg && msg.type === "dcRecorded" && typeof msg.name === "string") {
     recordings.set(msg.name, Date.now());
     return false;
@@ -1949,6 +1970,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       try {
         const [d] = await api.downloads.search({ id: msg.downloadId });
         if (!d || d.exists === false) return { ok: false };
+        // A download still running or stopped has no file to show yet: its
+        // folder opens instead (show() raised "Invalid downloadId").
+        if (d.state !== "complete") { api.downloads.showDefaultFolder(); return { ok: true }; }
         api.downloads.show(msg.downloadId);
         return { ok: true };
       } catch (e) { return { ok: false }; }

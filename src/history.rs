@@ -167,12 +167,26 @@ pub fn spawn() {
 }
 
 // ---------------- the window ----------------
+//
+// Drawn like the app's other windows (Download File Info, Torrent files):
+// its own title bar, the app's fields and buttons, rows as cards whose text
+// is cut to fit before the row's buttons (it ran under them).
+
+use crate::app::pl;
+use crate::dm::*;
+use crate::shaped::ShapeText;
+
+const W: f32 = 780.0;
+const H: f32 = 580.0;
+const ROW_H: f32 = 54.0;
 
 struct HistoryApp {
     all: Vec<Entry>,
     filter: String,
     note: String,
     confirm_clear: bool,
+    placed: bool,
+    done: bool,
 }
 
 impl HistoryApp {
@@ -197,101 +211,204 @@ impl HistoryApp {
             crate::model::AppendResult::Error(err) => format!("Could not add it: {err}"),
         };
     }
+
+    fn close(&mut self, ctx: &egui::Context) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            std::process::exit(0);
+        });
+    }
+}
+
+/// A small text button in the app's flat style; true when clicked.
+fn text_btn(ui: &egui::Ui, p: &egui::Painter, r: egui::Rect, id: &str, label: &str, danger: bool) -> bool {
+    let b = ui.interact(r, egui::Id::new(("hist-btn", id)), egui::Sense::click());
+    if b.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if danger {
+        let red = egui::Color32::from_rgb(0xef, 0x44, 0x44);
+        p.rect_filled(r, DM_RAD, if b.hovered() { red } else { red.gamma_multiply(0.85) });
+        p.stext(r.center(), egui::Align2::CENTER_CENTER, label, semi(12.0), egui::Color32::WHITE);
+    } else {
+        btn_flat(p, r, b.hovered(), label);
+    }
+    b.clicked()
 }
 
 impl eframe::App for HistoryApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let t = crate::app::pl();
-        egui::TopBottomPanel::top("history-top").frame(egui::Frame::new().fill(t.bg).inner_margin(12)).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Download history").size(17.0).strong());
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new(format!("{} finished downloads", self.all.len())).color(t.dim));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.confirm_clear {
-                        if ui.button("Yes, clear it").clicked() {
-                            clear();
-                            self.all.clear();
-                            self.confirm_clear = false;
-                            self.note = "History cleared (the files themselves are kept).".into();
-                        }
-                        if ui.button("Keep it").clicked() {
-                            self.confirm_clear = false;
-                        }
-                        ui.label("Clear the whole history?");
-                    } else if ui.button("Clear history").clicked() {
-                        self.confirm_clear = true;
-                    }
-                });
-            });
-            ui.add_space(8.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text("Search by name, link or folder")
-                    .desired_width(f32::INFINITY),
-            );
-            if !self.note.is_empty() {
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new(&self.note).color(t.dim));
+        if self.done {
+            return;
+        }
+        if !self.placed {
+            self.placed = crate::model::center_window(ctx, egui::vec2(W, H));
+            if self.placed {
+                crate::platform::bring_to_front();
             }
-        });
-        let mut again: Option<Entry> = None;
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg).inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 12 })).show(ctx, |ui| {
-            let rows = self.shown().into_iter().cloned().collect::<Vec<_>>();
-            if rows.is_empty() {
-                ui.add_space(40.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(egui::RichText::new(if self.all.is_empty() { "Nothing yet: finished downloads appear here, and stay when you remove them from the list." } else { "Nothing matches the search." }).color(t.dim));
-                });
-                return;
+            ctx.request_repaint();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || ctx.input(|i| i.viewport().close_requested()) {
+            self.close(ctx);
+            return;
+        }
+        for e in &self.all {
+            crate::fonts::ensure_text(ctx, &e.name);
+        }
+        let own = !crate::platform::system_title_bar();
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| self.draw(ui, own));
+    }
+}
+
+impl HistoryApp {
+    fn draw(&mut self, ui: &mut egui::Ui, own: bool) {
+        let ctx = ui.ctx().clone();
+        let card = ui.max_rect();
+        let o = card.min - egui::vec2(0.0, if own { 0.0 } else { 40.0 });
+        let p = ui.painter().clone();
+        let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(egui::pos2(o.x + x, o.y + y), egui::vec2(w, h));
+        p.rect(card, if own { 8.0 } else { 0.0 }, pl().dm_card, egui::Stroke::new(1.0_f32, pl().dm_line), egui::StrokeKind::Inside);
+        let x0 = DM_X;
+        let wi = W - 2.0 * DM_X;
+
+        // ---- title bar ----
+        if own {
+            dm_mark(&p, at(15.0, 11.0, 18.0, 18.0));
+            p.stext(egui::pos2(o.x + 41.0, o.y + 20.0), egui::Align2::LEFT_CENTER, "Download history", semi(13.0), pl().dm_txt);
+            p.line_segment([egui::pos2(o.x + 1.0, o.y + 39.5), egui::pos2(o.x + W - 1.0, o.y + 39.5)], egui::Stroke::new(1.0_f32, pl().dm_line));
+            if ui.interact(at(0.0, 0.0, W - 80.0, 39.0), egui::Id::new("hist-head"), egui::Sense::click_and_drag()).drag_started() {
+                crate::platform::start_drag(&ctx);
             }
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 52.0, rows.len(), |ui, range| {
-                for e in &rows[range] {
-                    egui::Frame::new().fill(t.surface).corner_radius(8.0).inner_margin(8).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                let exists = Path::new(&e.path).exists();
-                                ui.label(egui::RichText::new(&e.name).strong().color(if exists { t.txt } else { t.dim }));
-                                let folder = Path::new(&e.path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} · {} · {}{}",
-                                        e.when(),
-                                        crate::model::format_bytes(e.size),
-                                        folder,
-                                        if exists { "" } else { " · file removed" }
-                                    ))
-                                    .size(11.5)
-                                    .color(t.dim),
-                                );
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("Download again").clicked() {
-                                    again = Some(e.clone());
-                                }
-                                if ui.button("Copy link").clicked() {
-                                    ui.ctx().copy_text(e.url.clone());
-                                    self.note = "Link copied.".into();
-                                }
-                                if ui.button("Folder").clicked() {
-                                    crate::app::open_path(Path::new(&e.path), true);
-                                }
-                                if Path::new(&e.path).exists() && ui.button("Open").clicked() {
-                                    crate::app::open_path(Path::new(&e.path), false);
-                                }
-                            });
-                        });
-                    });
-                    ui.add_space(4.0);
+            for (x, icon, id) in [(W - 49.0, DmIcon::Minimize, "min"), (W - 21.0, DmIcon::Close, "close")] {
+                let r = egui::Rect::from_center_size(egui::pos2(o.x + x, o.y + 20.0), egui::Vec2::splat(12.0));
+                let b = ui.interact(r.expand(6.0), egui::Id::new(("hist-ctl", id)), egui::Sense::click());
+                if b.hovered() {
+                    p.rect_filled(r.expand(4.0), DM_RAD, pl().dm_hover2);
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-            });
+                dm_icon(&p, r, icon, pl().dm_dim, 2.0);
+                if b.clicked() {
+                    if id == "min" {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    } else {
+                        self.close(&ctx);
+                        return;
+                    }
+                }
+            }
+        }
+
+        // ---- search, and clearing the history ----
+        let row_y = 52.0;
+        if self.confirm_clear {
+            let keep = at(x0 + wi - 230.0, row_y, 110.0, DM_BOX_H);
+            let yes = at(x0 + wi - 112.0, row_y, 112.0, DM_BOX_H);
+            p.stext(egui::pos2(o.x + x0, o.y + row_y + DM_BOX_H / 2.0), egui::Align2::LEFT_CENTER, "Clear the whole history? The files themselves stay where they are.", reg(12.0), pl().dm_txt);
+            if text_btn(ui, &p, keep, "keep", "Keep it", false) {
+                self.confirm_clear = false;
+            }
+            if text_btn(ui, &p, yes, "clear", "Clear it", true) {
+                clear();
+                self.all.clear();
+                self.confirm_clear = false;
+                self.note = "History cleared (the files themselves are kept).".into();
+            }
+        } else {
+            let search = at(x0, row_y, wi - 150.0, DM_BOX_H);
+            dm_field(ui, "hist-search", search, search.max.x - 13.0, &mut self.filter, "Search by name, link or folder", false);
+            let clear_r = at(x0 + wi - 140.0, row_y, 140.0, DM_BOX_H);
+            if text_btn(ui, &p, clear_r, "ask-clear", "Clear history", false) {
+                self.confirm_clear = true;
+            }
+        }
+
+        // ---- how many, and the last thing done ----
+        let rows = self.shown().into_iter().cloned().collect::<Vec<_>>();
+        let total: u64 = rows.iter().map(|e| e.size).sum();
+        let head_y = row_y + DM_BOX_H + 12.0;
+        let count = if self.filter.trim().is_empty() {
+            format!("{} finished download{} · {}", rows.len(), if rows.len() == 1 { "" } else { "s" }, crate::model::format_bytes(total))
+        } else {
+            format!("{} of {} match · {}", rows.len(), self.all.len(), crate::model::format_bytes(total))
+        };
+        p.stext(egui::pos2(o.x + x0, o.y + head_y + 8.0), egui::Align2::LEFT_CENTER, count, reg(11.0), pl().dm_dim);
+        if !self.note.is_empty() {
+            p.stext(egui::pos2(o.x + x0 + wi, o.y + head_y + 8.0), egui::Align2::RIGHT_CENTER, self.note.clone(), reg(11.0), DM_OK);
+        }
+
+        // ---- the list ----
+        let list = at(x0, head_y + 24.0, wi, H - head_y - 24.0 - 16.0);
+        dm_box(&p, list);
+        if rows.is_empty() {
+            let text = if self.all.is_empty() {
+                "Nothing yet: finished downloads appear here, and stay when you remove them from the list."
+            } else {
+                "Nothing matches the search."
+            };
+            p.stext(list.center(), egui::Align2::CENTER_CENTER, text, reg(11.5), pl().dm_dim);
+            return;
+        }
+        let mut again: Option<Entry> = None;
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list.shrink2(egui::vec2(2.0, 3.0))));
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(&mut child, ROW_H, rows.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let w = ui.available_width();
+            for (k, e) in rows[range.clone()].iter().enumerate() {
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(w, ROW_H), egui::Sense::hover());
+                let pp = ui.painter().clone();
+                if resp.hovered() {
+                    pp.rect_filled(r.shrink2(egui::vec2(2.0, 1.0)), 5.0, pl().dm_hover);
+                }
+                let exists = Path::new(&e.path).exists();
+                // The buttons first: the text gets what is left of the row.
+                let mut bx = r.max.x - 10.0;
+                let mut buttons: Vec<(DmIcon, &str, u8)> = vec![(DmIcon::Refresh, "Download again", 3), (DmIcon::Clipboard, "Copy link", 2), (DmIcon::Folder, "Open folder", 1)];
+                if exists {
+                    buttons.push((DmIcon::Doc, "Open the file", 0));
+                }
+                for (icon, tip, act) in buttons {
+                    let br = egui::Rect::from_min_size(egui::pos2(bx - 30.0, r.center().y - 15.0), egui::vec2(30.0, 30.0));
+                    let b = ui.interact(br, egui::Id::new(("hist-row", range.start + k, act)), egui::Sense::click()).on_hover_text(tip);
+                    icon_btn(&pp, br, b.hovered(), icon, 15.0, 1.8, if b.hovered() { pl().dm_txt } else { pl().dm_dim });
+                    if b.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if b.clicked() {
+                        match act {
+                            0 => crate::app::open_path(Path::new(&e.path), false),
+                            1 => crate::app::open_path(Path::new(&e.path), true),
+                            2 => {
+                                ctx.copy_text(e.url.clone());
+                                self.note = "Link copied.".into();
+                            }
+                            _ => again = Some(e.clone()),
+                        }
+                    }
+                    bx -= 34.0;
+                }
+                let text_w = (bx - 8.0) - (r.min.x + 44.0);
+                let icon_r = egui::Rect::from_center_size(egui::pos2(r.min.x + 22.0, r.center().y), egui::Vec2::splat(18.0));
+                dm_icon(&pp, icon_r, DmIcon::Doc, if exists { DM_ACC() } else { pl().dm_dim }, 1.8);
+                let name = elide_mid(&pp, &e.name, semi(12.5), text_w);
+                pp.stext(egui::pos2(r.min.x + 44.0, r.min.y + 17.0), egui::Align2::LEFT_CENTER, name, semi(12.5), if exists { pl().dm_txt } else { pl().dm_dim });
+                let folder = Path::new(&e.path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                let meta = format!("{} · {} · {}{}", e.when(), crate::model::format_bytes(e.size), folder, if exists { "" } else { " · file removed" });
+                let meta = elide_mid(&pp, &meta, reg(11.0), text_w);
+                pp.stext(egui::pos2(r.min.x + 44.0, r.min.y + 36.0), egui::Align2::LEFT_CENTER, meta, reg(11.0), pl().dm_dim);
+                pp.line_segment([egui::pos2(r.min.x + 10.0, r.max.y - 0.5), egui::pos2(r.max.x - 10.0, r.max.y - 0.5)], egui::Stroke::new(1.0_f32, pl().dm_line));
+            }
         });
         if let Some(e) = again {
             self.download_again(&e);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 }
@@ -299,12 +416,15 @@ impl eframe::App for HistoryApp {
 /// `--history`: the history window.
 pub fn run() -> eframe::Result<()> {
     let Some(_slot) = crate::model::claim_window("history") else { return Ok(()) };
-    let app = HistoryApp { all: load(), filter: String::new(), note: String::new(), confirm_clear: false };
+    let app = HistoryApp { all: load(), filter: String::new(), note: String::new(), confirm_clear: false, placed: false, done: false };
+    let own = !crate::platform::system_title_bar();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Download history — Download Craft")
         .with_app_id(crate::platform::app_id())
-        .with_inner_size([760.0, 560.0])
-        .with_min_inner_size([520.0, 320.0]);
+        .with_inner_size([W, if own { H } else { H - 40.0 }])
+        .with_resizable(false)
+        .with_decorations(!own)
+        .with_transparent(own);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
@@ -313,7 +433,7 @@ pub fn run() -> eframe::Result<()> {
         crate::platform::native_options(viewport),
         Box::new(|cc| {
             crate::platform::guard_gpu(cc);
-            crate::app::setup_fonts(cc);
+            crate::fonts::install(cc, true);
             crate::app::apply_theme(&cc.egui_ctx, &crate::app::stored_theme());
             Ok(Box::new(app))
         }),

@@ -39,9 +39,18 @@ const QUIET_FAILS_BEFORE_CUT: u32 = 3;
 /// A server that shares one rate among all its connections is then not
 /// given connections that only add work.
 const OPEN_AT_ONCE: usize = 8;
+/// The smallest step; a step is otherwise half the connections open (8 →
+/// 12 → 16): two steps of two each took about 13 s to reach 16, longer than
+/// many downloads, on servers that cap each connection (measured with
+/// tools/bench/grow.py: 8.6 s for 300 MB where 16 connections need 4.7).
 const GROW_STEP: usize = 2;
-/// How long a step is measured before it is judged.
-const GROW_TRIAL: Duration = Duration::from_secs(3);
+/// How long a step is measured before it is judged (the speed before the
+/// first step: GROW_BASE). Checked four times a second: on the speed
+/// meter's one-second tick each window began and ended late, and the first
+/// step came after 3 s.
+const GROW_TRIAL: Duration = Duration::from_millis(1500);
+const GROW_BASE: Duration = Duration::from_millis(1000);
+const GROW_SETTLE: Duration = Duration::from_millis(400);
 const GROW_GAIN: f64 = 1.10;
 /// Not worth growing for less than this left to fetch.
 const GROW_MIN_LEFT: u64 = 32 * 1024 * 1024;
@@ -57,10 +66,68 @@ fn host_of(url: &str) -> String {
     rest.split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase()
 }
 
-/// The connections a host accepted when it last refused more.
+/// The connections a host accepted when it last refused more. A signed
+/// link that stops working within minutes gets one: see [`expires_soon`].
 pub fn host_limit(url: &str) -> Option<usize> {
+    if expires_soon(url) {
+        return Some(1);
+    }
     let map = HOST_LIMITS.get_or_init(Default::default);
     lock(map).get(&host_of(url)).copied()
+}
+
+/// A pre-signed link that stops working within minutes (Amazon S3,
+/// Cloudflare R2, Google Cloud Storage: `X-Amz-Expires` / `X-Goog-Expires`
+/// seconds counted from `X-Amz-Date` / `X-Goog-Date`; itch.io's downloads
+/// expire a minute after the click). Every request made after that is
+/// refused, so such a link is read the way a browser reads it: one
+/// connection, one request from start to end.
+pub fn expires_soon(url: &str) -> bool {
+    const SOON: i64 = 15 * 60;
+    let Some(query) = url.split_once('?').map(|(_, q)| q.split('#').next().unwrap_or(q)) else {
+        return false;
+    };
+    let mut expires: Option<i64> = None;
+    let mut signed: Option<i64> = None;
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        match k.to_ascii_lowercase().as_str() {
+            "x-amz-expires" | "x-goog-expires" => expires = v.trim().parse().ok(),
+            "x-amz-date" | "x-goog-date" => signed = signature_time(v),
+            _ => {}
+        }
+    }
+    let Some(expires) = expires else { return false };
+    match signed {
+        Some(at) => {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            at + expires - now <= SOON
+        }
+        None => expires <= SOON,
+    }
+}
+
+/// A signature's time, `20261129T161411Z`, as seconds since 1970 (UTC).
+fn signature_time(v: &str) -> Option<i64> {
+    let v = v.trim().as_bytes();
+    if v.len() != 16 || v[8] != b'T' || v[15] != b'Z' {
+        return None;
+    }
+    let num = |a: usize, b: usize| std::str::from_utf8(&v[a..b]).ok()?.parse::<i64>().ok();
+    let (year, month, day) = (num(0, 4)?, num(4, 6)?, num(6, 8)?);
+    let (h, m, sec) = (num(9, 11)?, num(11, 13)?, num(13, 15)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || h > 23 || m > 59 || sec > 60 {
+        return None;
+    }
+    // Days since 1970-01-01 for a date in the proleptic Gregorian calendar.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + m * 60 + sec)
 }
 
 fn remember_host_limit(url: &str, n: usize) {
@@ -132,6 +199,12 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Milliseconds since this process first asked (never 0).
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
 /// Per-connection counters shared with the monitor.
 struct WorkerStat {
     bytes: AtomicU64,
@@ -140,7 +213,10 @@ struct WorkerStat {
     streaming: AtomicBool,
     restart: AtomicBool,
     started: Mutex<Instant>,
-    last_byte: Mutex<Option<Instant>>,
+    /// When it last received data, as [`now_ms`] (0: not yet). An atomic:
+    /// it is set for every piece received, and a lock there cost a lock
+    /// per piece.
+    last_byte: AtomicU64,
     last_restart: Mutex<Option<Instant>>,
 }
 
@@ -152,7 +228,7 @@ impl WorkerStat {
             streaming: AtomicBool::new(false),
             restart: AtomicBool::new(false),
             started: Mutex::new(Instant::now()),
-            last_byte: Mutex::new(None),
+            last_byte: AtomicU64::new(0),
             last_restart: Mutex::new(None),
         }
     }
@@ -206,6 +282,9 @@ struct Run {
     /// (a small file was done before the tick and still waited for it).
     wake: tokio::sync::Notify,
     single: AtomicBool,
+    /// The server refuses any request with a Range (HTTP 400: Google Docs'
+    /// "Download as PDF" export): the file comes in one plain request.
+    no_range: AtomicBool,
     stats: Mutex<Vec<Arc<WorkerStat>>>,
     speeds: Mutex<Vec<f64>>,
     meta: Mutex<Meta>,
@@ -291,7 +370,10 @@ impl Run {
             i != me
                 && s.active.load(Ordering::SeqCst)
                 && (s.streaming.load(Ordering::SeqCst)
-                    || lock(&s.last_byte).is_some_and(|t| t.elapsed() < HEALTHY_WINDOW))
+                    || {
+                        let at = s.last_byte.load(Ordering::Relaxed);
+                        at > 0 && now_ms().saturating_sub(at) < HEALTHY_WINDOW.as_millis() as u64
+                    })
         })
     }
 
@@ -345,6 +427,23 @@ impl Run {
             drop(m);
             self.emit(Event::Retry { worker: 0, error: format!("mirror {url} dropped: {why}") });
         }
+    }
+
+    /// The If-Range value for a part request: the file's strong ETag, else
+    /// its Last-Modified (unless dates are ignored). None before the file's
+    /// identity is known, or with mirrors (each has its own).
+    fn if_range(&self) -> Option<String> {
+        if self.has_mirrors {
+            return None;
+        }
+        let meta = lock(&self.meta);
+        if let Some(e) = meta.etag.clone().filter(|v| !v.starts_with("W/")) {
+            return Some(e);
+        }
+        if self.dl.config.ignore_modified {
+            return None;
+        }
+        meta.last_modified.clone()
     }
 
     /// The first ETag / Last-Modified seen is the file's identity.
@@ -595,6 +694,7 @@ async fn run_once(
         ranges_ok: AtomicBool::new(ranges_ok),
         wake: tokio::sync::Notify::new(),
         single: AtomicBool::new(false),
+        no_range: AtomicBool::new(false),
         stats: Mutex::new(Vec::new()),
         speeds: Mutex::new(Vec::new()),
         meta: Mutex::new(meta),
@@ -637,6 +737,7 @@ async fn monitor(run: Arc<Run>) -> Result<Outcome, Error> {
     let mut last_pause = Instant::now().checked_sub(Duration::from_secs(3600)).unwrap_or_else(Instant::now);
     let mut last_bytes: Vec<u64> = Vec::new();
     let mut growth = Growth::default();
+    let mut last_grow = Instant::now();
     loop {
         while set.try_join_next().is_some() {}
         if run.stopping() {
@@ -680,8 +781,11 @@ async fn monitor(run: Arc<Run>) -> Result<Outcome, Error> {
         if last_speed.elapsed() >= Duration::from_secs(1) {
             let judge = last_pause.elapsed() >= cfg.slow_restart_after.unwrap_or_default() + Duration::from_secs(2);
             measure(&run, &cfg, &mut last_bytes, last_speed.elapsed(), judge);
-            grow(&run, cfg.connections.clamp(1, 32).min(host_limit(&run.job.url).unwrap_or(32)), &mut growth);
             last_speed = Instant::now();
+        }
+        if last_grow.elapsed() >= Duration::from_millis(250) {
+            grow(&run, cfg.connections.clamp(1, 32).min(host_limit(&run.job.url).unwrap_or(32)), &mut growth);
+            last_grow = Instant::now();
         }
         // The save (a disk flush, then the journal) runs beside the loop:
         // awaited here it held up new connections and speed checks.
@@ -747,6 +851,10 @@ struct Growth {
     window: Option<(u64, Instant)>,
     /// The speed before the step being tried (None: measuring the base).
     before: Option<f64>,
+    /// When every allowed connection was first running: the window starts
+    /// a moment later, past the burst new connections bring (their first
+    /// bytes arrive at once and read as a gain that is not there).
+    ready_at: Option<Instant>,
     done: bool,
 }
 
@@ -770,16 +878,22 @@ fn grow(run: &Run, configured: usize, g: &mut Growth) {
     if to >= configured || left < GROW_MIN_LEFT {
         return;
     }
-    // A window counts only with every allowed connection running.
-    if live < to {
+    // A window starts with every allowed connection running, and goes on
+    // through the moment a connection takes its next part (the count dips
+    // by one or two then; restarting the window there never let it end).
+    if live + GROW_STEP < to || (g.window.is_none() && live < to) {
         g.window = None;
+        g.ready_at = None;
+        return;
+    }
+    if g.window.is_none() && g.ready_at.get_or_insert_with(Instant::now).elapsed() < GROW_SETTLE {
         return;
     }
     let Some((from, since)) = g.window else {
         g.window = Some((bytes, Instant::now()));
         return;
     };
-    if since.elapsed() < GROW_TRIAL {
+    if since.elapsed() < if g.before.is_none() { GROW_BASE } else { GROW_TRIAL } {
         return;
     }
     let rate = bytes.saturating_sub(from) as f64 / since.elapsed().as_secs_f64();
@@ -791,9 +905,10 @@ fn grow(run: &Run, configured: usize, g: &mut Growth) {
         }
     }
     // The base (or a step that helped): try the next step.
-    let next = (to + GROW_STEP).min(configured);
+    let next = (to + GROW_STEP.max(to / 2)).min(configured);
     g.before = Some(rate);
     g.window = None;
+    g.ready_at = None;
     run.grow_to.store(next, Ordering::SeqCst);
     run.cap.fetch_max(next, Ordering::SeqCst);
     run.wake.notify_one();
@@ -1078,7 +1193,8 @@ async fn fetch(
         None => run.url.read().unwrap_or_else(|e| e.into_inner()).clone(),
     };
     let Claim { id, pos, end } = claim;
-    let req_end = match cfg.max_request {
+    // A short-lived link is read to the end in one request.
+    let req_end = match cfg.max_request.filter(|_| !expires_soon(&run.job.url)) {
         Some(mr) => end.min(pos.saturating_add(mr.max(64 * 1024))),
         None => end,
     };
@@ -1087,7 +1203,19 @@ async fn fetch(
     } else {
         format!("bytes={pos}-{}", req_end - 1)
     };
-    let send = (run.dl.request)(&url).header(reqwest::header::RANGE, range).send();
+    let plain = pos == 0 && run.no_range.load(Ordering::SeqCst);
+    let mut req = (run.dl.request)(&url);
+    if !plain {
+        req = req.header(reqwest::header::RANGE, range);
+        // Resuming (or any later part): "only if it is still the same
+        // file". A server whose file changed then answers with the whole new
+        // file (200, new ETag/date), which `check_validators` turns into "the
+        // file changed" instead of new bytes landing next to old ones.
+        if let Some(v) = run.if_range() {
+            req = req.header(reqwest::header::IF_RANGE, v);
+        }
+    }
+    let send = req.send();
     let answer = if run.others_healthy(w) { cfg.stall_timeout.min(BUSY_ANSWER) } else { cfg.stall_timeout };
     let resp = match tokio::time::timeout(answer, send).await {
         Err(_) => {
@@ -1114,6 +1242,15 @@ async fn fetch(
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .map(Duration::from_secs);
             return Err(Fail::Throttled { status, retry_after });
+        }
+        // A server that refuses the Range header itself (it answers the
+        // same link without one): once, from the start, one plain request.
+        400 if pos == 0 && !run.no_range.swap(true, Ordering::SeqCst) => {
+            run.go_single();
+            return Err(Fail::Retry {
+                msg: "the server refuses byte ranges (HTTP 400): downloading it in one request".into(),
+                progressed: false,
+            });
         }
         401 | 403 | 404 | 410 | 451 => return Err(Fail::Refused { status, url }),
         408 | 425 | 500..=599 => {
@@ -1267,7 +1404,7 @@ async fn fetch(
             buf.extend_from_slice(&data[..acc]);
             got += acc as u64;
             stat.bytes.fetch_add(acc as u64, Ordering::SeqCst);
-            *lock(&stat.last_byte) = Some(Instant::now());
+            stat.last_byte.store(now_ms(), Ordering::Relaxed);
             if let Some(l) = &run.dl.limiter {
                 l.consume(acc as u64).await;
             }
@@ -1380,6 +1517,43 @@ async fn flush(
     let task = tokio::task::spawn_blocking(move || file::write_all_at(&f, &data, at).map(|_| data));
     wr.pending = Some((task, *off));
     Ok(())
+}
+
+#[cfg(test)]
+mod expiry_tests {
+    use super::*;
+
+    #[test]
+    fn short_lived_signed_links_are_recognised() {
+        assert_eq!(signature_time("19700101T000000Z"), Some(0));
+        assert_eq!(signature_time("20000301T000000Z"), Some(951_868_800));
+        let now = chrono_like_now();
+        let soon = format!("https://bucket.s3.amazonaws.com/f.zip?X-Amz-Date={now}&X-Amz-Expires=60&X-Amz-Signature=ab");
+        assert!(expires_soon(&soon));
+        assert_eq!(host_limit(&soon), Some(1));
+        let later = format!("https://bucket.s3.amazonaws.com/f.zip?X-Amz-Date={now}&X-Amz-Expires=86400");
+        assert!(!expires_soon(&later));
+        assert!(expires_soon("https://storage.googleapis.com/b/f?X-Goog-Expires=300"));
+        assert!(!expires_soon("https://example.com/file.zip?expires=60"));
+        assert!(!expires_soon("https://example.com/file.zip"));
+    }
+
+    /// Now as a signature time (UTC), worked out without a date crate.
+    fn chrono_like_now() -> String {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+        // civil_from_days
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = yoe + era * 400 + i64::from(m <= 2);
+        format!("{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+    }
 }
 
 #[cfg(test)]

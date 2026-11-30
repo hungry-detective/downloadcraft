@@ -182,18 +182,48 @@ struct SubsApp {
     note: String,
     job: Option<Job>,
     rt: std::sync::Arc<tokio::runtime::Runtime>,
+    placed: bool,
+    done: bool,
 }
 
 impl SubsApp {
     fn opts() -> crate::engine::EngineOpts {
         crate::engine::EngineOpts::default()
     }
-}
 
-impl eframe::App for SubsApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let t = crate::app::pl();
-        // A job finished.
+    fn close(&mut self, ctx: &egui::Context) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            std::process::exit(0);
+        });
+    }
+
+    fn subscribe_now(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (url, q) = (self.link.trim().to_string(), self.quality.clone());
+        self.rt.spawn(async move {
+            let _ = tx.send(subscribe(&url, &q, &SubsApp::opts()).await);
+        });
+        self.job = Some(Job::Subscribe(rx));
+        self.note = "Reading the channel…".into();
+    }
+
+    fn check_now(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.rt.spawn(async move {
+            let _ = tx.send(check_all(&SubsApp::opts()).await);
+        });
+        self.job = Some(Job::Check(rx));
+        self.note = "Looking for new videos…".into();
+    }
+
+    /// A finished subscribe or check.
+    fn take_job(&mut self) {
         let mut done = false;
         match &self.job {
             Some(Job::Subscribe(rx)) => {
@@ -224,84 +254,216 @@ impl eframe::App for SubsApp {
         if done {
             self.job = None;
         }
+    }
+}
+
+const SW: f32 = 760.0;
+const SH: f32 = 540.0;
+
+impl eframe::App for SubsApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.done {
+            return;
+        }
+        if !self.placed {
+            self.placed = crate::model::center_window(ctx, egui::vec2(SW, SH));
+            if self.placed {
+                crate::platform::bring_to_front();
+            }
+            ctx.request_repaint();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || ctx.input(|i| i.viewport().close_requested()) {
+            self.close(ctx);
+            return;
+        }
+        self.take_job();
         if self.job.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
+        for s in &self.all {
+            crate::fonts::ensure_text(ctx, &s.title);
+        }
+        let own = !crate::platform::system_title_bar();
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| self.draw(ui, own));
+    }
+}
+
+impl SubsApp {
+    fn draw(&mut self, ui: &mut egui::Ui, own: bool) {
+        use crate::app::pl;
+        use crate::dm::*;
+        use crate::shaped::ShapeText;
+        let ctx = ui.ctx().clone();
+        let card = ui.max_rect();
+        let o = card.min - egui::vec2(0.0, if own { 0.0 } else { 40.0 });
+        let p = ui.painter().clone();
+        let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(egui::pos2(o.x + x, o.y + y), egui::vec2(w, h));
+        p.rect(card, if own { 8.0 } else { 0.0 }, pl().dm_card, egui::Stroke::new(1.0_f32, pl().dm_line), egui::StrokeKind::Inside);
+        let x0 = DM_X;
+        let wi = SW - 2.0 * DM_X;
         let busy = self.job.is_some();
-        egui::TopBottomPanel::top("subs-top").frame(egui::Frame::new().fill(t.bg).inner_margin(12)).show(ctx, |ui| {
-            ui.label(egui::RichText::new("YouTube subscriptions").size(17.0).strong());
-            ui.label(egui::RichText::new("Follow a channel or playlist: its new videos download by themselves (checked at start and every 6 hours).").color(t.dim));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.link).hint_text("https://www.youtube.com/@channel or a playlist link").desired_width(ui.available_width() - 260.0));
-                egui::ComboBox::from_id_salt("subs-q")
-                    .width(90.0)
-                    .selected_text(if self.quality.is_empty() { "Best".to_string() } else { self.quality.clone() })
-                    .show_ui(ui, |ui| {
-                        for (k, l) in [("", "Best"), ("1080p", "1080p"), ("720p", "720p"), ("480p", "480p"), ("mp3", "MP3"), ("m4a", "M4A")] {
-                            ui.selectable_value(&mut self.quality, k.to_string(), l);
-                        }
-                    });
-                if ui.add_enabled(!busy && !self.link.trim().is_empty(), egui::Button::new("Subscribe")).clicked() {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    let (url, q) = (self.link.trim().to_string(), self.quality.clone());
-                    self.rt.spawn(async move {
-                        let _ = tx.send(subscribe(&url, &q, &SubsApp::opts()).await);
-                    });
-                    self.job = Some(Job::Subscribe(rx));
-                    self.note = "Reading the channel…".into();
-                }
-                if ui.add_enabled(!busy && !self.all.is_empty(), egui::Button::new("Check now")).clicked() {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    self.rt.spawn(async move {
-                        let _ = tx.send(check_all(&SubsApp::opts()).await);
-                    });
-                    self.job = Some(Job::Check(rx));
-                    self.note = "Looking for new videos…".into();
-                }
-            });
-            if !self.note.is_empty() {
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new(&self.note).color(t.dim));
+
+        // ---- title bar ----
+        if own {
+            dm_mark(&p, at(15.0, 11.0, 18.0, 18.0));
+            p.stext(egui::pos2(o.x + 41.0, o.y + 20.0), egui::Align2::LEFT_CENTER, "YouTube subscriptions", semi(13.0), pl().dm_txt);
+            p.line_segment([egui::pos2(o.x + 1.0, o.y + 39.5), egui::pos2(o.x + SW - 1.0, o.y + 39.5)], egui::Stroke::new(1.0_f32, pl().dm_line));
+            if ui.interact(at(0.0, 0.0, SW - 80.0, 39.0), egui::Id::new("subs-head"), egui::Sense::click_and_drag()).drag_started() {
+                crate::platform::start_drag(&ctx);
             }
-        });
+            for (x, icon, id) in [(SW - 49.0, DmIcon::Minimize, "min"), (SW - 21.0, DmIcon::Close, "close")] {
+                let r = egui::Rect::from_center_size(egui::pos2(o.x + x, o.y + 20.0), egui::Vec2::splat(12.0));
+                let b = ui.interact(r.expand(6.0), egui::Id::new(("subs-ctl", id)), egui::Sense::click());
+                if b.hovered() {
+                    p.rect_filled(r.expand(4.0), DM_RAD, pl().dm_hover2);
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                dm_icon(&p, r, icon, pl().dm_dim, 2.0);
+                if b.clicked() {
+                    if id == "min" {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    } else {
+                        self.close(&ctx);
+                        return;
+                    }
+                }
+            }
+        }
+
+        p.stext(
+            egui::pos2(o.x + x0, o.y + 60.0),
+            egui::Align2::LEFT_CENTER,
+            "Follow a channel or playlist: its new videos download by themselves (checked at start and every 6 hours).",
+            reg(11.5),
+            pl().dm_dim,
+        );
+
+        // ---- a link to follow ----
+        let ry = 76.0;
+        let field = at(x0, ry, wi - 252.0, DM_BOX_H);
+        dm_field(ui, "subs-link", field, field.max.x - 13.0, &mut self.link, "https://www.youtube.com/@channel or a playlist link", false);
+        let sub_r = at(x0 + wi - 244.0, ry, 118.0, DM_BOX_H);
+        let check_r = at(x0 + wi - 118.0, ry, 118.0, DM_BOX_H);
+        let can_sub = !busy && !self.link.trim().is_empty();
+        let sb = ui.interact(sub_r, egui::Id::new("subs-go"), if can_sub { egui::Sense::click() } else { egui::Sense::hover() });
+        if can_sub {
+            dm_gradient(&p, sub_r, DM_RAD, DM_ACC(), DM_ACC2());
+            if sb.hovered() {
+                p.rect_filled(sub_r, DM_RAD, egui::Color32::from_white_alpha(22));
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        } else {
+            p.rect_filled(sub_r, DM_RAD, pl().dm_box_bd);
+        }
+        p.stext(sub_r.center(), egui::Align2::CENTER_CENTER, "Subscribe", semi(12.5), if can_sub { egui::Color32::WHITE } else { pl().dm_dim });
+        let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        if can_sub && (sb.clicked() || enter) {
+            self.subscribe_now();
+        }
+        let can_check = !busy && !self.all.is_empty();
+        let cb = ui.interact(check_r, egui::Id::new("subs-check"), if can_check { egui::Sense::click() } else { egui::Sense::hover() });
+        btn_flat(&p, check_r, can_check && cb.hovered(), "Check now");
+        if can_check && cb.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if can_check && cb.clicked() {
+            self.check_now();
+        }
+
+        // ---- the quality for new videos, as chips ----
+        let qy = ry + DM_BOX_H + 12.0;
+        p.stext(egui::pos2(o.x + x0, o.y + qy + 12.0), egui::Align2::LEFT_CENTER, "Quality for new videos", reg(11.5), pl().dm_lbl);
+        let mut cx = o.x + x0 + 150.0;
+        for (k, l) in [("", "Best"), ("1080p", "1080p"), ("720p", "720p"), ("480p", "480p"), ("mp3", "MP3"), ("m4a", "M4A")] {
+            let w = p.layout_no_wrap(l.to_string(), reg(11.5), pl().dm_dim).size().x + 22.0;
+            let r = egui::Rect::from_min_size(egui::pos2(cx, o.y + qy), egui::vec2(w, 24.0));
+            let on = self.quality == k;
+            let b = ui.interact(r, egui::Id::new(("subs-q", k)), egui::Sense::click());
+            p.rect(
+                r,
+                12.0,
+                if on { DM_ACC().gamma_multiply(0.18) } else if b.hovered() { pl().dm_hover } else { egui::Color32::TRANSPARENT },
+                egui::Stroke::new(1.0_f32, if on { DM_ACC() } else { pl().dm_box_bd }),
+                egui::StrokeKind::Inside,
+            );
+            p.stext(r.center(), egui::Align2::CENTER_CENTER, l, reg(11.5), if on { DM_ACC() } else { pl().dm_txt });
+            if b.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if b.clicked() {
+                self.quality = k.to_string();
+            }
+            cx += w + 6.0;
+        }
+
+        // ---- what just happened ----
+        let ny = qy + 36.0;
+        if !self.note.is_empty() {
+            let note = elide_mid(&p, &self.note, reg(11.0), wi);
+            p.stext(egui::pos2(o.x + x0, o.y + ny + 8.0), egui::Align2::LEFT_CENTER, note, reg(11.0), if busy { pl().dm_dim } else { DM_OK });
+        }
+
+        // ---- the channels followed ----
+        let list = at(x0, ny + 24.0, wi, SH - ny - 24.0 - 16.0);
+        dm_box(&p, list);
+        if self.all.is_empty() {
+            p.stext(list.center(), egui::Align2::CENTER_CENTER, "No subscriptions yet: paste a channel or playlist link above.", reg(11.5), pl().dm_dim);
+            return;
+        }
         let mut remove: Option<String> = None;
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg).inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 12 })).show(ctx, |ui| {
-            if self.all.is_empty() {
-                ui.add_space(30.0);
-                ui.vertical_centered(|ui| ui.label(egui::RichText::new("No subscriptions yet.").color(t.dim)));
-                return;
-            }
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                for s in &self.all {
-                    egui::Frame::new().fill(t.surface).corner_radius(8.0).inner_margin(8).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(egui::RichText::new(&s.title).strong());
-                                let when = chrono::DateTime::parse_from_rfc3339(&s.last_check)
-                                    .map(|d| d.with_timezone(&chrono::Local).format("%d %b, %H:%M").to_string())
-                                    .unwrap_or_default();
-                                let state = if !s.last_error.is_empty() {
-                                    format!("last check {when}: {}", s.last_error)
-                                } else {
-                                    format!("last check {when}: {} new · quality {}", s.last_new, if s.quality.is_empty() { "best" } else { &s.quality })
-                                };
-                                ui.label(egui::RichText::new(state).size(11.5).color(if s.last_error.is_empty() { t.dim } else { t.warning }));
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.add_enabled(!busy, egui::Button::new("Unsubscribe")).clicked() {
-                                    remove = Some(s.url.clone());
-                                }
-                                if ui.button("Open").clicked() {
-                                    crate::platform::open_url(&s.url);
-                                }
-                            });
-                        });
-                    });
-                    ui.add_space(4.0);
+        let rows = self.all.clone();
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list.shrink2(egui::vec2(2.0, 3.0))));
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut child, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let w = ui.available_width();
+            for (k, s) in rows.iter().enumerate() {
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 54.0), egui::Sense::hover());
+                let pp = ui.painter().clone();
+                if resp.hovered() {
+                    pp.rect_filled(r.shrink2(egui::vec2(2.0, 1.0)), 5.0, pl().dm_hover);
                 }
-            });
+                let mut bx = r.max.x - 10.0;
+                for (icon, tip, act) in [(DmIcon::Close, "Unsubscribe (videos already downloaded stay)", 1u8), (DmIcon::Play, "Open the channel in the browser", 0u8)] {
+                    let br = egui::Rect::from_min_size(egui::pos2(bx - 30.0, r.center().y - 15.0), egui::vec2(30.0, 30.0));
+                    let b = ui.interact(br, egui::Id::new(("subs-row", k, act)), egui::Sense::click()).on_hover_text(tip);
+                    icon_btn(&pp, br, b.hovered(), icon, 14.0, 1.8, if b.hovered() { pl().dm_txt } else { pl().dm_dim });
+                    if b.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if b.clicked() {
+                        if act == 0 {
+                            crate::platform::open_url(&s.url);
+                        } else if !busy {
+                            remove = Some(s.url.clone());
+                        }
+                    }
+                    bx -= 34.0;
+                }
+                let text_w = (bx - 8.0) - (r.min.x + 44.0);
+                let icon_r = egui::Rect::from_center_size(egui::pos2(r.min.x + 22.0, r.center().y), egui::Vec2::splat(16.0));
+                dm_icon(&pp, icon_r, DmIcon::Play, if s.last_error.is_empty() { DM_ACC() } else { DM_YEL }, 1.8);
+                pp.stext(egui::pos2(r.min.x + 44.0, r.min.y + 17.0), egui::Align2::LEFT_CENTER, elide_mid(&pp, &s.title, semi(12.5), text_w), semi(12.5), pl().dm_txt);
+                let when = chrono::DateTime::parse_from_rfc3339(&s.last_check)
+                    .map(|d| d.with_timezone(&chrono::Local).format("%d %b, %H:%M").to_string())
+                    .unwrap_or_else(|_| "not yet".into());
+                let state = if !s.last_error.is_empty() {
+                    format!("last check {when}: {}", s.last_error)
+                } else {
+                    format!("last check {when}: {} new · quality {}", s.last_new, if s.quality.is_empty() { "best" } else { &s.quality })
+                };
+                pp.stext(
+                    egui::pos2(r.min.x + 44.0, r.min.y + 36.0),
+                    egui::Align2::LEFT_CENTER,
+                    elide_mid(&pp, &state, reg(11.0), text_w),
+                    reg(11.0),
+                    if s.last_error.is_empty() { pl().dm_dim } else { DM_YEL },
+                );
+                pp.line_segment([egui::pos2(r.min.x + 10.0, r.max.y - 0.5), egui::pos2(r.max.x - 10.0, r.max.y - 0.5)], egui::Stroke::new(1.0_f32, pl().dm_line));
+            }
         });
         if let Some(u) = remove {
             self.all.retain(|s| s.url != u);
@@ -315,12 +477,15 @@ impl eframe::App for SubsApp {
 pub fn run() -> eframe::Result<()> {
     let Some(_slot) = crate::model::claim_window("subs") else { return Ok(()) };
     let rt = std::sync::Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime"));
-    let app = SubsApp { all: load(), link: String::new(), quality: String::new(), note: String::new(), job: None, rt };
+    let app = SubsApp { all: load(), link: String::new(), quality: String::new(), note: String::new(), job: None, rt, placed: false, done: false };
+    let own = !crate::platform::system_title_bar();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("YouTube subscriptions — Download Craft")
         .with_app_id(crate::platform::app_id())
-        .with_inner_size([760.0, 520.0])
-        .with_min_inner_size([560.0, 320.0]);
+        .with_inner_size([SW, if own { SH } else { SH - 40.0 }])
+        .with_resizable(false)
+        .with_decorations(!own)
+        .with_transparent(own);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
@@ -329,7 +494,7 @@ pub fn run() -> eframe::Result<()> {
         crate::platform::native_options(viewport),
         Box::new(|cc| {
             crate::platform::guard_gpu(cc);
-            crate::app::setup_fonts(cc);
+            crate::fonts::install(cc, true);
             crate::app::apply_theme(&cc.egui_ctx, &crate::app::stored_theme());
             Ok(Box::new(app))
         }),

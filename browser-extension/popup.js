@@ -318,8 +318,12 @@ function card(item, mode) {
   if (item.thumb && /^(https?:\/\/|data:image\/)/i.test(item.thumb)) {
     const im = document.createElement("img");
     im.src = item.thumb; im.loading = "lazy"; im.alt = "";
-    im.onerror = () => { im.remove(); };
-    th.appendChild(im);
+    // A blurred copy fills the space around a picture that does not fill
+    // the frame (the Now playing card shows the whole picture).
+    const bg = document.createElement("img");
+    bg.className = "bgblur"; bg.src = item.thumb; bg.loading = "lazy"; bg.alt = ""; bg.setAttribute("aria-hidden", "true");
+    im.onerror = () => { im.remove(); bg.remove(); };
+    th.append(bg, im);
   } else {
     const ph = document.createElement("div");
     ph.className = "ph"; ph.innerHTML = SVG.play;
@@ -442,7 +446,9 @@ function card(item, mode) {
   options.forEach((o, i) => {
     const c = document.createElement("button");
     c.className = "chip"; c.dataset.i = String(i);
-    c.textContent = String(o.label).replace(/ · (MP4|WEBM|M4A)( \+ audio)?$/i, "");
+    // "1080p · 89.7 MB": the quality and its size (the format is the same
+    // for every choice, and the label is shown whole on hover).
+    c.textContent = String(o.label).replace(/ · (MP4|WEBM|M4A)( \+ audio)?(?= · |$)/gi, "");
     c.title = o.label;
     if (sel.options[i] && sel.options[i].disabled) c.disabled = true;
     c.onclick = (e) => { e.stopPropagation(); if (c.disabled) return; sel.value = String(i); sel.dispatchEvent(new Event("change")); };
@@ -450,6 +456,7 @@ function card(item, mode) {
   });
   sel.addEventListener("change", syncChips);
   syncChips();
+  chips.classList.toggle("short", [...chips.children].every((c) => c.textContent.length <= 8));
   body.append(title, meta, chips, row);
   if (viaApp) {
     const hint = document.createElement("div");
@@ -1006,7 +1013,8 @@ function makeDraggable(el, opts) {
       try {
         chrome.downloads.search({ id: opts.downloadId }, (r) => {
           void chrome.runtime.lastError;
-          dlKnown = !!(r && r[0] && r[0].exists !== false);
+          // Only a finished file can be dragged out.
+          dlKnown = !!(r && r[0] && r[0].exists !== false && r[0].state === "complete");
         });
       } catch (e) { dlKnown = false; }
     });

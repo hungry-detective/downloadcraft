@@ -413,7 +413,10 @@ pub fn run() -> eframe::Result<()> {
         .with_inner_size([CW, CH])
         .with_resizable(false)
         .with_decorations(crate::platform::system_title_bar())
-        .with_transparent(!crate::platform::system_title_bar());
+        .with_transparent(!crate::platform::system_title_bar())
+        // In front of the app in use, as IDM's: it opens while the user is
+        // elsewhere, and behind that app nobody saw it.
+        .with_always_on_top();
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
@@ -462,6 +465,7 @@ impl eframe::App for CompleteApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             if crate::model::center_window(ctx, egui::vec2(CW, CH)) {
                 self.placed = true;
+                crate::platform::bring_to_front();
             }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {

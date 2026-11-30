@@ -309,6 +309,8 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
             o.allow_rename = false;
             o.expected_sha256 = csum;
             o.quality_pref = quality.filter(|s| !s.trim().is_empty()).unwrap_or_default();
+            // Its own log (logs\cli-get.log), as a queued download has.
+            o.log_key = "cli-get".into();
             run_engine(url, dest, connections, o)?;
             Ok(())
         }
