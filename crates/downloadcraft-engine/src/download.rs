@@ -855,6 +855,8 @@ struct Growth {
     /// a moment later, past the burst new connections bring (their first
     /// bytes arrive at once and read as a gain that is not there).
     ready_at: Option<Instant>,
+    /// The connections before the step being tried.
+    from_conns: usize,
     done: bool,
 }
 
@@ -898,7 +900,14 @@ fn grow(run: &Run, configured: usize, g: &mut Growth) {
     }
     let rate = bytes.saturating_sub(from) as f64 / since.elapsed().as_secs_f64();
     if let Some(before) = g.before {
-        if rate < before * GROW_GAIN {
+        // The gain a step must bring grows with the step: a third of what
+        // the added connections would bring if each were capped (8 → 12:
+        // +17%, 12 → 16: +11%), never under GROW_GAIN. A flat 10% let
+        // measuring noise on a busy machine pass for a gain on a server
+        // whose speed more connections cannot raise.
+        let prev = g.from_conns.max(1) as f64;
+        let wanted = (1.0 + (to as f64 - prev) / prev / 3.0).max(GROW_GAIN);
+        if rate < before * wanted {
             g.done = true;
             run.emit(Event::ConnectionsSettled { at: to });
             return;
@@ -907,6 +916,7 @@ fn grow(run: &Run, configured: usize, g: &mut Growth) {
     // The base (or a step that helped): try the next step.
     let next = (to + GROW_STEP.max(to / 2)).min(configured);
     g.before = Some(rate);
+    g.from_conns = to;
     g.window = None;
     g.ready_at = None;
     run.grow_to.store(next, Ordering::SeqCst);
