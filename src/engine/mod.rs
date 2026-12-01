@@ -529,6 +529,15 @@ pub fn phase_is_finishing(phase: &str) -> bool {
     phase == "Merging" || phase.starts_with("Converting")
 }
 
+/// A stage as people read it: "Merging" is the video and its sound being
+/// joined into one file.
+pub fn phase_label(phase: &str) -> String {
+    match phase {
+        "Merging" => "Joining video and sound".to_string(),
+        p => p.to_string(),
+    }
+}
+
 pub fn phase_is_downloading(phase: &str) -> bool {
     phase == "Downloading" || phase == PHASE_APP_ENGINE || phase == PHASE_YTDLP
 }

@@ -88,7 +88,7 @@ async function saveHidden() {
 // ---------- tabs ----------
 let pollTimer = 0;
 function showTab(which) {
-  for (const [t, v] of [["Videos", "viewVideos"], ["Downloads", "viewDownloads"], ["Settings", "viewSettings"]]) {
+  for (const [t, v] of [["Videos", "viewVideos"], ["Downloads", "viewDownloads"], ["Design", "viewDesign"], ["Settings", "viewSettings"]]) {
     $("tab" + t).classList.toggle("on", which === t.toLowerCase());
     $(v).hidden = which !== t.toLowerCase();
   }
@@ -102,6 +102,7 @@ function showTab(which) {
 }
 $("tabVideos").onclick = () => showTab("videos");
 $("tabDownloads").onclick = () => showTab("downloads");
+$("tabDesign").onclick = () => showTab("design");
 $("tabSettings").onclick = () => showTab("settings");
 
 // ---------- settings + toolbar state ----------
@@ -150,6 +151,37 @@ try {
   chrome.storage.local.get({ smallButton: false }, (r) => { if (!chrome.runtime.lastError) $("small").checked = !!(r && r.smallButton === true); });
 } catch (e) { /* ignore */ }
 $("small").onchange = () => { try { chrome.storage.local.set({ smallButton: $("small").checked }); } catch (e) {} };
+
+// ---- Design: the small download button's look (smallStyle), one tile
+// per look with a moving preview. Picking one turns the small button on. ----
+const ARROW = '<svg class="a" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6v12M7 13l5 5 5-5"/></svg>';
+const SMALL_LOOKS = [
+  ["ring", "Ring", `<span class="pv ring">${ARROW}</span>`],
+  ["bubble", "Bubble", `<span class="pv bubble">${ARROW}</span>`],
+  ["tray", "Tray", `<span class="pv tray">${ARROW}<i></i></span>`],
+  ["progress", "Progress", `<span class="pv progress"><svg class="pr" width="28" height="28" viewBox="0 0 28 28"><circle cx="14" cy="14" r="11.5" fill="none" stroke="#2b3340" stroke-width="2.5"/><circle cx="14" cy="14" r="11.5" fill="none" stroke="#3b82f6" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="72.3" stroke-dashoffset="54" transform="rotate(-90 14 14)"/></svg>${ARROW}</span>`],
+  ["dot", "Dot", `<span class="pv dot">${ARROW}</span>`],
+  ["badge", "Quality", `<span class="pv badge">${ARROW}<span>1080p</span></span>`],
+];
+(() => {
+  const wrap = $("smallStyles");
+  if (!wrap) return;
+  const mark = (k) => [...wrap.children].forEach((t) => t.classList.toggle("on", t.dataset.k === k));
+  for (const [k, label, html] of SMALL_LOOKS) {
+    const t = document.createElement("button");
+    t.type = "button"; t.className = "sl"; t.dataset.k = k; t.title = label;
+    t.innerHTML = `<span class="stage">${html}</span><span class="nm">${label}</span>`;
+    t.onclick = () => {
+      mark(k);
+      $("small").checked = true;
+      try { chrome.storage.local.set({ smallStyle: k, smallButton: true }); } catch (e) { /* this popup only */ }
+    };
+    wrap.appendChild(t);
+  }
+  try {
+    chrome.storage.local.get({ smallStyle: "ring" }, (r) => { mark((r && r.smallStyle) || "ring"); });
+  } catch (e) { mark("ring"); }
+})();
 
 // ---- Design: how the video list looks (one class on <body>), with a live
 // sample card under the choices. Saved as popupDesign. ----
@@ -950,7 +982,7 @@ function jobCard({ src, name, state, chipText, chipCls, frac, indeterminate, lin
   const top = document.createElement("div");
   top.className = "jt";
   const s = document.createElement("span"); s.className = "src"; s.textContent = src;
-  const chip = document.createElement("span"); chip.className = "chip " + (chipCls || ""); chip.textContent = chipText;
+  const chip = document.createElement("span"); chip.className = "jchip " + (chipCls || ""); chip.textContent = chipText;
   top.append(s, chip);
   for (const [svg, title, fn] of actions || []) {
     const b = document.createElement("button");
@@ -977,8 +1009,11 @@ function jobCard({ src, name, state, chipText, chipCls, frac, indeterminate, lin
 // the app downloaded is read from it (finished files up to 100 MB) while the
 // pointer is over its row, so the drag can carry it as a real file.
 const dragFiles = new Map(); // app id -> File | Promise
+// Always a promise: the cache holds the read in progress, then the File
+// itself, and `.catch` on a File threw "loadAppFile(...).catch is not a
+// function" each time the pointer came back over a finished download.
 function loadAppFile(id) {
-  if (dragFiles.has(id)) return dragFiles.get(id);
+  if (dragFiles.has(id)) return Promise.resolve(dragFiles.get(id));
   const p = (async () => {
     const parts = [];
     let offset = 0, name = "", mime = "";
@@ -1100,17 +1135,28 @@ async function renderDownloads() {
       const e = document.createElement("div"); e.className = "empty"; e.textContent = "Open Download Craft to see its downloads here.";
       box.appendChild(e);
     }
-    for (const it of items) {
+    items.forEach((it, at) => {
       const live = it.state === "downloading";
       const frac = it.total > 0 ? it.done / it.total : (live ? 0 : null);
       const acts = [];
       if (it.state === "downloading" || it.state === "queued") acts.push([SVG.pause, "Pause", () => chrome.runtime.sendMessage({ type: "appControl", action: "pause", id: it.id }, () => renderDownloads())]);
       if (it.state === "paused" || it.state === "failed") acts.push([SVG.open, "Resume", () => chrome.runtime.sendMessage({ type: "appControl", action: "resume", id: it.id }, () => renderDownloads())]);
       if (it.state !== "done") acts.push([SVG.x, "Cancel", () => chrome.runtime.sendMessage({ type: "appControl", action: "cancel", id: it.id }, () => renderDownloads())]);
+      // Finished (a meeting recording too): open it, or show it in its folder.
+      const fileAct = (action) => () => chrome.runtime.sendMessage({ type: "appControl", action, id: it.id }, (r) => {
+        void chrome.runtime.lastError;
+        if (!r || !r.ok) status((r && r.error) || "The app could not open it.", "bad");
+      });
+      if (it.state === "done") {
+        acts.push([SVG.open, "Open file", fileAct("open")]);
+        acts.push([SVG.folder, "Show in folder", fileAct("folder")]);
+      }
       let host = "";
       try { host = new URL(it.url).hostname; } catch (e) { host = ""; }
       const card = jobCard({
-        src: `#${it.id} · ${host}`, name: it.name, state: it.state === "downloading" ? "running" : it.state,
+        // Its place in this list (1, 2, 3…): the app's own download number
+        // only ever grows ("#516" with 8 downloads looked like a count).
+        src: `${at + 1} · ${host || "this computer"}`, name: it.name, state: it.state === "downloading" ? "running" : it.state,
         chipText: { downloading: "Downloading", queued: "Queued", paused: "Paused", done: "Done", failed: "Failed" }[it.state] || it.state,
         chipCls: { done: "ok", failed: "bad", paused: "warn", queued: "warn" }[it.state] || "",
         frac: it.state === "done" ? null : frac, indeterminate: live && !(it.total > 0),
@@ -1119,7 +1165,7 @@ async function renderDownloads() {
       });
       if (it.state === "done") makeDraggable(card, { appId: it.id });
       box.appendChild(card);
-    }
+    });
     $("viewDownloads").scrollTop = keepScroll;
   } finally {
     renderingDownloads = false;
@@ -1261,7 +1307,7 @@ async function liveTick() {
   }
 }
 updateDlCount();
-showTab(prefs.tab === "downloads" || prefs.tab === "settings" ? prefs.tab : "videos");
+showTab(["downloads", "design", "settings"].includes(prefs.tab) ? prefs.tab : "videos");
 
 // "Now playing" design: the first video in the list gets the big card.
 (() => {

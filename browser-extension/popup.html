@@ -110,12 +110,16 @@ input[type=text] { flex:1; min-width:0; height:32px; padding:0 9px; background:v
 .bar i { display:block; height:100%; background:var(--accent); border-radius:99px; transition:width .3s; }
 .bar.ind i { width:35% !important; animation:slide 1.2s linear infinite; }
 @keyframes slide { from { margin-left:-35%; } to { margin-left:100%; } }
-.chip { padding:0 6px; border-radius:5px; font-weight:700; font-size:10px; background:var(--accent-soft); color:var(--accent); }
-.chip.ok { background:rgba(34,197,94,.14); color:var(--ok); } .chip.bad { background:rgba(239,68,68,.14); color:var(--bad); }
-.chip.warn { background:rgba(245,158,11,.14); color:var(--warn); }
-.ja { all:unset; cursor:pointer; color:var(--dim); width:22px; height:22px; display:grid; place-items:center; border-radius:6px; }
+/* A download's state ("Done", "Paused"): its own class, not the quality
+   buttons' .chip, whose 24px pill left the text off-centre. Same 22px
+   height as the buttons beside it, the text centred both ways. */
+.jchip { flex:none; box-sizing:border-box; display:inline-flex; align-items:center; justify-content:center; height:22px;
+  padding:0 9px; border-radius:11px; font-weight:600; font-size:10.5px; line-height:1; background:var(--accent-soft); color:var(--accent); }
+.jchip.ok { background:rgba(34,197,94,.14); color:var(--ok); } .jchip.bad { background:rgba(239,68,68,.14); color:var(--bad); }
+.jchip.warn { background:rgba(245,158,11,.14); color:var(--warn); }
+.ja { all:unset; box-sizing:border-box; flex:none; cursor:pointer; color:var(--dim); width:22px; height:22px; display:grid; place-items:center; border-radius:6px; }
 .ja:hover { background:var(--hover); color:var(--text); }
-.ja svg { width:14px; height:14px; }
+.ja svg { width:14px; height:14px; display:block; }
 .err { color:var(--bad); font-size:11px; margin-top:3px; }
 /* settings */
 .opt { display:flex; align-items:center; gap:10px; padding:10px; background:var(--card); border:1px solid var(--line); border-radius:10px; margin-bottom:8px; }
@@ -189,6 +193,35 @@ body.d-chips .dl { border-radius:8px; }
 #designPreview { margin-top:10px; pointer-events:none; }
 #designPreview .card { margin-bottom:6px; }
 #designPreview .card.first .thumb { width:120px; height:68px; }
+/* Small download button looks: a tile per look, its button on a dark
+   video-like stage, animating when pointed at as it does on the page. */
+.smalls { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin-top:8px; }
+.sl { all:unset; box-sizing:border-box; border-radius:8px; border:1px solid var(--line); background:var(--bg); cursor:pointer; overflow:hidden;
+  font-size:11px; font-weight:600; color:var(--dim); text-align:center; }
+.sl:hover { color:var(--text); } .sl.on { border-color:var(--accent); color:var(--accent); }
+.sl .stage { height:46px; background:#1c2a3a; display:flex; align-items:center; justify-content:center; }
+.sl .nm { display:block; padding:5px 2px 6px; }
+.pv { position:relative; box-sizing:border-box; display:flex; align-items:center; justify-content:center; color:#fff; }
+.pv svg { display:block; flex:none; }
+.pv .a { width:12px; height:12px; }
+@keyframes pv-ring { to { transform:rotate(360deg); } }
+@keyframes pv-drop { 0%,100% { transform:translateY(-1.5px); } 50% { transform:translateY(1.5px); } }
+@keyframes pv-breathe { 0%,100% { box-shadow:0 0 0 0 rgba(37,99,235,.55); } 60% { box-shadow:0 0 0 6px rgba(37,99,235,0); } }
+@keyframes pv-glow { 0%,100% { opacity:.45; } 50% { opacity:1; } }
+.pv.ring { width:22px; height:22px; border-radius:50%; filter:drop-shadow(0 1px 2px rgba(0,0,0,.7)); }
+.pv.ring::before { content:""; position:absolute; inset:0; border-radius:50%; border:2px dashed #fff; box-sizing:border-box; }
+.sl:hover .pv.ring::before { animation:pv-ring 3.2s linear infinite; }
+.pv.bubble { width:28px; height:28px; border-radius:50%; background:#2563eb; }
+.pv.tray { width:28px; height:28px; border-radius:8px; background:#11151c; color:#60a5fa; flex-direction:column; gap:3px; box-shadow:inset 0 0 0 1px #2b3340; }
+.pv.tray i { display:block; width:12px; height:2px; border-radius:1px; background:#60a5fa; opacity:.45; }
+.sl:hover .pv.tray i { animation:pv-glow .7s ease-in-out infinite; }
+.pv.progress { width:28px; height:28px; border-radius:50%; background:#11151c; }
+.pv.progress .pr { position:absolute; left:0; top:0; }
+.pv.dot { width:10px; height:10px; border-radius:50%; background:#2563eb; animation:pv-breathe 2.4s ease-out infinite; transition:width .2s, height .2s; }
+.pv.dot .a { opacity:0; transition:opacity .15s; }
+.sl:hover .pv.dot { width:28px; height:28px; animation:none; } .sl:hover .pv.dot .a { opacity:1; }
+.pv.badge { height:24px; padding:0 10px 0 7px; gap:7px; border-radius:12px; background:#2563eb; font:600 11px/1 system-ui,sans-serif; }
+.sl:hover .pv:not(.ring):not(.dot) .a { animation:pv-drop .8s ease-in-out infinite; }
 </style></head>
 <body>
 <div class="top">
@@ -199,6 +232,7 @@ body.d-chips .dl { border-radius:8px; }
 <div class="tabs">
   <button class="tab on" id="tabVideos" data-i18n="popVideos">Videos<span class="n" id="count"></span></button>
   <button class="tab" id="tabDownloads" data-i18n="popDownloads">Downloads<span class="n" id="dlCount"></span></button>
+  <button class="tab" id="tabDesign" data-i18n="popDesign">Design</button>
   <button class="tab" id="tabSettings" data-i18n="popSettings">Settings</button>
 </div>
 
@@ -225,12 +259,22 @@ body.d-chips .dl { border-radius:8px; }
   <div id="downloads"></div>
 </div>
 
-<div class="view" id="viewSettings" hidden>
+<!-- How the popup and the buttons on video players look. -->
+<div class="view" id="viewDesign" hidden>
   <div class="opt" style="display:block">
     <div class="txt"><b data-i18n="popDesign">Design</b><span data-i18n="popDesignHint">How the video list looks. It changes at once; Now playing is the default.</span></div>
     <div class="designs" id="designs"></div>
     <div id="designPreview"></div>
   </div>
+  <div class="opt"><div class="txt"><b data-i18n="popSmallButton">Small download button</b><span data-i18n="popSmallButtonHint">Show only the download icon on video players, without the text.</span></div>
+    <label class="sw"><input type="checkbox" id="small"><i></i></label></div>
+  <div class="opt" style="display:block">
+    <div class="txt"><b data-i18n="popSmallLook">Small button look</b><span data-i18n="popSmallLookHint">Point at one to see it move. Picking one turns the small button on.</span></div>
+    <div class="smalls" id="smallStyles"></div>
+  </div>
+</div>
+
+<div class="view" id="viewSettings" hidden>
   <div class="opt"><div class="txt"><b data-i18n="popCapture">Capture browser downloads</b><span data-i18n="popCaptureHint">Hand every download to Download Craft.</span></div>
     <label class="sw"><input type="checkbox" id="auto"><i></i></label></div>
   <div class="opt"><div class="txt"><b data-i18n="popVideoDetection">Video detection</b><span data-i18n="popVideoHint">Find videos on pages and show the download bar on players.</span></div>
@@ -239,8 +283,6 @@ body.d-chips .dl { border-radius:8px; }
     <label class="sw"><input type="checkbox" id="deep"><i></i></label></div>
   <div class="opt"><div class="txt"><b data-i18n="popOneClick">One-click download in my last quality</b><span data-i18n="popOneClickHint">The video button downloads the quality you picked last; its ▾ opens the menu.</span></div>
     <label class="sw"><input type="checkbox" id="oneClick"><i></i></label></div>
-  <div class="opt"><div class="txt"><b data-i18n="popSmallButton">Small download button</b><span data-i18n="popSmallButtonHint">Show only the download icon on video players, without the text.</span></div>
-    <label class="sw"><input type="checkbox" id="small"><i></i></label></div>
   <div class="opt"><div class="txt"><b data-i18n="popHideBubble">Hide browser download bubble</b><span data-i18n="popBubbleHint">While capture is on and the app is connected.</span></div>
     <label class="sw"><input type="checkbox" id="hideUI"><i></i></label></div>
   <div class="opt" style="display:block">

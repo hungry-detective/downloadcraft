@@ -985,7 +985,72 @@
     return out.length ? out : all;
   }
 
-  const DCRank = { fitPlayer, hlsInfo,episodeFromUrl, episodeFromText, episodeTitle, showName, mp4Info, fbVideos, fbPathOf, countVideos, socialSite, socialPostUrl, pickHeight, attachmentDownload, videoDismissKey, directDownloadLink, addDirectExtensions, hideDownloadUI, playerEvidence, playlistReferences, samePlayer, completePlaylist, isVimeoAdaptive, isVimeoFragment, vimeoVideoPage, isPlaylistUrl, isSegmentUrl, canonicalUrl, kindOf, scoreMedia, classifyResponse, sniffBytes, forwardHeaders, extOf, dispositionFilename, collapseDupes, fmtDur, panelTokens, dcThemeMode, dcSetTheme, paintDcPanel };
+  // ---------- call recorder: layout and screen-share detection ----------
+  // A remote video is someone's screen, not a camera: the page names it so
+  // near the video ("Presentation", "screen", "Go Live", "is sharing"), or
+  // its size is no camera's (1600+ wide, 1000+ high and landscape, or not
+  // 16:9, 4:3, square or their portrait forms: a phone held upright is fine).
+  function isScreenVideo(w, h, hint) {
+    if (/presentation|screen|is sharing|sharing (?:their|his|her|a)|go live|streaming/i.test(String(hint || ""))) return true;
+    w = Number(w) || 0; h = Number(h) || 0;
+    if (!w || !h) return false;
+    if (w >= 1600 || (h >= 1000 && w > h)) return true;
+    const r = w / h;
+    return ![16 / 9, 4 / 3, 1, 3 / 4, 9 / 16].some((c) => Math.abs(r - c) / c < 0.04);
+  }
+
+  // Where a w x h picture goes in a box: "contain" shows all of it (bars on
+  // the sides), "cover" fills the box and `src` says which part of the
+  // picture to cut out.
+  function fitRect(w, h, box, mode) {
+    const bw = box.w, bh = box.h;
+    if (!(w > 0 && h > 0)) return { x: box.x, y: box.y, w: bw, h: bh, src: { x: 0, y: 0, w: 0, h: 0 } };
+    if (mode === "cover") {
+      const s = Math.max(bw / w, bh / h);
+      const sw = bw / s, sh = bh / s;
+      return { x: box.x, y: box.y, w: bw, h: bh, src: { x: (w - sw) / 2, y: (h - sh) / 2, w: sw, h: sh } };
+    }
+    const s = Math.min(bw / w, bh / h);
+    const dw = w * s, dh = h * s;
+    return { x: box.x + (bw - dw) / 2, y: box.y + (bh - dh) / 2, w: dw, h: dh, src: { x: 0, y: 0, w, h } };
+  }
+
+  // n 16:9 tiles in a W x H frame, as big as they can be, `gap` apart, each
+  // row centred (a short last row too).
+  function gridCells(n, W, H, gap) {
+    n = Math.max(0, Math.floor(n)); gap = gap || 0;
+    if (!n) return [];
+    let best = null;
+    for (let cols = 1; cols <= n; cols++) {
+      const rows = Math.ceil(n / cols);
+      const cw = (W - gap * (cols + 1)) / cols, ch = (H - gap * (rows + 1)) / rows;
+      const tw = Math.min(cw, ch * 16 / 9);
+      if (tw > 0 && (!best || tw > best.tw + 0.01)) best = { cols, rows, tw, th: tw * 9 / 16 };
+    }
+    const out = [];
+    const top = (H - (best.rows * best.th + (best.rows - 1) * gap)) / 2;
+    for (let r = 0; r < best.rows; r++) {
+      const inRow = Math.min(best.cols, n - r * best.cols);
+      const left = (W - (inRow * best.tw + (inRow - 1) * gap)) / 2;
+      for (let c = 0; c < inRow; c++) {
+        out.push({ x: left + c * (best.tw + gap), y: top + r * (best.th + gap), w: best.tw, h: best.th });
+      }
+    }
+    return out;
+  }
+
+  // A participant's name from the text of their tile: the first short line
+  // with letters that is not an icon name ("mic_off", "more_vert").
+  function tileNameFrom(text) {
+    for (const line of String(text || "").split(/\n/)) {
+      const s = line.trim();
+      if (s.length < 2 || s.length > 40 || !/\p{L}/u.test(s) || /^[a-z_]+$/.test(s)) continue;
+      return s;
+    }
+    return "";
+  }
+
+  const DCRank = { isScreenVideo, fitRect, gridCells, tileNameFrom, fitPlayer, hlsInfo,episodeFromUrl, episodeFromText, episodeTitle, showName, mp4Info, fbVideos, fbPathOf, countVideos, socialSite, socialPostUrl, pickHeight, attachmentDownload, videoDismissKey, directDownloadLink, addDirectExtensions, hideDownloadUI, playerEvidence, playlistReferences, samePlayer, completePlaylist, isVimeoAdaptive, isVimeoFragment, vimeoVideoPage, isPlaylistUrl, isSegmentUrl, canonicalUrl, kindOf, scoreMedia, classifyResponse, sniffBytes, forwardHeaders, extOf, dispositionFilename, collapseDupes, fmtDur, panelTokens, dcThemeMode, dcSetTheme, paintDcPanel };
   g.DCRank = DCRank;
   if (typeof module !== "undefined" && module.exports) module.exports = DCRank;
 })(typeof globalThis !== "undefined" ? globalThis : this);

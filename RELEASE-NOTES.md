@@ -1,4 +1,92 @@
-# Download Craft 0.11.26
+# Download Craft 0.11.27
+
+## What's new
+
+- **Record a meeting, the call itself.** The recorder no longer copies the
+  tab's picture. When someone shares a screen (you included), that screen
+  fills the whole video; otherwise everyone's camera is shown in a grid
+  with their names; with no camera on, the meeting's name. Every voice and
+  your microphone are mixed in (on Meet only while you are unmuted), with a
+  limiter so it never clips. There is no "share this tab" window any more,
+  the REC control is never in the video, and switching tabs or Meet's
+  picture-in-picture changes nothing. 1920×1080 at 30 fps, sharp enough
+  for text. It stops by itself when the call ends. For the best result,
+  reload the call page once after updating. Zoom's web client, and pages
+  open before the update, still record the tab, now in the same sharp
+  fixed frame.
+- **A smaller recording control:** a solid chip with a red dot and the
+  time; point at it for Pause and Stop. It says "Saving…" until the file
+  is saved.
+- **Download complete window, your pick.** Settings has a new page,
+  Complete window, with a live preview of each look: Classic (the
+  default, as before) or a looping picture that fills the window, Night
+  delivery, Paper boat or Rocket landing, with the file's name and one
+  "▶ Open | folder" button.
+- **Extension: a Design tab.** The popup designs moved there, together with
+  six looks for the small download button on videos (ring, bubble, tray,
+  progress, dot, quality). After you send a download, the button shows a
+  tick.
+- **Finished downloads in the extension** have Open file and Show in folder.
+- **Progress bars:** the wavy line shows the whole way in grey with the blue
+  filling along it; the rocket stays inside the window at 100%; the
+  satellite and cloud styles no longer touch the text above them.
+
+## Fixes
+
+- **Saving a recording took long after Stop:** the app now answers at once
+  and tidies the file in the background.
+- **The progress window opened stretched for a moment**, and appeared a
+  second or two after pressing Download. It now opens at once, at its
+  final size.
+- **"100% · 0 s left · Downloading" with a falling speed** at the end of a
+  video download: it now says "Joining video and sound" and "Almost done".
+- **Two windows after a download finished:** the progress window now
+  closes the moment Download complete appears (also for very fast
+  downloads, where it used to stay).
+- **The size in Download File Info** now includes the video's separate
+  sound, and the "Downloaded before" note no longer runs past the window.
+- **The download button on videos hid under Chrome's Google Lens button.**
+- **The extension's Done label** was off-centre, the list showed the app's
+  internal number ("#516") instead of 1, 2, 3, and a popup error appeared
+  when pointing at a finished download twice.
+- **Settings:** some cards (Extension folder, Connection, Sounds → Events)
+  could not be collapsed.
+- **After an update, windows could open from the old program** until the
+  browser restarted its helper.
+
+## Install
+
+**Windows 10/11.** Run `DownloadCraft-0.11.27-windows-x64-setup.exe` (installs
+for your user, no administrator rights), or extract
+`DownloadCraft-0.11.27-windows-x64-portable.zip` and run `download_craft.exe`.
+Already installed: About → Check again.
+
+**macOS 12+.** Unzip `DownloadCraft-0.11.27-macos-Universal.zip` and move
+`Download Craft.app` into Applications. This build is not notarized: right-click
+→ Open the first time.
+
+**Linux (x86-64, glibc 2.28+).** Ubuntu/Debian/Mint: install
+`downloadcraft_0.11.27_amd64.deb`; Fedora: install
+`downloadcraft-0.11.27-1.x86_64.rpm`; other distributions can use
+`DownloadCraft-0.11.27-x86_64.AppImage`.
+
+**Browser extensions.** Firefox: install
+[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
+or load `DownloadCraft-Firefox-0.11.46.xpi` from
+`about:debugging#/runtime/this-firefox`. Edge: install
+[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
+Chrome and Brave: extract `DownloadCraft-Chrome-0.11.46.zip` and load the
+extracted folder in `chrome://extensions`. With the app running, the
+extension updates itself.
+
+**Server (NAS, home server).** `docker run -d -p 8765:8765 -p 6881:6881 -v dc-data:/data
+-v /path/to/downloads:/downloads ghcr.io/hungry-detective/downloadcraft:0.11.27`, then
+`docker logs` for the address and pairing code. Or run `download_craft --server`.
+
+Settings and queued downloads carry over between versions. Settings → Plugins
+provides yt-dlp, FFmpeg and the JavaScript runtime when needed.
+
+# Earlier: Download Craft 0.11.26
 
 ## What's new
 
@@ -27,37 +115,6 @@
   Events could not be collapsed.** They now close and stay closed.
 - **Hugging Face:** the access token box sits on the line of its label.
 
-## Install
-
-**Windows 10/11.** Run `DownloadCraft-0.11.26-windows-x64-setup.exe` (installs
-for your user, no administrator rights), or extract
-`DownloadCraft-0.11.26-windows-x64-portable.zip` and run `download_craft.exe`.
-Already installed: About → Check again.
-
-**macOS 12+.** Unzip `DownloadCraft-0.11.26-macos-Universal.zip` and move
-`Download Craft.app` into Applications. This build is not notarized: right-click
-→ Open the first time.
-
-**Linux (x86-64, glibc 2.28+).** Ubuntu/Debian/Mint: install
-`downloadcraft_0.11.26_amd64.deb`; Fedora: install
-`downloadcraft-0.11.26-1.x86_64.rpm`; other distributions can use
-`DownloadCraft-0.11.26-x86_64.AppImage`.
-
-**Browser extensions.** Firefox: install
-[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
-or load `DownloadCraft-Firefox-0.11.41.xpi` from
-`about:debugging#/runtime/this-firefox`. Edge: install
-[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
-Chrome and Brave: extract `DownloadCraft-Chrome-0.11.41.zip` and load the
-extracted folder in `chrome://extensions`. With the app running, the
-extension updates itself.
-
-**Server (NAS, home server).** `docker run -d -p 8765:8765 -p 6881:6881 -v dc-data:/data
--v /path/to/downloads:/downloads ghcr.io/hungry-detective/downloadcraft:0.11.26`, then
-`docker logs` for the address and pairing code. Or run `download_craft --server`.
-
-Settings and queued downloads carry over between versions. Settings → Plugins
-provides yt-dlp, FFmpeg and the JavaScript runtime when needed.
 
 # Earlier: Download Craft 0.11.24
 

@@ -24,6 +24,7 @@ use egui::{Align2, Color32, FontId, Rect, Response, Sense, Stroke, StrokeKind, U
 const PANES: &[(&str, &str)] = &[
     ("\u{e3dc}", "Appearance"), // filter_center_focus
     ("\u{e9e4}", "Progress bar"), // speed
+    ("\u{e86c}", "Complete window"), // check_circle: the Download complete window
     ("Engine", "Download Engine"),
     ("Plugins", "Plugins"),
     ("Browser", "Browser Integration"),
@@ -242,7 +243,7 @@ fn loose_hidden() -> bool {
 /// Rail index of the Plugins pane (the helper's status is probed when it is
 /// first shown, not at startup: asking a frozen build for its version costs
 /// about a second).
-const PANE_YTDLP: usize = 3;
+const PANE_YTDLP: usize = 4;
 
 #[derive(Debug, Clone)]
 struct Settings {
@@ -1412,12 +1413,13 @@ impl eframe::App for SettingsApp {
                         match i {
                             0 => self.pane_appearance(ui),
                             1 => self.pane_progress_bar(ui),
-                            2 => self.pane_engine(ui),
+                            2 => self.pane_complete_window(ui),
+                            3 => self.pane_engine(ui),
                             PANE_YTDLP => self.pane_plugins(ui),
-                            4 => self.pane_browser(ui),
-                            5 => self.pane_proxy(ui),
-                            6 => self.pane_rules(ui),
-                            7 => self.pane_sounds(ui),
+                            5 => self.pane_browser(ui),
+                            6 => self.pane_proxy(ui),
+                            7 => self.pane_rules(ui),
+                            8 => self.pane_sounds(ui),
                             _ => self.pane_updates(ui),
                         }
                     }
@@ -1528,12 +1530,13 @@ impl eframe::App for SettingsApp {
                         match pane {
                             0 => self.pane_appearance(ui),
                             1 => self.pane_progress_bar(ui),
-                            2 => self.pane_engine(ui),
+                            2 => self.pane_complete_window(ui),
+                            3 => self.pane_engine(ui),
                             PANE_YTDLP => self.pane_plugins(ui),
-                            4 => self.pane_browser(ui),
-                            5 => self.pane_proxy(ui),
-                            6 => self.pane_rules(ui),
-                            7 => self.pane_sounds(ui),
+                            5 => self.pane_browser(ui),
+                            6 => self.pane_proxy(ui),
+                            7 => self.pane_rules(ui),
+                            8 => self.pane_sounds(ui),
                             _ => self.pane_updates(ui),
                         }
                         ui.add_space(16.0);
@@ -1788,7 +1791,7 @@ impl SettingsApp {
             self.host_status = None;
         }
         if add_browser {
-            self.pane = 4;
+            self.pane = PANES.iter().position(|p| p.1 == "Browser Integration").unwrap_or(0);
             self.idm_sub = Some(8);
         }
         if !self.browser_msg.is_empty() {
@@ -4787,6 +4790,50 @@ fn runtime_note_width(ui: &Ui, runtime: Option<&str>) -> f32 {
 impl SettingsApp {
     // ---------- Appearance ----------
     /// Its own page: the bar styles are many.
+    /// The "Download complete" window's look: a live tile of each (the
+    /// pictures keep moving), the picked one outlined. Saved at once.
+    fn pane_complete_window(&mut self, ui: &mut Ui) {
+        let mut open = true;
+        card(ui, "Download complete window", None, &mut open, |ui| {
+            let now = crate::complete_scene::current();
+            let t = ui.input(|i| i.time) as f32;
+            let gap = 10.0;
+            let w = ((ui.available_width() - gap) / 2.0).floor().max(120.0);
+            let h = (w * 236.0 / 460.0).round();
+            for row in crate::complete_scene::LOOKS.chunks(2) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(gap, 0.0);
+                    for (key, name) in row {
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(w, h + 24.0), Sense::click());
+                        let on = now == *key;
+                        let tk = tok();
+                        let pic = Rect::from_min_size(r.min, egui::vec2(w, h));
+                        let p = ui.painter().with_clip_rect(pic.intersect(ui.clip_rect()));
+                        crate::complete::preview(&p, pic, key, t);
+                        ui.painter().rect_stroke(
+                            pic.expand(if on { 2.0 } else { 0.0 }),
+                            6.0,
+                            Stroke::new(if on { 2.0_f32 } else { 1.0 }, if on { tk.accent } else if resp.hovered() { tk.text } else { tk.btn_bd }),
+                            StrokeKind::Outside,
+                        );
+                        let label = if *key == "classic" { format!("{} \u{b7} {}", crate::i18n::t(name), crate::i18n::t("default")) } else { crate::i18n::t(name).to_string() };
+                        ui.painter().stext(egui::pos2(r.min.x + 2.0, pic.max.y + 13.0), Align2::LEFT_CENTER, label, if on { semi(11.5) } else { reg(11.5) }, if on { tk.accent } else { tk.text });
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            crate::model::ui_pref_set_str("complete_look", key);
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+            }
+            hint(ui, "The window a finished download opens. Classic shows the address and where the file was saved; the pictures show the file's name with one Open button, and close with the window's X. It changes for the next finished download.");
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        });
+        ui.add_space(10.0);
+    }
+
     fn pane_progress_bar(&mut self, ui: &mut Ui) {
         // ---- Progress bar: how every download's bar moves ----
         let mut open_bar = true;

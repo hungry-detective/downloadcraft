@@ -368,6 +368,9 @@ pub(crate) async fn download_adaptive_inner(
     // Mux (or plain move when audio-less). The unique work dir is removed on
     // every exit so failed merges never poison the next attempt.
     let finish: Result<()> = if has_audio {
+        // Every byte is in: the windows say "Joining video and sound"
+        // instead of "100% · 0 s left · Downloading" with a falling speed.
+        shared.set_phase("Merging");
         ffmpeg_mux(&v_dest, Some(&a_dest), &dest).await
     } else {
         tokio::fs::rename(&v_dest, &dest)

@@ -450,17 +450,50 @@ fn rec_chunk(msg: &Incoming) -> Result<serde_json::Value, String> {
     let title: String = title.chars().take(90).collect();
     let dest = crate::model::conflict_free_dest(&dir.join(format!("{title} [recording].{ext}")));
     std::fs::rename(&part, &dest).map_err(|e| format!("could not name the recording: {e}"))?;
+    let len = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+    // The browser hears back at once: tidying a long meeting (FFmpeg copies
+    // the whole file) took as long as copying it, and Stop seemed to hang.
+    // A process of its own tidies it and lists it (this host is closed by
+    // the browser as soon as it answers).
+    let page = msg.page_url.clone().unwrap_or_default();
+    match std::env::current_exe() {
+        Ok(exe) => {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("--tidy-recording").arg(&dest).arg(&page);
+            spawn_detached(cmd);
+        }
+        Err(_) => tidy_and_list(&dest, &page),
+    }
+    Ok(serde_json::json!({ "ok": true, "path": dest.to_string_lossy(), "size": len }))
+}
+
+/// `--tidy-recording <file> [page]`: make a finished meeting recording play
+/// and seek well everywhere (no re-encoding) and list it as a download.
+pub fn tidy_recording_main(args: &[String]) -> Result<(), String> {
+    let at = args.iter().position(|a| a == "--tidy-recording").ok_or("no file")?;
+    let path = std::path::PathBuf::from(args.get(at + 1).ok_or("no file")?);
+    let page = args.get(at + 2).cloned().unwrap_or_default();
+    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !recording_name_ok(&name, &ext) || !path.is_file() {
+        return Err("not a recording".into());
+    }
+    tidy_and_list(&path, &page);
+    Ok(())
+}
+
+fn tidy_and_list(dest: &std::path::Path, page: &str) {
     // Length and seeking that work in every player; kept as it is without FFmpeg.
     let _ = remux_recording(&dest.to_string_lossy());
-    let len = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+    let len = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
     let name = dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let mut item = crate::model::DownloadItem::new(0, format!("file:///{}", dest.display()), name, dir.to_string_lossy().to_string(), 1);
+    let dir = dest.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+    let mut item = crate::model::DownloadItem::new(0, format!("file:///{}", dest.display()), name, dir, 1);
     item.total_bytes = Some(len);
     item.downloaded_bytes = len;
-    item.referer = msg.page_url.clone().unwrap_or_default();
+    item.referer = if page.starts_with("http") { page.to_string() } else { String::new() };
     item.description = "Recorded in the browser".into();
     let _ = crate::model::record_finished(&mut item);
-    Ok(serde_json::json!({ "ok": true, "path": dest.to_string_lossy(), "size": len }))
 }
 
 fn record_browser_download(msg: &Incoming) -> Result<(), String> {
@@ -517,6 +550,23 @@ fn dialog_referer(page: Option<String>, captured: Option<String>) -> Option<Stri
 /// Queue a pause/resume/cancel order for the app (the same cmd.json the
 /// progress windows use).
 pub(crate) fn app_control(id: Option<u64>, action: &str) -> Result<(), String> {
+    // A finished download, from the extension's list: open it, or show it
+    // in its folder. Done here (the app's window need not be open), and only
+    // for a finished row of the queue.
+    if action == "open" || action == "folder" {
+        let id = id.ok_or("no download")?;
+        let path = crate::model::config_dir().ok_or("no config dir")?.join("queue.json");
+        let item = crate::model::read_queue_items(&path)?
+            .into_iter()
+            .find(|d| d.id == id && matches!(d.status, crate::model::Status::Completed))
+            .ok_or("not a finished download")?;
+        let file = item.dest_path();
+        if !file.exists() {
+            return Err("The file was moved or deleted.".into());
+        }
+        crate::app::open_path(&file, action == "folder");
+        return Ok(());
+    }
     let allowed = ["pause", "resume", "cancel", "remove", "restart", "pause_all", "resume_all"];
     if !allowed.contains(&action) {
         return Err("unknown action".into());

@@ -145,7 +145,9 @@ pub fn same_contents_in(all: &[Entry], e: &Entry) -> Option<Entry> {
 /// The words for "downloaded before" in a dialog.
 pub fn before_note(e: &Entry) -> String {
     let there = if Path::new(&e.path).exists() { "" } else { " (the file is no longer there)" };
-    format!("Downloaded before on {}: {}{there}", e.when(), e.name)
+    // Its name is the file this window already shows: the date is the news
+    // (with the name the line ran past the window's edge).
+    format!("Downloaded before on {}{there}", e.when())
 }
 
 pub fn clear() {

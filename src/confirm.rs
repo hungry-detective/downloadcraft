@@ -849,6 +849,10 @@ impl ConfirmApp {
         // sends no disposition (P1: `download_123.bin` + video/mp4).
         let guess_name = self.filename.clone();
         let page_mime = self.page_mime.clone();
+        // The browser handed over the picture and, apart, its sound (a
+        // Facebook 1080p video): the size shown is both, as the file will be
+        // (the picture alone read 166.74 MB for a 173.58 MB file).
+        let pair_url = Some(self.pair_url.clone()).filter(|p| p.starts_with("http"));
         let opts = EngineOpts {
             user_agent: if self.user_agent.trim().is_empty() {
                 format!("download_craft/{}", crate::model::APP_VERSION)
@@ -874,6 +878,10 @@ impl ConfirmApp {
                     // A playlist's length is its text, not the video: show
                     // the duration instead (as IDM does for streams).
                     let mut facts = None;
+                    if let (Some(v), Some(pair)) = (total, pair_url.as_deref()) {
+                        let (ta, _, _, _) = engine::probe(&client, &opts, pair).await;
+                        total = ta.map(|a| v + a).or(Some(v));
+                    }
                     if engine::is_stream_manifest(&url, ctype.as_deref(), &page_mime) {
                         total = None;
                         // Its length (and a size estimate) from the playlist.
@@ -1002,6 +1010,9 @@ impl ConfirmApp {
                 self.prefetch_id = None;
                 save_remember_category(self.remember_path);
                 save_recent_folder(&self.save_base);
+                if start {
+                    open_progress_now(id);
+                }
                 self.done = true;
                 return;
             }
@@ -1072,6 +1083,7 @@ impl ConfirmApp {
                     // open to explain themselves.
                     _ if start => {
                         self.wake_targets(&[id]);
+                        open_progress_now(id);
                         self.done = true;
                         return;
                     }
@@ -1090,6 +1102,7 @@ impl ConfirmApp {
                 save_recent_folder(&self.save_base);
         if start {
             self.wake_targets(&[id]);
+            open_progress_now(id);
         }
         self.done = true;
     }
@@ -1097,6 +1110,26 @@ impl ConfirmApp {
     fn wake_targets(&self, targets: &[u64]) {
         wake_ids(targets);
     }
+}
+
+/// Open download `id`'s progress window now, as Download is pressed: the
+/// main app opens it only after it has picked up the request, and a new
+/// window process needs about a second to start, so nothing was on screen
+/// for 1.5-2 s. The app's own open later finds it open (one window per
+/// download). Not when progress windows are switched off in Settings.
+fn open_progress_now(id: u64) {
+    if !crate::model::ui_pref_bool("progress_windows", true) {
+        return;
+    }
+    let Ok(exe) = crate::platform::launch_path() else { return };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--progress").arg(id.to_string());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x00000008);
+    }
+    let _ = cmd.spawn();
 }
 
 /// The total the main app has for a running download (`progress.json`).
@@ -1993,14 +2026,16 @@ impl eframe::App for ConfirmApp {
             }
             // ---- notice (the window grew 16px for it) ----
             if !self.notice.is_empty() {
-                let shown: String = self.notice.chars().take(78).collect();
-                p.stext(
-                    egui::pos2(o.x + DM_X, act_y + 36.0 + 10.0),
-                    egui::Align2::LEFT_CENTER,
-                    shown,
-                    reg(11.0),
-                    pl().dm_warn,
-                );
+                // Fitted to the window with "…" in the middle (a long file
+                // name was cut off mid-word), the whole text on hover.
+                let max_w = DM_W - 2.0 * DM_X;
+                let shown = elide_mid(&p, &self.notice, reg(11.0), max_w);
+                let at = egui::pos2(o.x + DM_X, act_y + 36.0 + 10.0);
+                if shown != self.notice {
+                    let r = egui::Rect::from_min_size(egui::pos2(at.x, at.y - 8.0), egui::vec2(max_w, 16.0));
+                    ui.interact(r, egui::Id::new("dfi-notice"), egui::Sense::hover()).on_hover_text(self.notice.clone());
+                }
+                p.stext(at, egui::Align2::LEFT_CENTER, shown, reg(11.0), pl().dm_warn);
             }
         });
     }

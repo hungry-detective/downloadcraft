@@ -372,12 +372,18 @@ pub fn paint(p: &Painter, track: Rect, frac: f32, style: &str, c: &Ctx) {
             }
         }
         "wavy" => {
-            line(p, pos2(head + 6.0, mid), pos2(track.max.x - 2.0, mid), 4.0, trough());
-            p.circle_filled(pos2(track.max.x - 2.0, mid), 2.0, acc());
+            // The whole wave, 0 to 100%, always there in the trough's colour;
+            // the blue fills along the same wave (moving with it) up to the
+            // progress, with a light dot at its head.
+            let amp = (h * 0.45).min(4.5);
+            let wave = |to: f32| -> Vec<Pos2> {
+                (0..=((to - x0) as i32).max(1)).map(|i| pos2(x0 + i as f32, mid + ((i as f32) / 9.0 - t * 6.0).sin() * amp)).collect()
+            };
+            p.add(Shape::line(wave(track.max.x), Stroke::new(4.0_f32, trough())));
             if frac > 0.0 {
-                let amp = (h * 0.45).min(4.5);
-                let pts: Vec<Pos2> = (0..=((head - x0) as i32).max(1)).map(|i| pos2(x0 + i as f32, mid + ((i as f32) / 9.0 - t * 6.0).sin() * amp)).collect();
-                p.add(Shape::line(pts, Stroke::new(4.0_f32, acc())));
+                p.add(Shape::line(wave(head), Stroke::new(4.0_f32, acc())));
+                let hy = mid + ((head - x0) / 9.0 - t * 6.0).sin() * amp;
+                p.circle_filled(pos2(head, hy), 3.0, Color32::from_rgb(0x93, 0xc5, 0xfd));
             }
         }
         "rocket" => {
@@ -396,7 +402,9 @@ pub fn paint(p: &Painter, track: Rect, frac: f32, style: &str, c: &Ctx) {
                 let k = (t * 1.4 + rnd(i)).fract();
                 p.circle_filled(pos2(head - 4.0 - k * 36.0, mid + (rnd(i + 30) - 0.5) * 6.0 * k), 2.0 + k * 3.5, SMOKE.gamma_multiply(0.45 * (1.0 - k)));
             }
-            let rx = head + 12.0;
+            // Its nose (13 px ahead of `rx`) stops at the bar's end: at 100%
+            // the rocket ran past the window's edge and was cut off.
+            let rx = (head + 12.0).min(track.max.x - 14.0);
             let ry = mid - 6.0 + (t * 20.0).sin() * 0.6;
             let flame = 6.0 + (t * 31.0).sin().abs() * 5.0;
             poly(p, vec![pos2(rx - 10.0, ry - 3.0), pos2(rx - 10.0 - flame, ry), pos2(rx - 10.0, ry + 3.0)], ORANGE);
@@ -463,6 +471,8 @@ pub fn paint(p: &Painter, track: Rect, frac: f32, style: &str, c: &Ctx) {
             wheel(p, pos2(tx + 34.0, ground - 3.0), 3.5, t * 15.0);
         }
         "plane" => {
+            // Its runway: where 100% is.
+            line(p, pos2(x0, mid + 2.0), pos2(track.max.x, mid + 2.0), 2.0, trough());
             let y = mid - 8.0 + (t * 2.0).sin() * 4.0;
             let mut x = x0;
             while x < head - 6.0 {

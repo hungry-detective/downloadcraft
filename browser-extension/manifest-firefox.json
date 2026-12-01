@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "__MSG_extName__",
   "default_locale": "en",
-  "version": "0.11.41",
+  "version": "0.11.46",
   "description": "__MSG_extDescription__",
   "permissions": [
     "activeTab",
@@ -89,6 +89,25 @@
         "*://www.google.com/recaptcha/*",
         "*://*.arkoselabs.com/*"
       ]
+    },
+    {
+      "matches": [
+        "https://meet.google.com/*",
+        "https://*.zoom.us/*",
+        "https://teams.microsoft.com/*",
+        "https://teams.live.com/*",
+        "https://*.teams.microsoft.com/*",
+        "https://*.messenger.com/*",
+        "https://www.facebook.com/*",
+        "https://web.whatsapp.com/*",
+        "https://discord.com/*",
+        "https://*.discord.com/*"
+      ],
+      "js": [
+        "call-hook.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
     }
   ],
   "action": {

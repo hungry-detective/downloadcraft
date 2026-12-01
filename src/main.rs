@@ -20,6 +20,7 @@ mod hosts;
 mod cli;
 mod crash;
 mod complete;
+mod complete_scene;
 mod confirm;
 mod dm;
 mod engine;
@@ -135,6 +136,11 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--native-host") || native_host::launched_directly(&args) {
         return native_host::run();
+    }
+    // A meeting recording just finished: tidy and list it, no window.
+    if args.iter().any(|a| a == "--tidy-recording") {
+        let _ = native_host::tidy_recording_main(&args);
+        return Ok(());
     }
     // Windows 10: no hidden caption strip on the borderless windows.
     crate::platform::guard_borderless();

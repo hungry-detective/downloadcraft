@@ -1,76 +1,42 @@
-//! IDM-style standalone "Download complete" dialog.
+//! The "Download complete" window.
 //!
 //! The main app pops this up when a download finishes:
-//! `download_craft.exe --complete <id>`. The surface is the card drawn in
-//! `complete_window.html` (measured in Chrome): frameless and transparent, so
-//! that card *is* the window — its own title bar, the file summary, the
-//! Address / "The file saved as" fields, the four actions and the
-//! "Don't show this dialog again" opt-out.
+//! `download_craft.exe --complete <id>`. Settings → "Download complete
+//! window" picks its look (`complete_look` in ui.json):
+//! - "classic" (the default): the card with the Address and "The file saved
+//!   as" fields, four buttons and "Don't show this dialog again";
+//! - "night", "boat", "rocket": the whole window is a looping picture
+//!   (`complete_scene`), and everything sits on it: a glass title bar
+//! (minimise, close), the file's name, size and resolution, and one split
+//! button, "▶ Open" | folder. Close is the title bar's ✕ (and Esc).
 //!
-//! Unlike the progress window this is a snapshot: the finished item is read
-//! once from `queue.json` and never polled, because nothing about a completed
-//! transfer changes any more.
+//! The finished item is read once from `queue.json`: nothing about a
+//! completed transfer changes any more.
 
 use crate::shaped::ShapeText;
 use crate::app::pl;
 use crate::dm::*;
 use crate::fonts::{reg, semi};
-use crate::model::{claim_window, config_dir, format_bytes, DownloadItem};
+use crate::model::{config_dir, format_bytes, DownloadItem};
 use std::time::{Duration, Instant};
 
-// ================= concept geometry =================
-// `complete_window.html` (measured in Chrome, border-box), tightened: the
-// concept's generous vertical rhythm left ~20 px of dead space between every
-// block, so the card is both narrower and shorter while keeping the same
-// proportions.
-//   card     460x236    (458x234 content + 2x1px border), bg #1b1b1b, r4
-//   header   1..32      check-in-circle 14 at x=13, title 13/600 at x=33,
-//                       controls 12, right-aligned (13 off right, 24 apart)
-//   content  32..235    padding 15/16, content x 16..444
-//   summary  40..72     32px doc icon, "Download complete" 13/600, bytes 10
-//   address  82..123    label 10 at y=82, box (16,97,428,26)
-//   saved    128..169   label 10 at y=128, box (16,143,428,26)
-//   buttons  178..204   four 101x26 buttons, 8px gaps
-//   opt-out  212..226   14px checkbox at x=16, 10px label at x=34
 const CW: f32 = 460.0;
 const CH: f32 = 236.0;
-const RAD: f32 = 4.0;
-
 const HDR_H: f32 = 32.0;
 /// Vertical centre of the title bar (and of its controls).
 const HDR_CY: f32 = 16.0;
 const MARK_X: f32 = 13.0;
 const MARK_S: f32 = 14.0;
 const TITLE_X: f32 = 33.0;
-
-/// Content gutter and right edge (padding 16 inside the 1px border).
-const PAD_X: f32 = 16.0;
-const IN_R: f32 = 444.0;
-const DOC_S: f32 = 32.0;
-const DOC_Y: f32 = 40.0;
-/// Left edge of the summary's two text lines (16 + 32 + 12).
-const SUM_X: f32 = 60.0;
-const SUM_SUB_Y: f32 = 58.0;
-
-/// Field blocks: 10px label, then a 26px box 15px below it (label 11 + gap 4).
-const LBL_1_Y: f32 = 82.0;
-const LBL_2_Y: f32 = 128.0;
-const LBL_BOX_GAP: f32 = 15.0;
-const BOX_H: f32 = 26.0;
-const BOX_PAD: f32 = 10.0;
-
-const BTN_Y: f32 = 178.0;
-const BTN_H: f32 = 26.0;
-const BTN_GAP: f32 = 8.0;
-
-const CHK_Y: f32 = 212.0;
-const CHK_S: f32 = 14.0;
-const CHK_LBL_X: f32 = 34.0;
-const CHK_TXT: &str = "Don't show this dialog again";
-
-/// The dialog's own palette (the concept is a neutral dark card, not the
-/// app's blue-violet theme): accent, though, is the same #3b82f6.
-/// Title-bar control glyphs.
+/// Side gutter, and the bottom row (name + the Open button): 34 high, 12
+/// above the window's bottom.
+const PAD_X: f32 = 14.0;
+const ROW_H: f32 = 34.0;
+const ROW_Y: f32 = CH - 12.0 - ROW_H;
+/// The Open button's colours (the app's accent, a shade darker for the
+/// folder half).
+const OPEN_BG: egui::Color32 = egui::Color32::from_rgb(59, 130, 246);
+const FOLDER_BG: egui::Color32 = egui::Color32::from_rgb(47, 111, 224);
 
 fn at(o: egui::Pos2, x: f32, y: f32, w: f32, h: f32) -> egui::Rect {
     egui::Rect::from_min_size(egui::pos2(o.x + x, o.y + y), egui::vec2(w, h))
@@ -96,255 +62,127 @@ fn close_soon(ctx: &egui::Context) {
 
 struct CompleteApp {
     item: DownloadItem,
-    /// "Don't show this dialog again" (the inverse of ui.json's
-    /// `show_complete` preference).
+    /// Its look (`complete_scene::LOOKS`): "classic" or a picture.
+    scene: String,
+    /// Classic look: "Don't show this dialog again" (the inverse of
+    /// ui.json's `show_complete`).
     dont_show: bool,
     placed: bool,
     /// Theme key last applied, so a switch in the main app repaints this
     /// dialog while it stays open.
     theme_seen: String,
     theme_check: Instant,
+    /// Frames drawn: on the third the window is on screen, and says so to
+    /// the progress window waiting to hand over (see `shown_file`).
+    frames: u32,
+}
+
+/// Written once this dialog is on screen: the download's progress window
+/// stays until then and closes after it, so the two swap with no gap.
+pub fn shown_file(id: u64) -> Option<std::path::PathBuf> {
+    config_dir().map(|d| d.join("win").join(format!("complete_{id}.shown")))
 }
 
 impl CompleteApp {
     fn paint(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
+        if self.scene == "classic" {
+            return self.paint_classic(ui, o);
+        }
         let ctx = ui.ctx().clone();
         let p = ui.painter().clone();
         let item = self.item.clone();
+        let win = at(o, 0.0, 0.0, CW, CH);
 
-        // The card *is* the window.
-        p.rect_filled(at(o, 0.0, 0.0, CW, CH), RAD, pl().cg_bg);
-        p.rect_stroke(
-            at(o, 0.0, 0.0, CW, CH),
-            RAD,
-            egui::Stroke::new(1.0_f32, pl().cg_bd),
-            egui::StrokeKind::Inside,
-        );
+        // The picture is the window; it keeps moving (60 frames a second at
+        // most, see `frame_cap`).
+        crate::complete_scene::paint(&p, win, &self.scene, ui.input(|i| i.time) as f32);
+        p.rect_stroke(win, 0.0, egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(26)), egui::StrokeKind::Inside);
+        ctx.request_repaint_after(Duration::from_millis(16));
         self.title_bar(&ctx, ui, &p, o);
 
-        // ---- file summary: 40px doc icon + two lines ----
-        // Thin standard-weight outline: the 40px icon scales the 24-unit
-        // viewBox, so 2.2 units used to become a chunky 3.7px stroke.
-        dm_icon(&p, at(o, PAD_X, DOC_Y, DOC_S, DOC_S), DmIcon::Doc, DM_ACC(), 1.35);
-        p.stext(
-            egui::pos2(o.x + SUM_X, o.y + DOC_Y),
-            egui::Align2::LEFT_TOP,
-            crate::i18n::t("Download complete").to_string(),
-            semi(13.0),
-            pl().cg_txt,
-        );
-        p.stext(
-            egui::pos2(o.x + SUM_X, o.y + SUM_SUB_Y),
-            egui::Align2::LEFT_TOP,
-            if item.resolution.is_empty() {
-                format!(
-                    "Downloaded {} ({} Bytes)",
-                    format_bytes(item.downloaded_bytes),
-                    item.downloaded_bytes
-                )
-            } else {
-                format!(
-                    "Downloaded {} ({} Bytes) · {}",
-                    format_bytes(item.downloaded_bytes),
-                    item.downloaded_bytes,
-                    item.resolution
-                )
-            },
-            reg(10.0),
-            pl().cg_dim,
-        );
-
-        // ---- address + destination ----
-        field(&p, o, LBL_1_Y, "Address", &item.url);
-        field(
-            &p,
-            o,
-            LBL_2_Y,
-            "The file saved as",
-            &item.dest_path().to_string_lossy(),
-        );
-
-        // ---- actions ----
+        // ---- the Open button, at the bottom right: "Open" | folder ----
         let path = item.dest_path();
-        let mut acts = vec![("Open", "open"), ("Open folder", "folder"), ("Close", "close")];
-        #[cfg(windows)]
-        acts.insert(1,("Open with...", "open-with"));
-        let bw = (IN_R - PAD_X - BTN_GAP * (acts.len() as f32 - 1.0)) / acts.len() as f32;
-        for (i, (label, act)) in acts.iter().enumerate() {
-            let r = at(o, PAD_X + i as f32 * (bw + BTN_GAP), BTN_Y, bw, BTN_H);
-            let b = ui.interact(r, egui::Id::new(("cw-act", *act)), egui::Sense::click());
-            if b.hovered() {
-                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            dlg_btn(&p, r, b.hovered(), label);
-            if b.clicked() {
-                match *act {
-                    "open" => crate::app::open_path(&path, false),
-                    "open-with" => open_with(&path),
-                    "folder" => crate::app::open_path(&path, true),
-                    _ => {}
-                }
-                // As in IDM, every action ends the dialog: the opened file,
-                // picker or folder is its own process and outlives it.
-                close_soon(&ctx);
-            }
-        }
-
-        // ---- opt-out ----
-        let cbr = at(o, PAD_X, CHK_Y, CHK_S, CHK_S);
-        let lw = p
-            .layout_no_wrap(crate::i18n::t(CHK_TXT).to_string(), reg(10.0), pl().cg_dim)
-            .size()
-            .x;
-        let hit = at(
-            o,
-            PAD_X,
-            CHK_Y,
-            (CHK_LBL_X - PAD_X) + lw,
-            CHK_S,
-        );
-        let b = ui.interact(hit, egui::Id::new("cw-dontshow"), egui::Sense::click());
-        if b.hovered() {
+        let label = crate::i18n::t("Open").to_string();
+        let lw = p.layout_no_wrap(label.clone(), semi(12.5), egui::Color32::WHITE).size().x;
+        let a_w = 12.0 + 10.0 + 7.0 + lw + 14.0;
+        let b_w = 36.0;
+        let btn = at(o, CW - PAD_X - a_w - b_w, ROW_Y, a_w + b_w, ROW_H);
+        let a_r = egui::Rect::from_min_size(btn.min, egui::vec2(a_w, ROW_H));
+        let b_r = egui::Rect::from_min_max(egui::pos2(a_r.max.x, btn.min.y), btn.max);
+        let a = ui.interact(a_r, egui::Id::new("cw-open"), egui::Sense::click()).on_hover_text(crate::i18n::t("Open the file"));
+        let b = ui.interact(b_r, egui::Id::new("cw-folder"), egui::Sense::click()).on_hover_text(crate::i18n::t("Open its folder"));
+        if a.hovered() || b.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        if self.dont_show {
-            p.rect_filled(cbr, 3.0, DM_ACC());
-            dm_icon(
-                &p,
-                egui::Rect::from_center_size(cbr.center(), egui::Vec2::splat(9.0)),
-                DmIcon::Check,
-                egui::Color32::WHITE,
-                2.2,
-            );
-        } else {
-            p.rect_filled(cbr, 3.0, pl().cg_box_bg);
-            p.rect_stroke(
-                cbr,
-                3.0,
-                egui::Stroke::new(1.0_f32, pl().cg_btn_bd),
-                egui::StrokeKind::Inside,
-            );
-        }
-        p.stext(
-            egui::pos2(o.x + CHK_LBL_X, cbr.center().y),
-            egui::Align2::LEFT_CENTER,
-            crate::i18n::t(CHK_TXT).to_string(),
-            reg(10.0),
-            pl().cg_dim,
+        let lift = |c: egui::Color32, on: bool| if on { crate::app::mix(c, egui::Color32::WHITE, 0.14) } else { c };
+        // A soft ring of the accent around it, then the two halves.
+        p.rect_stroke(
+            btn.expand(4.0),
+            ROW_H / 2.0 + 4.0,
+            egui::Stroke::new(4.0_f32, egui::Color32::from_rgba_unmultiplied(59, 130, 246, 56)),
+            egui::StrokeKind::Inside,
         );
-        if b.clicked() {
-            self.dont_show = !self.dont_show;
-            crate::model::ui_pref_set_bool("show_complete", !self.dont_show);
+        p.rect_filled(btn, ROW_H / 2.0, lift(OPEN_BG, a.hovered()));
+        let r = (ROW_H / 2.0) as u8;
+        p.rect_filled(b_r, egui::CornerRadius { nw: 0, sw: 0, ne: r, se: r }, lift(FOLDER_BG, b.hovered()));
+        p.line_segment([b_r.left_top(), b_r.left_bottom()], egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(64)));
+        let play = egui::Rect::from_center_size(egui::pos2(a_r.min.x + 12.0 + 5.0, a_r.center().y), egui::vec2(10.0, 10.0));
+        p.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(play.min.x + 1.0, play.min.y),
+                egui::pos2(play.max.x, play.center().y),
+                egui::pos2(play.min.x + 1.0, play.max.y),
+            ],
+            egui::Color32::WHITE,
+            egui::Stroke::NONE,
+        ));
+        p.stext(egui::pos2(play.max.x + 7.0, a_r.center().y), egui::Align2::LEFT_CENTER, label, semi(12.5), egui::Color32::WHITE);
+        dm_icon(&p, egui::Rect::from_center_size(b_r.center(), egui::Vec2::splat(15.0)), DmIcon::Folder, egui::Color32::WHITE, 1.8);
+        if a.clicked() || b.clicked() {
+            crate::app::open_path(&path, b.clicked());
+            // The opened file or folder is its own window and outlives this one.
+            close_soon(&ctx);
         }
+
+        // ---- the file: name, then size and resolution (a soft shadow keeps
+        // them readable on any part of the picture) ----
+        let text_w = btn.min.x - 12.0 - (o.x + PAD_X);
+        let name = elide_mid(&p, &item.filename, semi(13.0), text_w);
+        let meta = if item.resolution.is_empty() {
+            format_bytes(item.downloaded_bytes)
+        } else {
+            format!("{} \u{b7} {}", format_bytes(item.downloaded_bytes), item.resolution)
+        };
+        let shadow = egui::Color32::from_black_alpha(150);
+        let ny = o.y + ROW_Y + 9.0;
+        crate::shaped::draw(&p, egui::pos2(o.x + PAD_X + 1.0, ny + 1.0), egui::Align2::LEFT_CENTER, &name, semi(13.0), shadow);
+        crate::shaped::draw(&p, egui::pos2(o.x + PAD_X, ny), egui::Align2::LEFT_CENTER, &name, semi(13.0), egui::Color32::WHITE);
+        let my = o.y + ROW_Y + 26.0;
+        p.stext(egui::pos2(o.x + PAD_X + 1.0, my + 1.0), egui::Align2::LEFT_CENTER, meta.clone(), reg(11.0), shadow);
+        p.stext(egui::pos2(o.x + PAD_X, my), egui::Align2::LEFT_CENTER, meta, reg(11.0), egui::Color32::from_white_alpha(205));
     }
 
-    /// Card title bar: mark, title, the three window controls and the
-    /// drag-anywhere strip (the concept's own chrome, so the OS title bar is
-    /// off).
-    fn title_bar(
-        &mut self,
-        ctx: &egui::Context,
-        ui: &mut egui::Ui,
-        p: &egui::Painter,
-        o: egui::Pos2,
-    ) {
+    /// The title bar, on the picture: mark, title, minimise and close, and
+    /// the strip that drags the window.
+    fn title_bar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: &egui::Painter, o: egui::Pos2) {
+        let white = egui::Color32::WHITE;
         let c = egui::pos2(o.x + MARK_X + MARK_S / 2.0, o.y + HDR_CY);
-        p.circle_stroke(c, 5.5, egui::Stroke::new(1.3_f32, DM_ACC()));
-        dm_icon(
-            p,
-            egui::Rect::from_center_size(c, egui::Vec2::splat(8.0)),
-            DmIcon::Check,
-            DM_ACC(),
-            1.6,
-        );
-        p.stext(
-            egui::pos2(o.x + TITLE_X, o.y + HDR_CY),
-            egui::Align2::LEFT_CENTER,
-            crate::i18n::t("Download complete").to_string(),
-            semi(13.0),
-            pl().cg_txt,
-        );
+        p.circle_stroke(c, 5.5, egui::Stroke::new(1.3_f32, white));
+        dm_icon(p, egui::Rect::from_center_size(c, egui::Vec2::splat(8.0)), DmIcon::Check, white, 1.6);
+        let title = crate::i18n::t("Download complete").to_string();
+        p.stext(egui::pos2(o.x + TITLE_X + 1.0, o.y + HDR_CY + 1.0), egui::Align2::LEFT_CENTER, title.clone(), semi(13.0), egui::Color32::from_black_alpha(140));
+        p.stext(egui::pos2(o.x + TITLE_X, o.y + HDR_CY), egui::Align2::LEFT_CENTER, title, semi(13.0), white);
         if ui
-            .interact(
-                at(o, 0.0, 0.0, CW - 90.0, HDR_H),
-                egui::Id::new("cw-header"),
-                egui::Sense::click_and_drag(),
-            )
+            .interact(at(o, 0.0, 0.0, CW - 90.0, HDR_H), egui::Id::new("cw-header"), egui::Sense::click_and_drag())
             .drag_started()
         {
-            crate::platform::start_drag(&ctx);
+            crate::platform::start_drag(ctx);
         }
         match title_buttons(ui, o.x + CW - 4.0, o.y + HDR_CY, &[WinBtn::Minimize, WinBtn::Close], "complete") {
             Some(WinBtn::Minimize) => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
-            Some(WinBtn::Close) => close_soon(&ctx),
+            Some(WinBtn::Close) => close_soon(ctx),
             _ => {}
         }
-    }
-}
-
-/// One labelled field block: 11px label + a 28px single-line box. The concept
-/// wraps (`word-break: break-all`); the card is a fixed height, so long URLs
-/// and paths are middle-elided to keep both ends readable.
-fn field(p: &egui::Painter, o: egui::Pos2, y: f32, label: &str, value: &str) {
-    let label = crate::i18n::t(label);
-    p.stext(
-        egui::pos2(o.x + PAD_X, o.y + y),
-        egui::Align2::LEFT_TOP,
-        label.to_string(),
-        reg(10.0),
-        pl().cg_dim,
-    );
-    let r = at(o, PAD_X, y + LBL_BOX_GAP, IN_R - PAD_X, BOX_H);
-    p.rect_filled(r, 3.0, pl().cg_box_bg);
-    p.rect_stroke(
-        r,
-        3.0,
-        egui::Stroke::new(1.0_f32, pl().cg_box_bd),
-        egui::StrokeKind::Inside,
-    );
-    let txt = elide_mid(p, value, reg(10.0), r.width() - 2.0 * BOX_PAD);
-    // The value is a file name or path, so it is drawn shaped.
-    crate::shaped::draw(
-        p,
-        egui::pos2(r.min.x + BOX_PAD, r.center().y),
-        egui::Align2::LEFT_CENTER,
-        &txt,
-        reg(10.0),
-        pl().cg_box_txt,
-    );
-}
-
-/// The concept's button: outlined box, 11px label.
-fn dlg_btn(p: &egui::Painter, r: egui::Rect, hov: bool, label: &str) {
-    let label = crate::i18n::t(label);
-    p.rect_filled(r, 3.0, if hov { pl().cg_hover } else { pl().cg_box_bg });
-    p.rect_stroke(
-        r,
-        3.0,
-        egui::Stroke::new(1.0_f32, if hov { pl().cg_ctl } else { pl().cg_btn_bd }),
-        egui::StrokeKind::Inside,
-    );
-    p.stext(
-        r.center(),
-        egui::Align2::CENTER_CENTER,
-        label.to_string(),
-        reg(10.5),
-        pl().cg_txt,
-    );
-}
-
-/// Windows' own "Open with" picker for one file.
-fn open_with(path: &std::path::Path) {
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("rundll32.exe")
-            .arg("shell32.dll,OpenAs_RunDLL")
-            .arg(path)
-            .spawn();
-    }
-    #[cfg(not(windows))]
-    {
-        crate::app::open_path(path, false);
     }
 }
 
@@ -363,7 +201,13 @@ pub fn run() -> eframe::Result<()> {
     // One dialog per download: a second spawn (or a Re-download while this one
     // is still up) must not stack duplicates. Windows drops the claim the
     // moment this process ends, so nothing has to clean up after a crash.
-    let Some(_slot) = claim_window(&format!("complete_{id}")) else {
+    let Some(_slot) = crate::model::claim_window_patiently(&format!("complete_{id}")) else {
+        // Already on screen (left open from an earlier finish): say so, or
+        // the download's progress window waited its full time limit for a
+        // dialog that never came, the two windows side by side.
+        if let Some(f) = shown_file(id) {
+            let _ = std::fs::write(f, b"");
+        }
         return Ok(());
     };
     // Nothing to announce if the row was removed before we got here.
@@ -372,11 +216,12 @@ pub fn run() -> eframe::Result<()> {
     };
     let app = CompleteApp {
         item,
-        // The checkbox mirrors the app-wide preference it flips.
+        scene: crate::complete_scene::current(),
         dont_show: !crate::model::ui_pref_bool("show_complete", true),
         placed: false,
         theme_seen: String::new(),
         theme_check: Instant::now(),
+        frames: 0,
     };
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -408,8 +253,7 @@ pub fn run() -> eframe::Result<()> {
 }
 
 impl eframe::App for CompleteApp {
-    /// Transparent and frameless: the concept's rounded card is painted by
-    /// hand, so the surface behind it must stay clear.
+    /// Frameless: the picture covers the whole window.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
     }
@@ -417,6 +261,17 @@ impl eframe::App for CompleteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
 
         crate::platform::frame_cap(ctx);
+        if self.frames < 3 {
+            self.frames += 1;
+            ctx.request_repaint();
+            // Its first frame is on screen by the second: the progress
+            // window waiting to hand over can go now.
+            if self.frames == 2 {
+                if let Some(f) = shown_file(self.item.id) {
+                    let _ = std::fs::write(f, b"");
+                }
+            }
+        }
         if let Some(text) = crate::i18n::take_font_text() {
             crate::fonts::ensure_text(ctx, &text);
         }
@@ -452,4 +307,202 @@ impl eframe::App for CompleteApp {
                 self.paint(ui, o);
             });
     }
+}
+
+// ---- the classic window (the default): the card measured from
+// `complete_window.html` ----
+//   header   1..32      check-in-circle, title, minimise and close
+//   summary  40..72     32px doc icon, "Download complete" 13/600, bytes 10
+//   address  82..123    label 10 at y=82, box (16,97,428,26)
+//   saved    128..169   label 10 at y=128, box (16,143,428,26)
+//   buttons  178..204   four buttons, 8px gaps
+//   opt-out  212..226   14px checkbox at x=16, 10px label at x=34
+const C_RAD: f32 = 4.0;
+const C_PAD_X: f32 = 16.0;
+const C_IN_R: f32 = 444.0;
+const C_DOC_S: f32 = 32.0;
+const C_DOC_Y: f32 = 40.0;
+const C_SUM_X: f32 = 60.0;
+const C_SUM_SUB_Y: f32 = 58.0;
+const C_LBL_1_Y: f32 = 82.0;
+const C_LBL_2_Y: f32 = 128.0;
+const C_LBL_BOX_GAP: f32 = 15.0;
+const C_BOX_H: f32 = 26.0;
+const C_BOX_PAD: f32 = 10.0;
+const C_BTN_Y: f32 = 178.0;
+const C_BTN_H: f32 = 26.0;
+const C_BTN_GAP: f32 = 8.0;
+const C_CHK_Y: f32 = 212.0;
+const C_CHK_S: f32 = 14.0;
+const C_CHK_LBL_X: f32 = 34.0;
+const C_CHK_TXT: &str = "Don't show this dialog again";
+
+impl CompleteApp {
+    /// The classic card: summary, the Address and "The file saved as"
+    /// fields, Open / Open with / Open folder / Close, and the opt-out.
+    fn paint_classic(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
+        let ctx = ui.ctx().clone();
+        let p = ui.painter().clone();
+        let item = self.item.clone();
+        p.rect_filled(at(o, 0.0, 0.0, CW, CH), C_RAD, pl().cg_bg);
+        p.rect_stroke(at(o, 0.0, 0.0, CW, CH), C_RAD, egui::Stroke::new(1.0_f32, pl().cg_bd), egui::StrokeKind::Inside);
+        self.classic_title_bar(&ctx, ui, &p, o);
+        dm_icon(&p, at(o, C_PAD_X, C_DOC_Y, C_DOC_S, C_DOC_S), DmIcon::Doc, DM_ACC(), 1.35);
+        p.stext(egui::pos2(o.x + C_SUM_X, o.y + C_DOC_Y), egui::Align2::LEFT_TOP, crate::i18n::t("Download complete").to_string(), semi(13.0), pl().cg_txt);
+        p.stext(egui::pos2(o.x + C_SUM_X, o.y + C_SUM_SUB_Y), egui::Align2::LEFT_TOP, classic_summary(&item), reg(10.0), pl().cg_dim);
+        field(&p, o, C_LBL_1_Y, "Address", &item.url);
+        field(&p, o, C_LBL_2_Y, "The file saved as", &item.dest_path().to_string_lossy());
+        let path = item.dest_path();
+        let mut acts = vec![("Open", "open"), ("Open folder", "folder"), ("Close", "close")];
+        #[cfg(windows)]
+        acts.insert(1, ("Open with...", "open-with"));
+        let bw = (C_IN_R - C_PAD_X - C_BTN_GAP * (acts.len() as f32 - 1.0)) / acts.len() as f32;
+        for (i, (label, act)) in acts.iter().enumerate() {
+            let r = at(o, C_PAD_X + i as f32 * (bw + C_BTN_GAP), C_BTN_Y, bw, C_BTN_H);
+            let b = ui.interact(r, egui::Id::new(("cw-act", *act)), egui::Sense::click());
+            if b.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            dlg_btn(&p, r, b.hovered(), label);
+            if b.clicked() {
+                match *act {
+                    "open" => crate::app::open_path(&path, false),
+                    "open-with" => open_with(&path),
+                    "folder" => crate::app::open_path(&path, true),
+                    _ => {}
+                }
+                // Every action ends the dialog: the opened file, picker or
+                // folder is its own process and outlives it.
+                close_soon(&ctx);
+            }
+        }
+        let cbr = at(o, C_PAD_X, C_CHK_Y, C_CHK_S, C_CHK_S);
+        let lw = p.layout_no_wrap(crate::i18n::t(C_CHK_TXT).to_string(), reg(10.0), pl().cg_dim).size().x;
+        let hit = at(o, C_PAD_X, C_CHK_Y, (C_CHK_LBL_X - C_PAD_X) + lw, C_CHK_S);
+        let b = ui.interact(hit, egui::Id::new("cw-dontshow"), egui::Sense::click());
+        if b.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if self.dont_show {
+            p.rect_filled(cbr, 3.0, DM_ACC());
+            dm_icon(&p, egui::Rect::from_center_size(cbr.center(), egui::Vec2::splat(9.0)), DmIcon::Check, egui::Color32::WHITE, 2.2);
+        } else {
+            p.rect_filled(cbr, 3.0, pl().cg_box_bg);
+            p.rect_stroke(cbr, 3.0, egui::Stroke::new(1.0_f32, pl().cg_btn_bd), egui::StrokeKind::Inside);
+        }
+        p.stext(egui::pos2(o.x + C_CHK_LBL_X, cbr.center().y), egui::Align2::LEFT_CENTER, crate::i18n::t(C_CHK_TXT).to_string(), reg(10.0), pl().cg_dim);
+        if b.clicked() {
+            self.dont_show = !self.dont_show;
+            crate::model::ui_pref_set_bool("show_complete", !self.dont_show);
+        }
+    }
+
+    fn classic_title_bar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: &egui::Painter, o: egui::Pos2) {
+        let c = egui::pos2(o.x + MARK_X + MARK_S / 2.0, o.y + HDR_CY);
+        p.circle_stroke(c, 5.5, egui::Stroke::new(1.3_f32, DM_ACC()));
+        dm_icon(p, egui::Rect::from_center_size(c, egui::Vec2::splat(8.0)), DmIcon::Check, DM_ACC(), 1.6);
+        p.stext(egui::pos2(o.x + TITLE_X, o.y + HDR_CY), egui::Align2::LEFT_CENTER, crate::i18n::t("Download complete").to_string(), semi(13.0), pl().cg_txt);
+        if ui.interact(at(o, 0.0, 0.0, CW - 90.0, HDR_H), egui::Id::new("cw-header"), egui::Sense::click_and_drag()).drag_started() {
+            crate::platform::start_drag(ctx);
+        }
+        match title_buttons(ui, o.x + CW - 4.0, o.y + HDR_CY, &[WinBtn::Minimize, WinBtn::Close], "complete") {
+            Some(WinBtn::Minimize) => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+            Some(WinBtn::Close) => close_soon(ctx),
+            _ => {}
+        }
+    }
+}
+
+/// "Downloaded 15.49 MB (16244571 Bytes) · 1920×1080".
+fn classic_summary(item: &DownloadItem) -> String {
+    if item.resolution.is_empty() {
+        format!("Downloaded {} ({} Bytes)", format_bytes(item.downloaded_bytes), item.downloaded_bytes)
+    } else {
+        format!("Downloaded {} ({} Bytes) \u{b7} {}", format_bytes(item.downloaded_bytes), item.downloaded_bytes, item.resolution)
+    }
+}
+
+/// One labelled field block: a label and a single-line box, the value elided
+/// in the middle so both ends of a long address or path stay readable.
+fn field(p: &egui::Painter, o: egui::Pos2, y: f32, label: &str, value: &str) {
+    p.stext(egui::pos2(o.x + C_PAD_X, o.y + y), egui::Align2::LEFT_TOP, crate::i18n::t(label).to_string(), reg(10.0), pl().cg_dim);
+    let r = at(o, C_PAD_X, y + C_LBL_BOX_GAP, C_IN_R - C_PAD_X, C_BOX_H);
+    p.rect_filled(r, 3.0, pl().cg_box_bg);
+    p.rect_stroke(r, 3.0, egui::Stroke::new(1.0_f32, pl().cg_box_bd), egui::StrokeKind::Inside);
+    let txt = elide_mid(p, value, reg(10.0), r.width() - 2.0 * C_BOX_PAD);
+    crate::shaped::draw(p, egui::pos2(r.min.x + C_BOX_PAD, r.center().y), egui::Align2::LEFT_CENTER, &txt, reg(10.0), pl().cg_box_txt);
+}
+
+/// The classic card's button: outlined box, 10.5px label.
+fn dlg_btn(p: &egui::Painter, r: egui::Rect, hov: bool, label: &str) {
+    p.rect_filled(r, 3.0, if hov { pl().cg_hover } else { pl().cg_box_bg });
+    p.rect_stroke(r, 3.0, egui::Stroke::new(1.0_f32, if hov { pl().cg_ctl } else { pl().cg_btn_bd }), egui::StrokeKind::Inside);
+    p.stext(r.center(), egui::Align2::CENTER_CENTER, crate::i18n::t(label).to_string(), reg(10.5), pl().cg_txt);
+}
+
+/// Windows' own "Open with" picker for one file.
+fn open_with(path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("rundll32.exe").arg("shell32.dll,OpenAs_RunDLL").arg(path).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        crate::app::open_path(path, false);
+    }
+}
+
+/// A small, still-moving copy of one look for Settings (`r` keeps the
+/// window's 460:236 shape). Nothing in it reacts to the mouse.
+pub fn preview(p: &egui::Painter, r: egui::Rect, look: &str, t: f32) {
+    let k = r.width() / CW;
+    let o = r.min;
+    let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(egui::pos2(o.x + x * k, o.y + y * k), egui::vec2(w * k, h * k));
+    let pt = |x: f32, y: f32| egui::pos2(o.x + x * k, o.y + y * k);
+    let white = egui::Color32::WHITE;
+    if look == "classic" {
+        p.rect_filled(r, C_RAD * k, pl().cg_bg);
+        p.rect_stroke(r, C_RAD * k, egui::Stroke::new(1.0_f32, pl().cg_bd), egui::StrokeKind::Inside);
+        p.circle_stroke(pt(MARK_X + 7.0, HDR_CY), 5.5 * k, egui::Stroke::new(1.0_f32, DM_ACC()));
+        p.stext(pt(TITLE_X, HDR_CY), egui::Align2::LEFT_CENTER, crate::i18n::t("Download complete").to_string(), semi(13.0 * k), pl().cg_txt);
+        dm_icon(p, at(C_PAD_X, C_DOC_Y, C_DOC_S, C_DOC_S), DmIcon::Doc, DM_ACC(), 1.0);
+        p.stext(pt(C_SUM_X, C_DOC_Y), egui::Align2::LEFT_TOP, crate::i18n::t("Download complete").to_string(), semi(13.0 * k), pl().cg_txt);
+        p.stext(pt(C_SUM_X, C_SUM_SUB_Y), egui::Align2::LEFT_TOP, "Downloaded 15.49 MB \u{b7} 1920\u{d7}1080".to_string(), reg(10.0 * k), pl().cg_dim);
+        for y in [C_LBL_1_Y, C_LBL_2_Y] {
+            p.rect_filled(at(C_PAD_X, y + C_LBL_BOX_GAP, C_IN_R - C_PAD_X, C_BOX_H), 3.0 * k, pl().cg_box_bg);
+            p.rect_stroke(at(C_PAD_X, y + C_LBL_BOX_GAP, C_IN_R - C_PAD_X, C_BOX_H), 3.0 * k, egui::Stroke::new(1.0_f32, pl().cg_box_bd), egui::StrokeKind::Inside);
+            p.rect_filled(at(C_PAD_X, y + 2.0, 60.0, 6.0), 2.0, pl().cg_dim.gamma_multiply(0.6));
+        }
+        let bw = (C_IN_R - C_PAD_X - C_BTN_GAP * 3.0) / 4.0;
+        for (i, l) in ["Open", "Open with...", "Open folder", "Close"].iter().enumerate() {
+            let b = at(C_PAD_X + i as f32 * (bw + C_BTN_GAP), C_BTN_Y, bw, C_BTN_H);
+            dlg_btn_scaled(p, b, l, k);
+        }
+        p.rect_stroke(at(C_PAD_X, C_CHK_Y, C_CHK_S, C_CHK_S), 2.0, egui::Stroke::new(1.0_f32, pl().cg_btn_bd), egui::StrokeKind::Inside);
+        p.stext(pt(C_CHK_LBL_X, C_CHK_Y + 7.0), egui::Align2::LEFT_CENTER, crate::i18n::t(C_CHK_TXT).to_string(), reg(10.0 * k), pl().cg_dim);
+        return;
+    }
+    let clip = p.with_clip_rect(r.intersect(p.clip_rect()));
+    crate::complete_scene::paint(&clip, r, look, t);
+    p.circle_stroke(pt(MARK_X + 7.0, HDR_CY), 5.5 * k, egui::Stroke::new(1.0_f32, white));
+    p.stext(pt(TITLE_X, HDR_CY), egui::Align2::LEFT_CENTER, crate::i18n::t("Download complete").to_string(), semi(13.0 * k), white);
+    let x = pt(CW - 30.0, HDR_CY);
+    let d = 3.5 * k;
+    p.line_segment([x + egui::vec2(-d, -d), x + egui::vec2(d, d)], egui::Stroke::new(1.0_f32, white));
+    p.line_segment([x + egui::vec2(-d, d), x + egui::vec2(d, -d)], egui::Stroke::new(1.0_f32, white));
+    let btn = at(CW - PAD_X - 112.0, ROW_Y, 112.0, ROW_H);
+    p.rect_filled(btn, ROW_H / 2.0 * k, OPEN_BG);
+    let half = (ROW_H / 2.0 * k) as u8;
+    p.rect_filled(egui::Rect::from_min_max(egui::pos2(btn.max.x - 36.0 * k, btn.min.y), btn.max), egui::CornerRadius { nw: 0, sw: 0, ne: half, se: half }, FOLDER_BG);
+    p.stext(egui::pos2(btn.min.x + 18.0 * k, btn.center().y), egui::Align2::LEFT_CENTER, format!("\u{25b6} {}", crate::i18n::t("Open")), semi(12.5 * k), white);
+    dm_icon(p, egui::Rect::from_center_size(egui::pos2(btn.max.x - 18.0 * k, btn.center().y), egui::Vec2::splat(15.0 * k)), DmIcon::Folder, white, 1.2);
+    p.stext(pt(PAD_X, ROW_Y + 9.0), egui::Align2::LEFT_CENTER, "Tera Mera Rishta - Diya Jahan [1080p].mp4".to_string(), semi(13.0 * k), white);
+    p.stext(pt(PAD_X, ROW_Y + 26.0), egui::Align2::LEFT_CENTER, "15.49 MB \u{b7} 1920\u{d7}1080".to_string(), reg(11.0 * k), egui::Color32::from_white_alpha(205));
+    p.rect_stroke(r, 0.0, egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(26)), egui::StrokeKind::Inside);
+}
+
+fn dlg_btn_scaled(p: &egui::Painter, r: egui::Rect, label: &str, k: f32) {
+    p.rect_filled(r, 3.0 * k, pl().cg_box_bg);
+    p.rect_stroke(r, 3.0 * k, egui::Stroke::new(1.0_f32, pl().cg_btn_bd), egui::StrokeKind::Inside);
+    p.stext(r.center(), egui::Align2::CENTER_CENTER, crate::i18n::t(label).to_string(), reg(10.5 * k), pl().cg_txt);
 }

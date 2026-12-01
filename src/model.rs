@@ -1074,6 +1074,39 @@ pub fn claim_window(name: &str) -> Option<std::fs::File> {
     Some(file)
 }
 
+/// Another process holds window slot `name` (see `claim_window`): its window
+/// is open. A look only: the file is opened and closed again at once, and
+/// `claim_window_patiently` (the dialogs' own claim) tries again if it
+/// lands in that instant.
+pub fn window_held(name: &str) -> bool {
+    let Some(dir) = config_dir().map(|d| d.join("win")) else { return false };
+    let path = dir.join(name);
+    if !path.exists() {
+        return false;
+    }
+    match claim_window(name) {
+        Some(f) => {
+            drop(f);
+            false
+        }
+        None => true,
+    }
+}
+
+/// `claim_window`, tried three times 15 ms apart: another process may be
+/// looking at the slot (`window_held`) at that very moment.
+pub fn claim_window_patiently(name: &str) -> Option<std::fs::File> {
+    for i in 0..3 {
+        if let Some(f) = claim_window(name) {
+            return Some(f);
+        }
+        if i < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    None
+}
+
 /// The monitor's work area in points: the desktop minus the taskbar (and any
 /// other docked bar), so a window centred inside it can never end up half
 /// behind the taskbar. Falls back to the whole monitor when the work area is

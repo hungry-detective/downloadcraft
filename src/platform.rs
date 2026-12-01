@@ -241,7 +241,25 @@ pub fn launch_path() -> std::io::Result<PathBuf> {
             return Ok(path);
         }
     }
-    std::env::current_exe()
+    let exe = std::env::current_exe()?;
+    Ok(current_program(&exe))
+}
+
+/// The program to start new windows from. A running program can be renamed
+/// (an update moves it to `download_craft.old….exe` and puts the new one in
+/// its place): this process then still runs the old file, and windows it
+/// started (a browser helper Chrome keeps alive opening Download File
+/// Info) were the old version's. The current `download_craft` beside it
+/// wins.
+fn current_program(exe: &Path) -> PathBuf {
+    let want = if cfg!(windows) { "download_craft.exe" } else { "download_craft" };
+    let name = exe.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if name != want && name.starts_with("download_craft") {
+        if let Some(fresh) = exe.parent().map(|d| d.join(want)).filter(|p| p.is_file()) {
+            return fresh;
+        }
+    }
+    exe.to_path_buf()
 }
 
 pub fn executable_file(path: &Path) -> bool {
@@ -1643,3 +1661,24 @@ pub fn idle_secs() -> u64 {
 }
 
 
+
+#[cfg(test)]
+mod launch_path_tests {
+    #[test]
+    fn a_renamed_old_copy_starts_the_current_program() {
+        let dir = std::env::temp_dir().join(format!("dc_launch_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let name = if cfg!(windows) { "download_craft.exe" } else { "download_craft" };
+        let old = dir.join(if cfg!(windows) { "download_craft.old123.exe" } else { "download_craft.old123" });
+        std::fs::write(&old, b"old").unwrap();
+        // No current program beside it: the running file itself.
+        assert_eq!(super::current_program(&old), old);
+        std::fs::write(dir.join(name), b"new").unwrap();
+        assert_eq!(super::current_program(&old), dir.join(name));
+        // The current program, or another program entirely: itself.
+        assert_eq!(super::current_program(&dir.join(name)), dir.join(name));
+        let other = dir.join("cargo-test-runner.exe");
+        assert_eq!(super::current_program(&other), other);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

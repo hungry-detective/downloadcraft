@@ -291,10 +291,10 @@ fn fmt_duration(secs: u64) -> String {
 /// Concept card width, border-box.
 const PG_W: f32 = 470.0;
 /// Card height with no part list: title + tabs + info + progress + rule.
-const PG_MIN_H: f32 = 286.0;
+const PG_MIN_H: f32 = 286.0 + ART_ROOM;
 /// Card height with the part list collapsed but its header row still shown
 /// (the chevron and the Pause/Close actions must stay reachable).
-const PG_PART_HEAD_H: f32 = 320.0;
+const PG_PART_HEAD_H: f32 = 320.0 + ART_ROOM;
 /// Dead state (the item left the queue): title + notice + Close.
 const PG_DEAD_H: f32 = 148.0;
 
@@ -331,19 +331,23 @@ const INFO_Y: f32 = 84.0;
 const ROW_STEP: f32 = 22.0;
 const ROW_H: f32 = 15.0;
 
-const PROG_Y: f32 = 266.0;
+/// Room between the last info row and the bar for the progress bar styles
+/// that draw above it (satellite, cloud, train, rocket…: `bars::ART_H`):
+/// the satellite and the cloud sat on "Resume Support" without it.
+const ART_ROOM: f32 = 18.0;
+const PROG_Y: f32 = 266.0 + ART_ROOM;
 const PROG_W: f32 = 440.0;
 // A bold bar: the first thing the eye finds in the window.
 const PROG_H: f32 = 11.0;
 
-const PART_Y: f32 = 284.0;
-const HEAD_Y: f32 = 293.0;
+const PART_Y: f32 = 284.0 + ART_ROOM;
+const HEAD_Y: f32 = 293.0 + ART_ROOM;
 const HEAD_H: f32 = 15.0;
-const STRIP_Y: f32 = 315.0;
+const STRIP_Y: f32 = 315.0 + ART_ROOM;
 const STRIP_H: f32 = 9.0;
-const TBL_HDR_Y: f32 = 331.0;
+const TBL_HDR_Y: f32 = 331.0 + ART_ROOM;
 const TBL_HDR_H: f32 = 20.0;
-const TBL_Y: f32 = 351.0;
+const TBL_Y: f32 = 351.0 + ART_ROOM;
 const TBL_STEP: f32 = 22.0;
 const TBL_PAD: f32 = 4.0;
 const FOOT_PAD: f32 = 10.0;
@@ -357,9 +361,9 @@ const COL_TOT_X: f32 = IN_R - 80.0;
 /// Part rows the card grows to; beyond this the table scrolls.
 const MAX_PART_ROWS: usize = 6;
 
-/// Card height with `n` part rows — 493 at the concept's six samples.
+/// Card height with `n` part rows — 511 at the concept's six samples.
 fn card_h(n: usize) -> f32 {
-    361.0 + TBL_STEP * n as f32
+    361.0 + ART_ROOM + TBL_STEP * n as f32
 }
 
 /// The concept's tabs, plus the per-download log.
@@ -497,6 +501,22 @@ struct ProgressApp {
     finish_sel: String,
     /// Last height sent to the OS, so the window is only resized on change.
     win_h: f32,
+    /// Frames drawn since the last resize. The window is shown only once its
+    /// size has held for two frames: a window shown and then resized showed
+    /// its old picture stretched to the new size until the next frame
+    /// (about half a second: tall, narrow text, Part Info cut off).
+    since_resize: u32,
+    /// Shown on screen yet, and frames drawn in all.
+    shown: bool,
+    frames_total: u32,
+    /// When the download was seen finished, and when the Download complete
+    /// dialog was seen on screen (it takes over from this window).
+    finished_at: Option<std::time::SystemTime>,
+    dialog_seen: Option<Instant>,
+    /// When the dialog's window lock was first seen held.
+    dialog_held: Option<Instant>,
+    /// When the host first drew this window.
+    opened_at: Option<Instant>,
     /// Chevron state of the part section.
     parts_open: bool,
     /// The engine label the transfer started with, and when it was first
@@ -558,17 +578,52 @@ impl ProgressApp {
             }
         }
         self.last_poll = Instant::now();
-        if self.snap.live {
+        // Watched: this window saw the download live, or not yet finished
+        // (queued, starting). A short download opened with Download File
+        // Info could finish between two looks and never be seen live: its
+        // window then stayed open beside "Download complete".
+        if self.snap.live || self.item.as_ref().is_some_and(|d| !matches!(d.status, Status::Completed)) {
             self.saw_live = true;
         }
-        // A finished transfer: this window has done its job and closes (as
-        // IDM's does). With "Download complete" on, that dialog takes over;
-        // with it off nothing more appears (issue #27: the finished progress
-        // window read as the dialog the user had switched off). A window
-        // opened on an already finished download stays, for its Open
-        // file / Open folder actions.
+        // A finished transfer watched here: with "Download complete" on, that
+        // dialog takes over. This window stays until the dialog is on screen
+        // and closes just after (it closed first and the dialog came a
+        // moment later: an empty gap); at most 4 s if the dialog never
+        // comes. With it off this window closes and nothing more appears
+        // (issue #27). A window opened on an already finished download stays.
         let finished = !self.snap.live && matches!(self.item.as_ref().map(|d| &d.status), Some(Status::Completed));
-        self.handoff = finished && (self.saw_live || crate::model::ui_pref_bool("show_complete", true));
+        self.handoff = false;
+        if finished && self.saw_live {
+            if !crate::model::ui_pref_bool("show_complete", true) {
+                self.handoff = true;
+            } else {
+                let done_at = *self.finished_at.get_or_insert_with(std::time::SystemTime::now);
+                // On screen: it says so in its file, or it holds its window
+                // lock (its process is up) for a little while already.
+                let said = crate::complete::shown_file(self.id)
+                    .and_then(|f| std::fs::metadata(f).ok())
+                    .and_then(|m| m.modified().ok())
+                    .is_some_and(|t| t + Duration::from_secs(2) >= done_at);
+                let held = crate::model::window_held(&format!("complete_{}", self.id));
+                let held_for = if held { Some(*self.dialog_held.get_or_insert_with(Instant::now)) } else { None };
+                let dialog_up = said || held_for.is_some_and(|t| t.elapsed() >= Duration::from_millis(350));
+                if dialog_up {
+                    self.dialog_seen.get_or_insert_with(Instant::now);
+                    self.handoff = true;
+                } else {
+                    self.handoff = done_at.elapsed().is_ok_and(|e| e >= Duration::from_millis(2500));
+                }
+            }
+        }
+    }
+
+    /// Its height is final: not a live download still waiting for its parts.
+    fn parts_known(&self) -> bool {
+        !self.snap.live
+            || !self.parts_open
+            || !self.snap.parts.is_empty()
+            || self.snap.fragments.is_some()
+            || self.snap.torrent.is_some()
     }
 
     /// Close this window: the host stops showing it (which is what closes
@@ -739,6 +794,13 @@ fn new_window(id: u64, cascade: f32) -> Option<ProgressApp> {
         limit_mb: false,
         finish_sel,
         win_h: 0.0,
+        since_resize: 0,
+        shown: false,
+        frames_total: 0,
+        finished_at: None,
+        dialog_seen: None,
+        dialog_held: None,
+        opened_at: None,
         // Part Info stays the way the user left it (issue #27).
         parts_open: crate::model::ui_pref_bool("progress_parts_open", true),
         engine_seen: None,
@@ -835,7 +897,21 @@ impl eframe::App for Host {
                 ctx.request_repaint();
             }
             let vid = egui::ViewportId::from_hash_of(("progress_window", w.id));
-            let show_now = w.frames == 2;
+            // Shown once drawn, at a size that has held for two frames (see
+            // `since_resize`); at most 30 frames late if it keeps changing.
+            // A live download also waits (0.7 s at most) for its parts, so
+            // the window appears at the height it keeps instead of growing
+            // a moment later.
+            let opened = *w.opened_at.get_or_insert_with(Instant::now);
+            let settled = w.since_resize >= 2 && (w.parts_known() || opened.elapsed() >= Duration::from_millis(700));
+            let show_now = !w.shown && w.frames >= 2 && (settled || opened.elapsed() >= Duration::from_millis(1500));
+            if show_now {
+                w.shown = true;
+            }
+            w.frames_total = w.frames_total.saturating_add(1);
+            if !w.shown {
+                ctx.request_repaint();
+            }
             ctx.show_viewport_immediate(vid, vb, |wctx, _| {
                 if show_now {
                     wctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -900,8 +976,20 @@ impl ProgressApp {
         if self.last_poll.elapsed() >= Duration::from_millis(100) {
             self.refresh();
         }
+        // Finished and waiting for "Download complete": look every frame, so
+        // this window goes the moment the dialog is up (it lingered about a
+        // second: checks every 100-200 ms, then a redraw to close).
+        let waiting = self.finished_at.is_some() && !self.handoff && !self.closed;
+        if waiting {
+            self.refresh();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
         if self.handoff {
+            // Gone from the screen at once; the window itself closes with
+            // the host's next frame, asked for now.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.close_soon(ctx);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         // The app republishes progress ten times a second: the speed and
         // sizes follow it as IDM's do (the bar's glide redraws on its own).
@@ -939,6 +1027,14 @@ impl ProgressApp {
             self.win_h = want_h;
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(PG_W, want_h)));
             self.resized = true;
+            self.since_resize = 0;
+        } else {
+            self.since_resize = self.since_resize.saturating_add(1);
+        }
+        // Drawn again at once at the new size (the host otherwise waits up
+        // to 200 ms, while Windows stretches the old picture).
+        if self.since_resize < 3 {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         // Placed once (where the user last left it, else the middle). A size
         // change afterwards (part rows appearing, Part Info folded) keeps the
@@ -1092,7 +1188,7 @@ impl ProgressApp {
             let p = &self.snap.phase;
             match p.rsplit_once(" · ") {
                 Some((_, n)) if p.starts_with("Converting to MP3") => format!("MP3 {n}-{}", item.filename),
-                _ => format!("{}-{}", p.split(" · ").next().unwrap_or(p), item.filename),
+                _ => format!("{}-{}", crate::engine::phase_label(p.split(" · ").next().unwrap_or(p)), item.filename),
             }
         } else if item.total_bytes.unwrap_or(0) > 0 || frac > 0.0 {
             format!("{pct}%-{}", item.filename)
@@ -1169,7 +1265,7 @@ impl ProgressApp {
         // Every byte is in and a merge or an MP3 conversion runs: say so
         // (with its percentage) instead of a full bar saying "Downloading".
         if crate::engine::phase_is_finishing(&self.snap.phase) {
-            return Some(self.snap.phase.clone());
+            return Some(crate::engine::phase_label(&self.snap.phase));
         }
         if self.snap.downloaded > 0 {
             return None;
@@ -1252,9 +1348,12 @@ impl ProgressApp {
             pl().dm_txt,
             reg(13.0),
         );
+        // Joining video and sound (or converting): no download speed, and
+        // "Almost done" rather than "0 s left".
+        let finishing = self.snap.live && crate::engine::phase_is_finishing(&self.snap.phase);
         row(
             "Speed:",
-            if downloading && item.speed_bps > 0.0 {
+            if downloading && !finishing && item.speed_bps > 0.0 {
                 format!("{}/s", format_bytes(item.speed_bps as u64))
             } else {
                 "-".into()
@@ -1270,6 +1369,7 @@ impl ProgressApp {
             "Remaining Time:",
             match item.total_bytes {
                 _ if matches!(item.status, Status::Paused) => "Paused".into(),
+                _ if downloading && finishing => "Almost done".into(),
                 Some(t) if downloading => fmt_eta(t.saturating_sub(item.downloaded_bytes), item.speed_bps),
                 None if downloading => self.fragment_eta(item).unwrap_or_else(|| "-".into()),
                 _ => "-".into(),
@@ -1634,7 +1734,6 @@ impl ProgressApp {
     fn progress_bar(&mut self, ui: &mut egui::Ui, o: egui::Pos2, item: &DownloadItem, frac: f32) {
         let p = ui.painter().clone();
         let track = at(o, PAD_X, PROG_Y, PROG_W, PROG_H);
-        p.rect_filled(track, PROG_H / 2.0, pl().dm_line);
         // Before a single byte has arrived the bar sweeps a segment instead of
         // sitting empty: yt-dlp resolves YouTube's player challenge for several
         // seconds first, and a frozen bar is indistinguishable from a stalled
@@ -1642,6 +1741,9 @@ impl ProgressApp {
         // "no bytes yet" — not "no size" — is the signal.)
         let preparing = self.preparing();
         if preparing {
+            // The plain track only behind the sweep: every bar style draws
+            // its own (a flat bar showed behind the wavy line).
+            p.rect_filled(track, PROG_H / 2.0, pl().dm_line);
             let t = ui.input(|i| i.time) as f32;
             let span = PROG_W * 0.32;
             // ~2.5s per sweep: detectable without being a strobe at the

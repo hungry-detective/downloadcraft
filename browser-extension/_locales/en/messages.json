@@ -163,5 +163,14 @@
   },
   "popDesignHint": {
     "message": "How the video list looks. It changes at once; Now playing is the default."
+  },
+  "popSmallLook": {
+    "message": "Small button look"
+  },
+  "popSmallLookHint": {
+    "message": "Point at one to see it move. Picking one turns the small button on."
+  },
+  "barSent": {
+    "message": "Sent"
   }
 }
