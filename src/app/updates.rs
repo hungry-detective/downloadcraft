@@ -71,7 +71,11 @@ impl CraftApp {
         };
         let target = if cfg!(windows) { crate::selfupdate::portable_dir() } else { None };
         let Some(target) = target else {
-            self.update_status = "This copy cannot update itself (its folder is not writable, or it is a developer build): the update zip is downloading instead.".into();
+            self.update_status = if cfg!(windows) {
+                "This copy cannot update itself (its folder is not writable, or it is a developer build): the update zip is downloading instead.".into()
+            } else {
+                format!("Downloading {} to your downloads: open it to install the new version.", asset.name)
+            };
             self.download_update_asset();
             return;
         };

@@ -1,6 +1,6 @@
 [package]
 name = "download_craft"
-version = "0.11.24"
+version = "0.11.25"
 edition = "2021"
 description = "Download Craft — a lightweight, offline-first download manager (egui GUI + CLI)"
 license = "MIT"

@@ -257,8 +257,8 @@ impl SubsApp {
     }
 }
 
-const SW: f32 = 760.0;
-const SH: f32 = 540.0;
+const SW: f32 = 680.0;
+const SH: f32 = 480.0;
 
 impl eframe::App for SubsApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {

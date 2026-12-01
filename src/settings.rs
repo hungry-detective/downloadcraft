@@ -3768,9 +3768,17 @@ fn card(
     if card_hidden(title) {
         return;
     }
+    // Cards whose caller keeps no open state (`let mut open = true` each
+    // frame: Extension folder, Events…) remember a collapse here; a click
+    // used to flip it for one frame only.
+    let open_key = egui::Id::new(("card_open", title));
+    if let Some(v) = ui.data(|d| d.get_temp::<bool>(open_key)) {
+        *open = v;
+    }
     let jump = JUMP.with(|j| j.borrow().as_ref().map(|(c, at)| (c == title, *at))).filter(|(hit, _)| *hit).map(|(_, at)| at);
     if jump.is_some() {
         *open = true;
+        ui.data_mut(|d| d.insert_temp(open_key, true));
     }
     let indexing_now = indexing();
     if indexing_now {
@@ -3868,6 +3876,7 @@ fn card(
             );
             if resp.clicked() {
                 *open = !*open;
+                ui.data_mut(|d| d.insert_temp(open_key, *open));
             }
             if *open || indexing_now {
                 let top = ui.cursor().min.y;

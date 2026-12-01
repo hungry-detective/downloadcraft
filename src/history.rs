@@ -83,6 +83,7 @@ pub fn record(url: &str, path: &Path, size: u64) {
         // The same contents as a file downloaded earlier, under another
         // name or in another folder: say so (both are kept).
         if let Some(old) = same_contents_in(&load(), &e) {
+            crate::platform::notify_ready();
             let _ = notify_rust::Notification::new()
                 .summary("Download Craft — the same file again")
                 .body(&format!("{} has the same contents as {} ({}).", e.name, old.name, old.path))
@@ -176,8 +177,8 @@ use crate::app::pl;
 use crate::dm::*;
 use crate::shaped::ShapeText;
 
-const W: f32 = 780.0;
-const H: f32 = 580.0;
+const W: f32 = 680.0;
+const H: f32 = 480.0;
 const ROW_H: f32 = 54.0;
 
 struct HistoryApp {

@@ -390,14 +390,14 @@ impl HfApp {
     }
 }
 
-const W: f32 = 640.0;
-const H: f32 = 580.0;
+const W: f32 = 580.0;
+const H: f32 = 500.0;
 
 pub fn run(input: &str) -> eframe::Result<()> {
     let mut app = HfApp {
         input: input.trim().to_string(),
         token: crate::model::ui_pref_str("hf_token", ""),
-        show_token: false,
+        show_token: true,
         rx: None,
         busy: String::new(),
         error: String::new(),
@@ -609,7 +609,7 @@ impl HfApp {
                     }
                     dm_check(pp, egui::Rect::from_min_size(egui::pos2(r.min.x + 10.0, r.center().y - 8.0), egui::Vec2::splat(16.0)), self.on[i]);
                     let f = &self.files[i];
-                    pp.stext(egui::pos2(r.min.x + 36.0, r.center().y), egui::Align2::LEFT_CENTER, elide_left(&f.path, 66), reg(12.0), if self.on[i] { pl().dm_txt } else { pl().dm_dim });
+                    pp.stext(egui::pos2(r.min.x + 36.0, r.center().y), egui::Align2::LEFT_CENTER, elide_left(&f.path, 56), reg(12.0), if self.on[i] { pl().dm_txt } else { pl().dm_dim });
                     pp.stext(egui::pos2(r.max.x - 10.0, r.center().y), egui::Align2::RIGHT_CENTER, crate::model::format_bytes(f.size), reg(11.0), pl().dm_dim);
                 }
             });
@@ -619,7 +619,7 @@ impl HfApp {
         let fy = H - 112.0;
         if !self.files.is_empty() {
             p.stext(egui::pos2(o.x + x0, o.y + fy + 10.0), egui::Align2::LEFT_CENTER, "Save to", reg(11.0), pl().dm_dim);
-            p.stext(egui::pos2(o.x + x0 + 60.0, o.y + fy + 10.0), egui::Align2::LEFT_CENTER, elide_left(&self.folder, 64), reg(11.0), pl().dm_txt);
+            p.stext(egui::pos2(o.x + x0 + 60.0, o.y + fy + 10.0), egui::Align2::LEFT_CENTER, elide_left(&self.folder, 52), reg(11.0), pl().dm_txt);
             let ch_r = at(W - DM_X - 70.0, fy, 70.0, 22.0);
             let ch = ui.interact(ch_r, egui::Id::new("hf-folder"), egui::Sense::click());
             if ch.hovered() {
@@ -644,7 +644,7 @@ impl HfApp {
         p.stext(
             egui::pos2(tok_r.min.x, tok_r.center().y),
             egui::Align2::LEFT_CENTER,
-            if has { "Access token: set ▾" } else { "Access token (gated models) ▾" },
+            if has { "Access token: set" } else { "Access token (gated models)" },
             reg(11.0),
             if tb.hovered() { pl().dm_txt } else { pl().dm_dim },
         );
@@ -652,7 +652,8 @@ impl HfApp {
             self.show_token = !self.show_token;
         }
         if self.show_token {
-            let tr = at(x0 + 190.0, ty - 4.0, wi - 190.0, 28.0);
+            // Its middle on the label's line (the box is about 22 high).
+            let tr = at(x0 + 190.0, ty, wi - 190.0, 28.0);
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(tr));
             let r = child.add(egui::TextEdit::singleline(&mut self.token).password(true).hint_text("hf_… (saved on this PC, sent to Hugging Face only)").desired_width(tr.width()));
             if r.changed() {

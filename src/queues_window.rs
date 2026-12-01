@@ -13,8 +13,8 @@ use crate::dm::*;
 use crate::model::{DownloadItem, Status};
 use crate::shaped::ShapeText;
 
-const W: f32 = 760.0;
-const H: f32 = 540.0;
+const W: f32 = 660.0;
+const H: f32 = 450.0;
 const SIDE_W: f32 = 170.0;
 const ROW_H: f32 = 36.0;
 
@@ -318,12 +318,104 @@ impl QueuesWin {
         drop(members);
         let downloading = rows.iter().filter(|r| r.4).count();
         let waiting = rows.len() - downloading;
+        // One row of cards, all the same height, right to left: Start, then
+        // when-done (Main) or the start and stop times, then At once; the
+        // name and its state take the rest. Each card: a small label on top,
+        // its control under it.
+        const CARD_H: f32 = 54.0;
+        const GAP: f32 = 6.0;
+        let ry = 52.0;
+        let lab_y = ry + 13.0;
+        let ctl_y = ry + 24.0; // controls are 22 high: 24..46
+        let go_r = at(x0 + wi - 80.0, ry, 80.0, CARD_H);
+        let cap = |x: f32, text: &str| {
+            p.stext(egui::pos2(o.x + x, o.y + lab_y), egui::Align2::LEFT_CENTER, text, reg(9.5), pl().dm_dim);
+        };
+        let mut right = x0 + wi - 80.0 - GAP;
+        if main {
+            let cw = 132.0;
+            let cx = right - cw;
+            dm_box(&p, at(cx, ry, cw, CARD_H));
+            cap(cx + 10.0, "When all are done");
+            let cur = match self.state.finish.as_str() {
+                "shutdown" => "Shut down",
+                "sleep" => "Sleep",
+                "hibernate" => "Hibernate",
+                _ => "Do nothing",
+            };
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(at(cx + 8.0, ctl_y, cw - 16.0, 22.0)));
+            child.spacing_mut().interact_size.y = 22.0;
+            child.spacing_mut().button_padding = egui::vec2(6.0, 1.0);
+            egui::ComboBox::from_id_salt("qw-finish").width(cw - 16.0).height(200.0).selected_text(cur).show_ui(&mut child, |ui| {
+                for (k, l) in [("nothing", "Do nothing"), ("shutdown", "Shut down"), ("sleep", "Sleep"), ("hibernate", "Hibernate")] {
+                    if ui.selectable_label(self.state.finish == k, l).clicked() {
+                        send(serde_json::json!({ "action": "finish", "value": k }));
+                        self.state.finish = k.to_string();
+                    }
+                }
+            });
+            right = cx - GAP;
+        } else if let Some(q) = &q {
+            if self.times_for != q.name {
+                self.times_for = q.name.clone();
+                self.start_at = q.start_at.clone();
+                self.stop_at = q.stop_at.clone();
+            }
+            let cw = 132.0;
+            let cx = right - cw;
+            dm_box(&p, at(cx, ry, cw, CARD_H));
+            let (start_x, stop_x) = (cx + 8.0, cx + 8.0 + 55.0 + 6.0);
+            cap(start_x + 2.0, "Start at");
+            cap(stop_x + 2.0, "Stop at");
+            let a = at(start_x, ctl_y, 55.0, 22.0);
+            dm_field(ui, "qw-start", a, a.max.x - 5.0, &mut self.start_at, "HH:MM", false);
+            let b = at(stop_x, ctl_y, 55.0, 22.0);
+            dm_field(ui, "qw-stop", b, b.max.x - 5.0, &mut self.stop_at, "HH:MM", false);
+            let ok = |s: &str| s.trim().is_empty() || crate::model::parse_hhmm(s.trim()).is_some();
+            if (self.start_at != q.start_at || self.stop_at != q.stop_at) && ok(&self.start_at) && ok(&self.stop_at) {
+                send(serde_json::json!({ "action": "queue_times", "name": q.name, "start_at": self.start_at.trim(), "stop_at": self.stop_at.trim() }));
+                let (sa, so) = (self.start_at.trim().to_string(), self.stop_at.trim().to_string());
+                if let Some(m) = self.state.queues.iter_mut().find(|x| x.name == q.name) {
+                    m.start_at = sa;
+                    m.stop_at = so;
+                }
+            }
+            right = cx - GAP;
+        }
+        // At once: - n +
+        let aw = 86.0;
+        let ax = right - aw;
+        dm_box(&p, at(ax, ry, aw, CARD_H));
+        cap(ax + 10.0, "At once");
+        let mut nx = ax + 9.0;
+        for (label, d) in [("\u{2212}", -1i64), ("+", 1)] {
+            let r = at(nx, ctl_y, 22.0, 22.0);
+            let b = ui.interact(r, egui::Id::new(("qw-max", label)), egui::Sense::click());
+            btn_flat(&p, r, b.hovered(), label);
+            if b.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if b.clicked() {
+                let v = (max as i64 + d).clamp(1, 16) as usize;
+                if v != max {
+                    send(serde_json::json!({ "action": "queue_max", "name": self.sel, "value": v }));
+                    self.set_max(v);
+                }
+            }
+            if d < 0 {
+                p.stext(at(nx + 22.0, ctl_y, 24.0, 22.0).center(), egui::Align2::CENTER_CENTER, max.to_string(), semi(12.5), pl().dm_txt);
+                nx += 46.0;
+            }
+        }
+        // The name and its state, in the card that is left.
+        let tw = ax - GAP - x0;
+        dm_box(&p, at(x0, ry, tw, CARD_H));
+        let room = ((tw - 20.0) / 7.5).max(6.0) as usize;
         let title = if main { "Main queue".to_string() } else { self.sel.clone() };
-        p.stext(egui::pos2(o.x + x0, o.y + 62.0), egui::Align2::LEFT_CENTER, title, semi(15.0), pl().dm_txt);
-        let status = format!("{} · {downloading} downloading, {waiting} waiting", if running { "Running" } else { "Stopped" });
-        p.stext(egui::pos2(o.x + x0, o.y + 84.0), egui::Align2::LEFT_CENTER, status, reg(11.0), if running { DM_OK } else { pl().dm_dim });
-        // Start / Stop.
-        let go_r = at(W - DM_X - 110.0, 54.0, 110.0, 34.0);
+        p.stext(egui::pos2(o.x + x0 + 10.0, o.y + lab_y + 4.0), egui::Align2::LEFT_CENTER, elide_left(&title, room), semi(13.5), pl().dm_txt);
+        let status = if running { format!("Running \u{b7} {downloading} on, {waiting} waiting") } else { format!("Stopped \u{b7} {waiting} waiting") };
+        p.stext(egui::pos2(o.x + x0 + 10.0, o.y + ctl_y + 13.0), egui::Align2::LEFT_CENTER, elide_left(&status, ((tw - 20.0) / 5.4).max(8.0) as usize), reg(10.5), if running { DM_OK } else { pl().dm_dim });
+        // Start / Stop: a card-high button.
         let go = ui.interact(go_r, egui::Id::new("qw-go"), egui::Sense::click());
         if running {
             btn_flat(&p, go_r, go.hovered(), "Stop");
@@ -342,81 +434,8 @@ impl QueuesWin {
             self.set_running(!running);
         }
 
-        // At once: − n +, then When all are done (Main) or start/stop times.
-        let ry = 106.0;
-        p.stext(egui::pos2(o.x + x0, o.y + ry + 15.0), egui::Align2::LEFT_CENTER, "At once", reg(11.5), pl().dm_dim);
-        let mut nx = x0 + 58.0;
-        for (label, d) in [("−", -1i64), ("+", 1)] {
-            let r = at(nx, ry + 2.0, 26.0, 26.0);
-            let b = ui.interact(r, egui::Id::new(("qw-max", label)), egui::Sense::click());
-            btn_flat(&p, r, b.hovered(), label);
-            if b.clicked() {
-                let v = (max as i64 + d).clamp(1, 16) as usize;
-                if v != max {
-                    send(serde_json::json!({ "action": "queue_max", "name": self.sel, "value": v }));
-                    self.set_max(v);
-                }
-            }
-            if label == "−" {
-                p.stext(at(nx + 26.0, ry + 2.0, 30.0, 26.0).center(), egui::Align2::CENTER_CENTER, max.to_string(), semi(13.0), pl().dm_txt);
-                nx += 56.0;
-            }
-        }
-        if main {
-            p.stext(egui::pos2(o.x + x0 + 190.0, o.y + ry + 15.0), egui::Align2::LEFT_CENTER, "When all are done", reg(11.5), pl().dm_dim);
-            let cur = match self.state.finish.as_str() {
-                "shutdown" => "Shut down",
-                "sleep" => "Sleep",
-                "hibernate" => "Hibernate",
-                _ => "Do nothing",
-            };
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(at(x0 + 310.0, ry + 1.0, 150.0, 28.0)));
-            egui::ComboBox::from_id_salt("qw-finish").width(140.0).selected_text(cur).show_ui(&mut child, |ui| {
-                for (k, l) in [("nothing", "Do nothing"), ("shutdown", "Shut down"), ("sleep", "Sleep"), ("hibernate", "Hibernate")] {
-                    if ui.selectable_label(self.state.finish == k, l).clicked() {
-                        send(serde_json::json!({ "action": "finish", "value": k }));
-                        self.state.finish = k.to_string();
-                    }
-                }
-            });
-        } else if let Some(q) = &q {
-            if self.times_for != q.name {
-                self.times_for = q.name.clone();
-                self.start_at = q.start_at.clone();
-                self.stop_at = q.stop_at.clone();
-            }
-            p.stext(egui::pos2(o.x + x0 + 190.0, o.y + ry + 15.0), egui::Align2::LEFT_CENTER, "Start at", reg(11.5), pl().dm_dim);
-            let a = at(x0 + 244.0, ry, 70.0, 30.0);
-            dm_field(ui, "qw-start", a, a.max.x - 8.0, &mut self.start_at, "HH:MM", false);
-            p.stext(egui::pos2(o.x + x0 + 326.0, o.y + ry + 15.0), egui::Align2::LEFT_CENTER, "Stop at", reg(11.5), pl().dm_dim);
-            let b = at(x0 + 374.0, ry, 70.0, 30.0);
-            dm_field(ui, "qw-stop", b, b.max.x - 8.0, &mut self.stop_at, "HH:MM", false);
-            let ok = |s: &str| s.trim().is_empty() || crate::model::parse_hhmm(s.trim()).is_some();
-            if (self.start_at != q.start_at || self.stop_at != q.stop_at) && ok(&self.start_at) && ok(&self.stop_at) {
-                send(serde_json::json!({ "action": "queue_times", "name": q.name, "start_at": self.start_at.trim(), "stop_at": self.stop_at.trim() }));
-                let (sa, so) = (self.start_at.trim().to_string(), self.stop_at.trim().to_string());
-                if let Some(m) = self.state.queues.iter_mut().find(|x| x.name == q.name) {
-                    m.start_at = sa;
-                    m.stop_at = so;
-                }
-            }
-            let del_r = at(W - DM_X - 110.0, ry, 110.0, 30.0);
-            let del = ui.interact(del_r, egui::Id::new("qw-del"), egui::Sense::click());
-            if del.hovered() {
-                p.rect_filled(del_r, DM_RAD, pl().dm_hover);
-                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            p.stext(del_r.center(), egui::Align2::CENTER_CENTER, "Delete queue", reg(11.5), pl().dm_warn);
-            if del.clicked() {
-                send(serde_json::json!({ "action": "queue_delete", "name": q.name }));
-                self.state.queues.retain(|x| x.name != q.name);
-                self.sel.clear();
-                return;
-            }
-        }
-
         // ---- what is in it, in start order ----
-        let list_r = at(x0, 150.0, wi, H - 150.0 - 66.0);
+        let list_r = at(x0, 116.0, wi, H - 116.0 - 66.0);
         dm_box(&p, list_r);
         let inner = list_r.shrink2(egui::vec2(2.0, 3.0));
         if rows.is_empty() {
@@ -438,7 +457,7 @@ impl QueuesWin {
                         pp.rect_filled(r.shrink2(egui::vec2(2.0, 1.0)), 5.0, pl().dm_hover);
                     }
                     pp.stext(egui::pos2(r.min.x + 12.0, r.center().y), egui::Align2::LEFT_CENTER, format!("{}", range.start + n + 1), reg(11.0), pl().dm_dim);
-                    pp.stext(egui::pos2(r.min.x + 36.0, r.center().y), egui::Align2::LEFT_CENTER, elide_left(name, 44), reg(12.0), pl().dm_txt);
+                    pp.stext(egui::pos2(r.min.x + 36.0, r.center().y), egui::Align2::LEFT_CENTER, elide_left(name, 28), reg(12.0), pl().dm_txt);
                     pp.stext(egui::pos2(r.max.x - 196.0, r.center().y), egui::Align2::LEFT_CENTER, state.clone(), reg(11.0), if *live { DM_OK } else { pl().dm_dim });
                     pp.stext(egui::pos2(r.max.x - 70.0, r.center().y), egui::Align2::RIGHT_CENTER, size.clone(), reg(11.0), pl().dm_dim);
                     // ↑ ↓ change the start order; × takes it out of its queue.
@@ -474,8 +493,24 @@ impl QueuesWin {
 
         // ---- bottom ----
         let act_y = H - 54.0;
-        p.stext(egui::pos2(o.x + DM_X, o.y + act_y + 18.0), egui::Align2::LEFT_CENTER, "Put downloads in a queue: right-click them in the list → Move to queue.", reg(11.0), pl().dm_dim);
-        let close_r = at(W - DM_X - 100.0, act_y, 100.0, 36.0);
+        p.stext(egui::pos2(o.x + DM_X, o.y + act_y + 18.0), egui::Align2::LEFT_CENTER, if main { "Right-click downloads in the list → Move to queue." } else { "" }, reg(11.0), pl().dm_dim);
+        let close_r = at(W - DM_X - 90.0, act_y, 90.0, 34.0);
+        if !main {
+            let del_r = at(W - DM_X - 90.0 - 10.0 - 110.0, act_y, 110.0, 34.0);
+            let del = ui.interact(del_r, egui::Id::new("qw-del"), egui::Sense::click());
+            if del.hovered() {
+                p.rect_filled(del_r, DM_RAD, pl().dm_hover);
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            p.stext(del_r.center(), egui::Align2::CENTER_CENTER, "Delete queue", reg(11.5), pl().dm_warn);
+            if del.clicked() {
+                send(serde_json::json!({ "action": "queue_delete", "name": self.sel }));
+                let gone = self.sel.clone();
+                self.state.queues.retain(|x| x.name != gone);
+                self.sel.clear();
+                return;
+            }
+        }
         let x_b = ui.interact(close_r, egui::Id::new("qw-close"), egui::Sense::click());
         btn_flat(&p, close_r, x_b.hovered(), "Close");
         if x_b.hovered() {

@@ -1487,6 +1487,7 @@ fn off_ui(f: impl FnOnce() + Send + 'static) {
 }
 
 fn notify_now(title: &str, body: &str) {
+    crate::platform::notify_ready();
     let _ = notify_rust::Notification::new()
         .summary(title)
         .body(body)

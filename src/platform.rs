@@ -1013,6 +1013,20 @@ pub fn drag_files_out(files: &[PathBuf]) {
 #[cfg(not(windows))]
 pub fn drag_files_out(_files: &[PathBuf]) {}
 
+/// Call before showing a desktop notification. macOS: tells the notification
+/// library which app sends it. Without that it looks for an app named
+/// "use_default", and macOS asked the user "Where is use_default?" with a
+/// Choose Application window (#42).
+pub fn notify_ready() {
+    #[cfg(target_os = "macos")]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = notify_rust::set_application("com.downloadcraft.app");
+        });
+    }
+}
+
 /// Whether windows should keep the OS title bar instead of painting their
 /// own. The borderless window relies on DWM drawing the client area over the
 /// whole frame; stripped Windows builds (Themes service off, "Micro 10" and
@@ -1055,16 +1069,25 @@ pub fn frame_unsupported() -> bool {
 /// 7-8 px. This takes both off, so what the app draws is exactly the window.
 /// Resizing still works: the app starts it from its own edges
 /// (`BeginResize`), which needs no frame. winit puts the styles back when the
-/// window's state changes, so this keeps watching. Windows 11, and the
-/// Windows title bar setting, are left alone.
+/// window's state changes, so this keeps watching. The Windows title bar
+/// setting is left alone. Windows 11 is too, unless its window is seen
+/// below a black band (some themes and theme tools, issue #43; see
+/// `misplaced`). `DOWNLOADCRAFT_BORDERLESS_GUARD=0` turns all of it off.
 #[cfg(windows)]
 pub fn guard_borderless() {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     use std::sync::atomic::Ordering;
-    let forced = std::env::var_os("DOWNLOADCRAFT_BORDERLESS_GUARD").is_some_and(|v| v != "0");
-    if (windows_build() >= 22000 && !forced) || system_title_bar() {
+    let env = std::env::var_os("DOWNLOADCRAFT_BORDERLESS_GUARD");
+    let forced = env.as_ref().is_some_and(|v| v != "0");
+    if env.is_some_and(|v| v == "0") || system_title_bar() {
         return;
+    }
+    // Windows 11 normally hosts the borderless window cleanly, so the guard
+    // waits until the window is seen sitting below a black band (`misplaced`),
+    // or this PC was seen doing that before.
+    if windows_build() < 22000 || forced || frame_reserved_here() {
+        GUARD_ON.store(true, Ordering::SeqCst);
     }
     // These windows keep Windows' own title bar and frame: leave them whole
     // (taking their caption off left them without a title bar), but keep
@@ -1094,6 +1117,24 @@ pub fn guard_borderless() {
         if framed && style & WS_CAPTION != WS_CAPTION {
             return 1;
         }
+        if !GUARD_ON.load(Ordering::SeqCst) {
+            // Windows 11: look, at most every 2 s; act on two sightings in a row.
+            if framed || PROBE_AT.lock().map(|t| t.elapsed() < std::time::Duration::from_secs(2)).unwrap_or(true) {
+                return 1;
+            }
+            if let Ok(mut t) = PROBE_AT.lock() {
+                *t = std::time::Instant::now();
+            }
+            if !misplaced(hwnd) {
+                SEEN.store(0, Ordering::SeqCst);
+                return 1;
+            }
+            if SEEN.fetch_add(1, Ordering::SeqCst) < 1 {
+                return 1;
+            }
+            GUARD_ON.store(true, Ordering::SeqCst);
+            remember_frame_reserved();
+        }
         hook_frame_off(hwnd);
         keep_theme(hwnd);
         let frame = WS_CAPTION | WS_THICKFRAME;
@@ -1120,6 +1161,78 @@ pub fn guard_borderless() {
             std::thread::sleep(std::time::Duration::from_millis(wait));
         }
     });
+}
+
+/// The frame guard is on in this process (Windows 10 always; Windows 11
+/// once the window was seen misplaced).
+#[cfg(windows)]
+static GUARD_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(windows)]
+static PROBE_AT: std::sync::LazyLock<std::sync::Mutex<std::time::Instant>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::time::Instant::now()));
+
+/// The file that says this PC reserves a frame inside borderless windows.
+#[cfg(windows)]
+fn frame_reserved_file() -> Option<PathBuf> {
+    crate::model::config_dir().map(|d| d.join("frame_guard.txt"))
+}
+
+#[cfg(windows)]
+fn frame_reserved_here() -> bool {
+    frame_reserved_file().is_some_and(|p| p.exists())
+}
+
+#[cfg(windows)]
+fn remember_frame_reserved() {
+    if let Some(p) = frame_reserved_file() {
+        let _ = std::fs::write(p, "Windows reserved a title bar inside the borderless window (black band at the top, clicks above their buttons): its frame is taken off. Delete this file to stop that.\n");
+    }
+}
+
+/// Windows 11 with some themes and theme tools (issue #43): the window
+/// still keeps room for a title bar, so the app's picture sits one title
+/// bar lower than where clicks are read, under a black band. Seen on screen:
+/// the window's top rows are pure black while, one title bar lower, its own
+/// colours show. Only checked while the window is in front at those points
+/// (another window over it would give a wrong answer).
+#[cfg(windows)]
+unsafe fn misplaced(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
+        return false;
+    }
+    let mut r: RECT = std::mem::zeroed();
+    if GetWindowRect(hwnd, &mut r) == 0 || r.right - r.left < 300 || r.bottom - r.top < 200 || r.left < -10000 {
+        return false;
+    }
+    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+    let caption = 31 * dpi / 96;
+    let w = r.right - r.left;
+    let xs = [r.left + w * 3 / 10, r.left + w / 2, r.left + w * 7 / 10];
+    let ours = |x: i32, y: i32| {
+        let top = WindowFromPoint(POINT { x, y });
+        !top.is_null() && GetAncestor(top, GA_ROOT) == hwnd
+    };
+    if !xs.iter().all(|&x| ours(x, r.top + 3) && ours(x, r.top + caption + 8)) {
+        return false;
+    }
+    let dc = GetDC(std::ptr::null_mut());
+    if dc.is_null() {
+        return false;
+    }
+    let black = |c: u32| c != u32::MAX && (c & 0xff) <= 3 && (c >> 8 & 0xff) <= 3 && (c >> 16 & 0xff) <= 3;
+    let band = xs.iter().all(|&x| black(GetPixel(dc, x, r.top + 3)) && black(GetPixel(dc, x, r.top + caption / 2)));
+    let below = band && xs.iter().any(|&x| {
+        let c = GetPixel(dc, x, r.top + caption + 8);
+        c != u32::MAX && !black(c)
+    });
+    ReleaseDC(std::ptr::null_mut(), dc);
+    band && below
 }
 
 /// The progress host's invisible root (1x1, off the screen): out of

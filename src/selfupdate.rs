@@ -465,9 +465,27 @@ pub fn wait_for_previous(args: &[String]) {
     }
 }
 
-/// The portable Windows asset of a GitHub release JSON, with its checksum.
+/// Which Linux package this copy came from: an AppImage runs with
+/// `APPIMAGE` set; otherwise the system's package tool decides.
+fn linux_kind() -> &'static str {
+    if std::env::var_os("APPIMAGE").is_some() {
+        "appimage"
+    } else if std::path::Path::new("/usr/bin/dpkg").exists() {
+        "deb"
+    } else if std::path::Path::new("/usr/bin/rpm").exists() {
+        "rpm"
+    } else {
+        "appimage"
+    }
+}
+
+/// This system's asset of a GitHub release JSON (Windows: the portable
+/// zip; Mac: the macOS zip; Linux: the AppImage, .deb or .rpm), with its
+/// checksum.
 pub fn pick_asset(v: &serde_json::Value) -> Option<Asset> {
-    let url = crate::model::pick_windows_asset(v)?;
+    let os = std::env::consts::OS;
+    let kind = if os == "linux" { linux_kind() } else { "" };
+    let url = crate::model::pick_os_asset(v, os, kind)?;
     let a = v.get("assets")?.as_array()?.iter().find(|a| a.get("browser_download_url").and_then(|u| u.as_str()) == Some(url.as_str()))?;
     let sha256 = a
         .get("digest")

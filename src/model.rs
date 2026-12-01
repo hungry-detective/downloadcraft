@@ -2221,6 +2221,36 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     false
 }
 
+/// The release asset for this kind of system: `os` is "windows", "macos"
+/// or "linux"; on Linux `linux_kind` is the package wanted first
+/// ("appimage", "deb" or "rpm"). A Mac got the Windows zip before (#41).
+pub fn pick_os_asset(v: &serde_json::Value, os: &str, linux_kind: &str) -> Option<String> {
+    if os == "windows" {
+        return pick_windows_asset(v);
+    }
+    let assets = v.get("assets")?.as_array()?;
+    let names: Vec<(String, &str)> = assets
+        .iter()
+        .filter_map(|a| Some((a.get("name")?.as_str()?.to_ascii_lowercase(), a.get("browser_download_url")?.as_str()?)))
+        .collect();
+    let find = |f: &dyn Fn(&str) -> bool| names.iter().find(|(n, _)| f(n)).map(|(_, u)| u.to_string());
+    match os {
+        "macos" => find(&|n| (n.contains("macos") || n.contains("darwin")) && (n.ends_with(".zip") || n.ends_with(".dmg"))),
+        "linux" => {
+            let appimage = |n: &str| n.ends_with(".appimage");
+            let deb = |n: &str| n.ends_with(".deb");
+            let rpm = |n: &str| n.ends_with(".rpm");
+            let first: &dyn Fn(&str) -> bool = match linux_kind {
+                "deb" => &deb,
+                "rpm" => &rpm,
+                _ => &appimage,
+            };
+            find(first).or_else(|| find(&appimage)).or_else(|| find(&deb)).or_else(|| find(&rpm))
+        }
+        _ => None,
+    }
+}
+
 /// Pick the portable Windows asset from a GitHub `releases/latest` payload
 /// (P5): a `.zip` whose name mentions windows (+64-bit when several).
 /// Pure helper, fixture-tested below.
@@ -2836,6 +2866,24 @@ mod tests {
         let v3: serde_json::Value = serde_json::json!({"assets": []});
         assert_eq!(pick_windows_asset(&v3), None);
         assert_eq!(pick_windows_asset(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn update_asset_for_each_system() {
+        let v = serde_json::json!({ "assets": [
+            {"name": "downloadcraft-0.11.24-1.x86_64.rpm", "browser_download_url": "https://h/r.rpm"},
+            {"name": "DownloadCraft-0.11.24-macos-Universal.zip", "browser_download_url": "https://h/m.zip"},
+            {"name": "DownloadCraft-0.11.24-windows-x64-portable.zip", "browser_download_url": "https://h/w.zip"},
+            {"name": "DownloadCraft-0.11.24-x86_64.AppImage", "browser_download_url": "https://h/a.AppImage"},
+            {"name": "DownloadCraft-Chrome-0.11.41.zip", "browser_download_url": "https://h/c.zip"},
+            {"name": "downloadcraft_0.11.24_amd64.deb", "browser_download_url": "https://h/d.deb"}
+        ]});
+        assert_eq!(pick_os_asset(&v, "windows", "").as_deref(), Some("https://h/w.zip"));
+        assert_eq!(pick_os_asset(&v, "macos", "").as_deref(), Some("https://h/m.zip"));
+        assert_eq!(pick_os_asset(&v, "linux", "appimage").as_deref(), Some("https://h/a.AppImage"));
+        assert_eq!(pick_os_asset(&v, "linux", "deb").as_deref(), Some("https://h/d.deb"));
+        assert_eq!(pick_os_asset(&v, "linux", "rpm").as_deref(), Some("https://h/r.rpm"));
+        assert_eq!(pick_os_asset(&v, "freebsd", ""), None);
     }
 }
 
