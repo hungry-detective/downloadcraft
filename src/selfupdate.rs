@@ -484,7 +484,11 @@ fn linux_kind() -> &'static str {
 /// checksum.
 pub fn pick_asset(v: &serde_json::Value) -> Option<Asset> {
     let os = std::env::consts::OS;
-    let kind = if os == "linux" { linux_kind() } else { "" };
+    pick_asset_for(v, os, if os == "linux" { linux_kind() } else { "" })
+}
+
+/// [`pick_asset`] for a given system ("windows", "macos", "linux").
+pub fn pick_asset_for(v: &serde_json::Value, os: &str, kind: &str) -> Option<Asset> {
     let url = crate::model::pick_os_asset(v, os, kind)?;
     let a = v.get("assets")?.as_array()?.iter().find(|a| a.get("browser_download_url").and_then(|u| u.as_str()) == Some(url.as_str()))?;
     let sha256 = a
@@ -605,7 +609,7 @@ mod tests {
             { "name": "DownloadCraft-1.0-x86_64.AppImage", "browser_download_url": "https://x/a", "size": 1 },
             { "name": "DownloadCraft-1.0-windows-x64-portable.zip", "browser_download_url": "https://x/p.zip", "size": 42, "digest": format!("sha256:{h}") },
         ]});
-        let a = pick_asset(&v).unwrap();
+        let a = pick_asset_for(&v, "windows", "").unwrap();
         assert_eq!((a.url.as_str(), a.size, a.sha256.as_deref()), ("https://x/p.zip", 42, Some(h.as_str())));
     }
 

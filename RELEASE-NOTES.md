@@ -1,4 +1,4 @@
-# Download Craft 0.11.25
+# Download Craft 0.11.26
 
 ## What's new
 
@@ -29,19 +29,19 @@
 
 ## Install
 
-**Windows 10/11.** Run `DownloadCraft-0.11.25-windows-x64-setup.exe` (installs
+**Windows 10/11.** Run `DownloadCraft-0.11.26-windows-x64-setup.exe` (installs
 for your user, no administrator rights), or extract
-`DownloadCraft-0.11.25-windows-x64-portable.zip` and run `download_craft.exe`.
+`DownloadCraft-0.11.26-windows-x64-portable.zip` and run `download_craft.exe`.
 Already installed: About → Check again.
 
-**macOS 12+.** Unzip `DownloadCraft-0.11.25-macos-Universal.zip` and move
+**macOS 12+.** Unzip `DownloadCraft-0.11.26-macos-Universal.zip` and move
 `Download Craft.app` into Applications. This build is not notarized: right-click
 → Open the first time.
 
 **Linux (x86-64, glibc 2.28+).** Ubuntu/Debian/Mint: install
-`downloadcraft_0.11.25_amd64.deb`; Fedora: install
-`downloadcraft-0.11.25-1.x86_64.rpm`; other distributions can use
-`DownloadCraft-0.11.25-x86_64.AppImage`.
+`downloadcraft_0.11.26_amd64.deb`; Fedora: install
+`downloadcraft-0.11.26-1.x86_64.rpm`; other distributions can use
+`DownloadCraft-0.11.26-x86_64.AppImage`.
 
 **Browser extensions.** Firefox: install
 [Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
@@ -53,7 +53,7 @@ extracted folder in `chrome://extensions`. With the app running, the
 extension updates itself.
 
 **Server (NAS, home server).** `docker run -d -p 8765:8765 -p 6881:6881 -v dc-data:/data
--v /path/to/downloads:/downloads ghcr.io/hungry-detective/downloadcraft:0.11.25`, then
+-v /path/to/downloads:/downloads ghcr.io/hungry-detective/downloadcraft:0.11.26`, then
 `docker logs` for the address and pairing code. Or run `download_craft --server`.
 
 Settings and queued downloads carry over between versions. Settings → Plugins

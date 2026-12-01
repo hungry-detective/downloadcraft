@@ -5339,7 +5339,7 @@ mod web_release_tests {
         let a = super::web_release_assets(html, "o/r", "v1.2.3");
         assert_eq!(a.len(), 2);
         let v = serde_json::json!({ "assets": a });
-        let picked = crate::selfupdate::pick_asset(&v).unwrap();
+        let picked = crate::selfupdate::pick_asset_for(&v, "windows", "").unwrap();
         assert_eq!(picked.name, "App-1.2.3-windows-x64-portable.zip");
         assert_eq!(picked.url, "https://github.com/o/r/releases/download/v1.2.3/App-1.2.3-windows-x64-portable.zip");
         assert_eq!(picked.sha256.as_deref(), Some("f6d0809d84a8650d7ec87a3bd3014e4b2420c4d36daa6e748b16cfa104071f48"));
