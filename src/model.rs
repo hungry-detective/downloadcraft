@@ -82,6 +82,30 @@ pub fn fs_lock(name: &str) -> FsGuard {
     }
 }
 
+/// Lock files left by finished work: every download leaves a
+/// `job-<hash>.lock` for its destination (3,000+ piled up in a year of use),
+/// and old test runs left `audit-held-<pid>.lock`. Run once at start: a file
+/// older than a day that nobody holds is removed; a held one is kept.
+pub fn sweep_stale_locks() {
+    let Some(dir) = config_dir() else { return };
+    let Ok(rd) = std::fs::read_dir(&dir) else { return };
+    let day = std::time::Duration::from_secs(24 * 3600);
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".lock") || !(name.starts_with("job-") || name.starts_with("audit-held-")) {
+            continue;
+        }
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > day);
+        if !old {
+            continue;
+        }
+        let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(e.path()) else { continue };
+        if f.try_lock().is_ok() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// Liveness heartbeat for the main window (`main.lock` timestamp, refreshed
 /// every few seconds). Standalone dialogs use this instead of counting
 /// process names (two dialogs used to look like "main is running").
@@ -2951,6 +2975,8 @@ mod audit_lock_tests {
         assert!(!second.owned(),"a live owner's lock must never expire");
         drop(second);drop(first);
         assert!(fs_lock(&name).owned());
+        // Runs against the real data folder: leave nothing behind.
+        let _ = std::fs::remove_file(&path);
     }
 }
 

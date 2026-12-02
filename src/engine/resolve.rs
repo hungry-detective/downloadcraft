@@ -117,7 +117,7 @@ pub async fn resolve_media(
     if walled {
         shared.rate_limited.store(true, Ordering::SeqCst);
     }
-    if page_url.contains("youtube.com") || page_url.contains("youtu.be") {
+    if is_youtube_page(page_url) {
         // The app's own reader (TV client + challenge solver): every
         // quality, served whole. Skipped once it failed for this download.
         if youtube_own_reader_allowed(opts) && !shared.youtube_own_failed.load(Ordering::SeqCst) {

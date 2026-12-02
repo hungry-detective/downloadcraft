@@ -157,7 +157,20 @@ pub(crate) fn sub_saturating(a: &std::sync::atomic::AtomicU64, n: u64) {
 }
 
 pub(crate) fn is_googlevideo_url(url: &str) -> bool {
-    url.contains("googlevideo.com")
+    url.contains("googlevideo.com") || is_youtube_media_file(url)
+}
+
+/// A link to one of YouTube's file servers, not to a video's page:
+/// `*.googlevideo.com`, `*.c.youtube.com` (YouTube Studio's Download hands
+/// these out) or any `/videoplayback`. It is downloaded as the file it is;
+/// the YouTube page reader refused it ("not a YouTube video link") and
+/// that opened a problem report (#47).
+pub(crate) fn is_youtube_media_file(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else { return false };
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    host.ends_with(".googlevideo.com")
+        || host.ends_with(".c.youtube.com")
+        || ((host == "youtube.com" || host.ends_with(".youtube.com")) && u.path() == "/videoplayback")
 }
 
 /// Major Chrome version from a UA string ("... Chrome/126.0 ...") for
@@ -489,7 +502,7 @@ pub fn normalize_media_url(url: &str) -> String {
 }
 
 pub(crate) fn is_youtube_page(url: &str) -> bool {
-    url.contains("youtube.com") || url.contains("youtu.be")
+    (url.contains("youtube.com") || url.contains("youtu.be")) && !is_youtube_media_file(url)
 }
 
 /// Verify a finished file against an expected SHA-256 hex digest.
@@ -513,4 +526,26 @@ pub async fn verify_checksum(path: &PathBuf, expected_hex: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod youtube_link_tests {
+    use super::*;
+
+    #[test]
+    fn file_server_links_are_files_not_pages() {
+        for file in [
+            "https://rr3---sn-h557sn66.c.youtube.com/videoplayback?expire=1&id=o-AB",
+            "https://rr1---sn-4g5e6nsz.googlevideo.com/videoplayback?itag=22",
+            "https://www.youtube.com/videoplayback?id=1",
+        ] {
+            assert!(is_youtube_media_file(file), "{file}");
+            assert!(!is_youtube_page(file), "{file}");
+            assert!(is_googlevideo_url(file), "{file}");
+        }
+        for page in ["https://www.youtube.com/watch?v=DF1d0W8ybF4", "https://youtu.be/DF1d0W8ybF4", "https://studio.youtube.com/channel/UC/videos"] {
+            assert!(!is_youtube_media_file(page), "{page}");
+            assert!(is_youtube_page(page), "{page}");
+        }
+    }
 }

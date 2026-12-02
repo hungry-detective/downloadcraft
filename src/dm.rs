@@ -64,8 +64,30 @@ pub fn semi(size: f32) -> egui::FontId {
 
 // ================= primitives =================
 
+thread_local! {
+    static GLASS: std::cell::Cell<Option<(egui::Color32, egui::Color32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// While set, the boxes `dm_box` and `icon_btn_box` draw become glass (this
+/// fill and edge, rounder) over a picture: Download File Info with a picture
+/// look. Set back to `None` after.
+pub fn set_glass(g: Option<(egui::Color32, egui::Color32)>) {
+    GLASS.with(|c| c.set(g));
+}
+
+fn glass_now() -> Option<(egui::Color32, egui::Color32)> {
+    GLASS.with(|c| c.get())
+}
+
+/// The corner radius of glass boxes.
+pub const GLASS_RAD: f32 = 9.0;
+
 /// Design box: #1e293b fill, 1px #334155 border, 6px radius.
 pub fn dm_box(p: &egui::Painter, r: egui::Rect) {
+    if let Some((fill, edge)) = glass_now() {
+        p.rect(r, GLASS_RAD, fill, egui::Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
+        return;
+    }
     p.rect(
         r,
         DM_RAD,
@@ -450,6 +472,14 @@ pub fn icon_btn_box(
     w: f32,
     color: egui::Color32,
 ) {
+    if let Some((fill, edge)) = glass_now() {
+        p.rect(rect, GLASS_RAD, fill, egui::Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
+        if hovered {
+            p.rect_filled(rect, GLASS_RAD, pl().dm_hover2.gamma_multiply(0.7));
+        }
+        dm_icon(p, egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(size)), icon, color, w);
+        return;
+    }
     p.rect(
         rect,
         DM_RAD,
@@ -698,7 +728,14 @@ pub fn title_button_rects(right: f32, cy: f32, n: usize) -> Vec<egui::Rect> {
 pub fn draw_title_button(p: &egui::Painter, r: egui::Rect, btn: WinBtn, hovered: bool) {
     let close = btn == WinBtn::Close;
     if hovered {
-        p.rect_filled(r, 4.0, if close { pl().error } else { pl().surface_lt });
+        // Over a picture (glass set) the theme's grey hardly shows on a
+        // night sky: a glass highlight instead.
+        let fill = match glass_now() {
+            _ if close => pl().error,
+            Some((_, edge)) => edge.gamma_multiply(1.6),
+            None => pl().surface_lt,
+        };
+        p.rect_filled(r, 4.0, fill);
     }
     let icon = match btn {
         WinBtn::Minimize => DmIcon::Minimize,

@@ -453,7 +453,19 @@ async fn read_facebook(url: &str, want: u32, cookie: &str) -> Result<Found> {
     let scope = id
         .as_deref()
         .and_then(|id| html.find(&format!("\"videoId\":\"{id}\"")).or_else(|| html.find(&format!("\"video_id\":\"{id}\""))))
-        .map(|at| &html[at.saturating_sub(60_000)..(at + 60_000).min(html.len())])
+        // On character edges: a Bangla (any non-Latin) page cut mid-letter
+        // panicked the whole download (as YouTube's title did once).
+        .map(|at| {
+            let mut a = at.saturating_sub(60_000);
+            while !html.is_char_boundary(a) {
+                a -= 1;
+            }
+            let mut b = (at + 60_000).min(html.len());
+            while !html.is_char_boundary(b) {
+                b += 1;
+            }
+            &html[a..b]
+        })
         .unwrap_or(&html);
     let title = html
         .find("<title>")

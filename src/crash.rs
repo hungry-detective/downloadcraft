@@ -334,6 +334,9 @@ pub fn reader_failed(site: &str, error: &str) {
         "sign", "log in", "login", "private", "removed", "age", "live", "cancelled", "members", "premiere",
         "not available", "unavailable", "does not show", "no video", "has no", "copyright", "region", "country",
         "network", "timed out", "dns", "connect", "proxy", "drm",
+        // Not a page the reader reads at all (a file server's link): the
+        // file downloads anyway, nothing changed at the site (#47).
+        "not a youtube video link", "not a video link",
     ];
     if EXPECTED.iter().any(|w| low.contains(w)) {
         return;

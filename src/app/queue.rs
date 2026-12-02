@@ -476,7 +476,29 @@ impl CraftApp {
             if let Some(dir) = new.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            if matches!(status, Status::Completed) {
+            // Another drive: a "move" is a copy of the whole file (a partial
+            // is reserved at full size), which took this window 20 s for a
+            // 2 GB file (#46). It happens on its own thread; the row waits
+            // Paused and is asked to start once the data is in place.
+            let far = !same_drive(&old, &new);
+            if far {
+                let completed = matches!(status, Status::Completed);
+                let (from, to) = (old.clone(), new.clone());
+                let go = running && start;
+                std::thread::spawn(move || {
+                    if completed {
+                        if std::fs::rename(&from, &to).is_err() && std::fs::copy(&from, &to).is_ok() {
+                            let _ = std::fs::remove_file(&from);
+                        }
+                    } else {
+                        crate::engine::move_partial(&from, &to);
+                    }
+                    if go {
+                        crate::confirm::request_start(&[id]);
+                    }
+                });
+                self.push_log(format!("Moving what was already downloaded to {} (another drive); it continues there.", moved.save_dir));
+            } else if matches!(status, Status::Completed) {
                 let _ = std::fs::rename(&old, &new);
             } else {
                 crate::engine::move_partial(&old, &new);
@@ -485,11 +507,15 @@ impl CraftApp {
                 d.filename = moved.filename.clone();
                 d.save_dir = moved.save_dir.clone();
                 if running {
-                    d.status = Status::Queued;
+                    d.status = if far { Status::Paused } else { Status::Queued };
                 }
             }
-            if running && start {
+            if running && start && !far {
                 self.start(id);
+            }
+            if far {
+                self.save_queue();
+                return;
             }
         } else if running && self.progress_windows && start {
             // The common case: nothing changes but that it is shown.
@@ -1223,5 +1249,36 @@ impl CraftApp {
     pub(crate) fn stop_queue(&mut self) {
         self.queue_running = false;
         self.push_log("Queue stopped (active downloads finish).");
+    }
+}
+
+/// Both paths are on one drive (a rename is instant there; across drives
+/// it is a copy). Windows compares drive letters / shares, elsewhere the
+/// file system's device ids of the nearest existing folders.
+fn same_drive(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        let root = |p: &std::path::Path| match p.components().next() {
+            Some(std::path::Component::Prefix(x)) => Some(x.as_os_str().to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        };
+        root(a) == root(b)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let dev = |p: &std::path::Path| p.ancestors().find_map(|x| std::fs::metadata(x).ok()).map(|m| m.dev());
+        dev(a) == dev(b)
+    }
+}
+
+#[cfg(test)]
+mod drive_tests {
+    #[test]
+    #[cfg(windows)]
+    fn drives_are_told_apart() {
+        use std::path::Path;
+        assert!(super::same_drive(Path::new(r"C:\Users\a\x.bin"), Path::new(r"c:\Downloads\x.bin")));
+        assert!(!super::same_drive(Path::new(r"C:\Users\a\x.bin"), Path::new(r"D:\Downloads\x.bin")));
     }
 }

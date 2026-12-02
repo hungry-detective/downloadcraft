@@ -95,8 +95,10 @@ impl CompleteApp {
 
         // The picture is the window; it keeps moving (60 frames a second at
         // most, see `frame_cap`).
-        crate::complete_scene::paint(&p, win, &self.scene, ui.input(|i| i.time) as f32);
-        p.rect_stroke(win, 0.0, egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(26)), egui::StrokeKind::Inside);
+        let dark = ui.visuals().dark_mode;
+        let kind = crate::complete_scene::kind_of(&item.filename);
+        crate::complete_scene::paint(&p, win, &self.scene, ui.input(|i| i.time) as f32, dark, kind);
+        p.rect_stroke(win, 0.0, egui::Stroke::new(1.0_f32, crate::complete_scene::glass(dark).1), egui::StrokeKind::Inside);
         ctx.request_repaint_after(Duration::from_millis(16));
         self.title_bar(&ctx, ui, &p, o);
 
@@ -144,41 +146,41 @@ impl CompleteApp {
             close_soon(&ctx);
         }
 
-        // ---- the file: name, then size and resolution (a soft shadow keeps
-        // them readable on any part of the picture) ----
-        let text_w = btn.min.x - 12.0 - (o.x + PAD_X);
-        let name = elide_mid(&p, &item.filename, semi(13.0), text_w);
+        // ---- the file, on a glass pill as tall as the button: its kind's
+        // icon, the name, then size and resolution ----
         let meta = if item.resolution.is_empty() {
             format_bytes(item.downloaded_bytes)
         } else {
             format!("{} \u{b7} {}", format_bytes(item.downloaded_bytes), item.resolution)
         };
-        let shadow = egui::Color32::from_black_alpha(150);
-        let ny = o.y + ROW_Y + 9.0;
-        crate::shaped::draw(&p, egui::pos2(o.x + PAD_X + 1.0, ny + 1.0), egui::Align2::LEFT_CENTER, &name, semi(13.0), shadow);
-        crate::shaped::draw(&p, egui::pos2(o.x + PAD_X, ny), egui::Align2::LEFT_CENTER, &name, semi(13.0), egui::Color32::WHITE);
-        let my = o.y + ROW_Y + 26.0;
-        p.stext(egui::pos2(o.x + PAD_X + 1.0, my + 1.0), egui::Align2::LEFT_CENTER, meta.clone(), reg(11.0), shadow);
-        p.stext(egui::pos2(o.x + PAD_X, my), egui::Align2::LEFT_CENTER, meta, reg(11.0), egui::Color32::from_white_alpha(205));
+        let pill = egui::Rect::from_min_max(egui::pos2(o.x + PAD_X, btn.min.y), egui::pos2(btn.min.x - 8.0, btn.max.y));
+        name_pill(&p, pill, &item.filename, &meta, kind, dark, 1.0);
     }
 
     /// The title bar, on the picture: mark, title, minimise and close, and
     /// the strip that drags the window.
     fn title_bar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: &egui::Painter, o: egui::Pos2) {
-        let white = egui::Color32::WHITE;
+        let dark = ui.visuals().dark_mode;
+        let ink = scene_ink(dark);
         let c = egui::pos2(o.x + MARK_X + MARK_S / 2.0, o.y + HDR_CY);
-        p.circle_stroke(c, 5.5, egui::Stroke::new(1.3_f32, white));
-        dm_icon(p, egui::Rect::from_center_size(c, egui::Vec2::splat(8.0)), DmIcon::Check, white, 1.6);
+        p.circle_stroke(c, 5.5, egui::Stroke::new(1.3_f32, ink));
+        dm_icon(p, egui::Rect::from_center_size(c, egui::Vec2::splat(8.0)), DmIcon::Check, ink, 1.6);
         let title = crate::i18n::t("Download complete").to_string();
-        p.stext(egui::pos2(o.x + TITLE_X + 1.0, o.y + HDR_CY + 1.0), egui::Align2::LEFT_CENTER, title.clone(), semi(13.0), egui::Color32::from_black_alpha(140));
-        p.stext(egui::pos2(o.x + TITLE_X, o.y + HDR_CY), egui::Align2::LEFT_CENTER, title, semi(13.0), white);
+        if dark {
+            p.stext(egui::pos2(o.x + TITLE_X + 1.0, o.y + HDR_CY + 1.0), egui::Align2::LEFT_CENTER, title.clone(), semi(13.0), egui::Color32::from_black_alpha(140));
+        }
+        p.stext(egui::pos2(o.x + TITLE_X, o.y + HDR_CY), egui::Align2::LEFT_CENTER, title, semi(13.0), ink);
         if ui
             .interact(at(o, 0.0, 0.0, CW - 90.0, HDR_H), egui::Id::new("cw-header"), egui::Sense::click_and_drag())
             .drag_started()
         {
             crate::platform::start_drag(ctx);
         }
-        match title_buttons(ui, o.x + CW - 4.0, o.y + HDR_CY, &[WinBtn::Minimize, WinBtn::Close], "complete") {
+        // Glass hover over the picture (the theme's grey hardly shows on it).
+        crate::dm::set_glass(Some(crate::complete_scene::glass(ui.visuals().dark_mode)));
+        let hit = title_buttons(ui, o.x + CW - 4.0, o.y + HDR_CY, &[WinBtn::Minimize, WinBtn::Close], "complete");
+        crate::dm::set_glass(None);
+        match hit {
             Some(WinBtn::Minimize) => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
             Some(WinBtn::Close) => close_soon(ctx),
             _ => {}
@@ -482,23 +484,55 @@ pub fn preview(p: &egui::Painter, r: egui::Rect, look: &str, t: f32) {
         p.stext(pt(C_CHK_LBL_X, C_CHK_Y + 7.0), egui::Align2::LEFT_CENTER, crate::i18n::t(C_CHK_TXT).to_string(), reg(10.0 * k), pl().cg_dim);
         return;
     }
+    let dark = p.ctx().style().visuals.dark_mode;
+    let ink = scene_ink(dark);
+    let name = "Tera Mera Rishta - Diya Jahan [1080p].mp4";
+    let kind = crate::complete_scene::kind_of(name);
     let clip = p.with_clip_rect(r.intersect(p.clip_rect()));
-    crate::complete_scene::paint(&clip, r, look, t);
-    p.circle_stroke(pt(MARK_X + 7.0, HDR_CY), 5.5 * k, egui::Stroke::new(1.0_f32, white));
-    p.stext(pt(TITLE_X, HDR_CY), egui::Align2::LEFT_CENTER, crate::i18n::t("Download complete").to_string(), semi(13.0 * k), white);
+    crate::complete_scene::paint(&clip, r, look, t, dark, kind);
+    p.circle_stroke(pt(MARK_X + 7.0, HDR_CY), 5.5 * k, egui::Stroke::new(1.0_f32, ink));
+    p.stext(pt(TITLE_X, HDR_CY), egui::Align2::LEFT_CENTER, crate::i18n::t("Download complete").to_string(), semi(13.0 * k), ink);
     let x = pt(CW - 30.0, HDR_CY);
     let d = 3.5 * k;
-    p.line_segment([x + egui::vec2(-d, -d), x + egui::vec2(d, d)], egui::Stroke::new(1.0_f32, white));
-    p.line_segment([x + egui::vec2(-d, d), x + egui::vec2(d, -d)], egui::Stroke::new(1.0_f32, white));
+    p.line_segment([x + egui::vec2(-d, -d), x + egui::vec2(d, d)], egui::Stroke::new(1.0_f32, ink));
+    p.line_segment([x + egui::vec2(-d, d), x + egui::vec2(d, -d)], egui::Stroke::new(1.0_f32, ink));
     let btn = at(CW - PAD_X - 112.0, ROW_Y, 112.0, ROW_H);
     p.rect_filled(btn, ROW_H / 2.0 * k, OPEN_BG);
     let half = (ROW_H / 2.0 * k) as u8;
     p.rect_filled(egui::Rect::from_min_max(egui::pos2(btn.max.x - 36.0 * k, btn.min.y), btn.max), egui::CornerRadius { nw: 0, sw: 0, ne: half, se: half }, FOLDER_BG);
     p.stext(egui::pos2(btn.min.x + 18.0 * k, btn.center().y), egui::Align2::LEFT_CENTER, format!("\u{25b6} {}", crate::i18n::t("Open")), semi(12.5 * k), white);
     dm_icon(p, egui::Rect::from_center_size(egui::pos2(btn.max.x - 18.0 * k, btn.center().y), egui::Vec2::splat(15.0 * k)), DmIcon::Folder, white, 1.2);
-    p.stext(pt(PAD_X, ROW_Y + 9.0), egui::Align2::LEFT_CENTER, "Tera Mera Rishta - Diya Jahan [1080p].mp4".to_string(), semi(13.0 * k), white);
-    p.stext(pt(PAD_X, ROW_Y + 26.0), egui::Align2::LEFT_CENTER, "15.49 MB \u{b7} 1920\u{d7}1080".to_string(), reg(11.0 * k), egui::Color32::from_white_alpha(205));
-    p.rect_stroke(r, 0.0, egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(26)), egui::StrokeKind::Inside);
+    let pill = egui::Rect::from_min_max(pt(PAD_X, ROW_Y), egui::pos2(btn.min.x - 8.0 * k, btn.max.y));
+    name_pill(p, pill, name, "15.49 MB \u{b7} 1920\u{d7}1080", kind, dark, k);
+    p.rect_stroke(r, 0.0, egui::Stroke::new(1.0_f32, crate::complete_scene::glass(dark).1), egui::StrokeKind::Inside);
+}
+
+/// Text on the pictures: white by night, deep slate by day.
+fn scene_ink(dark: bool) -> egui::Color32 {
+    if dark { egui::Color32::WHITE } else { egui::Color32::from_rgb(15, 23, 42) }
+}
+
+/// The finished file on a glass pill (`r`, as tall as the Open button): its
+/// kind's icon in a coloured circle, the name, and below it `meta`. `k`
+/// scales the text (Settings' small tiles).
+fn name_pill(p: &egui::Painter, r: egui::Rect, name: &str, meta: &str, kind: crate::complete_scene::Kind, dark: bool, k: f32) {
+    let (fill, edge) = crate::complete_scene::glass(dark);
+    let rad = r.height() / 2.0;
+    p.rect_filled(r, rad, fill);
+    p.rect_stroke(r, rad, egui::Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
+    let d = r.height() - 10.0 * k;
+    let c = egui::pos2(r.min.x + 5.0 * k + d / 2.0, r.center().y);
+    crate::complete_scene::paint_badge(p, c, d, kind);
+    let x = c.x + d / 2.0 + 8.0 * k;
+    let w = (r.max.x - rad * 0.6 - x).max(10.0);
+    let (ink, dim) = if dark {
+        (egui::Color32::WHITE, egui::Color32::from_white_alpha(185))
+    } else {
+        (egui::Color32::from_rgb(15, 23, 42), egui::Color32::from_rgb(71, 85, 105))
+    };
+    let name = elide_mid(p, name, semi(12.0 * k), w);
+    crate::shaped::draw(p, egui::pos2(x, r.center().y - 6.5 * k), egui::Align2::LEFT_CENTER, &name, semi(12.0 * k), ink);
+    p.stext(egui::pos2(x, r.center().y + 8.0 * k), egui::Align2::LEFT_CENTER, meta.to_string(), reg(10.0 * k), dim);
 }
 
 fn dlg_btn_scaled(p: &egui::Painter, r: egui::Rect, label: &str, k: f32) {

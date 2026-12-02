@@ -353,6 +353,12 @@ struct ConfirmApp {
     /// Where the window opens: where the user last left it (issue #27).
     spot: crate::model::WindowSpot,
     show_adv: bool,
+    /// The look picked in Settings → Complete window: "classic" keeps this
+    /// window plain; a picture fills it (`complete_scene::paint_start`).
+    look: String,
+    /// The folder bar is a text box (typing or pasting a path): frames since
+    /// it was clicked, 0 while it shows the path's parts.
+    path_edit: u8,
     done: bool,
     /// Download was pressed while the app was closed: it was started at this
     /// moment and the download is handed over once it is live (issue #7).
@@ -390,6 +396,14 @@ const CATEGORIES: &[&str] = &[
 /// Advanced (gear) panel height: category + description, referer + cookie,
 /// connections, remember-path. The concept draws this collapsed.
 const PANEL_H: f32 = 178.0;
+/// The picture look's rows (the same window size as the classic one: the
+/// sky and the waiting file above, the form on glass below): boxes 28 high,
+/// buttons 32.
+const PIC_ROW1: f32 = 106.0;
+const PIC_ROW2: f32 = 140.0;
+const PIC_ROW3: f32 = 174.0;
+const PIC_ACT: f32 = 211.0;
+const PIC_BOX_H: f32 = 28.0;
 /// Height of one dim note line inside the panel.
 const NOTE_H: f32 = 12.0;
 
@@ -480,6 +494,193 @@ fn options_menu(
         *open = false;
     }
     picked
+}
+
+/// The save folder as Explorer shows it, "This PC › Software (D:) › Office
+/// Tools": each part goes to that folder; a click on the free space after
+/// the parts (or on "This PC") turns the bar into a text box with the path
+/// selected, to type or paste one (`D:\Office Tools`). Enter or a click
+/// elsewhere shows the parts again. `text_r`: where the bar's buttons start.
+fn path_bar(ui: &mut egui::Ui, rect: egui::Rect, text_r: f32, base: &mut String, edit: &mut u8) {
+    let id = egui::Id::new("popup_dir");
+    if *edit > 0 || base.trim().is_empty() {
+        dm_field(ui, "popup_dir", rect, text_r, base, "Save folder", false);
+        if *edit > 0 {
+            if *edit <= 2 {
+                ui.memory_mut(|m| m.request_focus(id));
+                if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
+                    let n = base.chars().count();
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+                    st.store(ui.ctx(), id);
+                }
+                *edit += 1;
+                ui.ctx().request_repaint();
+            } else if !ui.memory(|m| m.has_focus(id)) {
+                *edit = 0;
+            }
+        }
+        return;
+    }
+    let p = ui.painter().clone();
+    dm_box(&p, rect);
+    let inner = egui::Rect::from_min_max(egui::pos2(rect.min.x + 6.0, rect.min.y), egui::pos2(text_r, rect.max.y));
+    let free = ui.interact(inner, egui::Id::new("popup-dir-free"), egui::Sense::click());
+    if free.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+    }
+    let mut go_edit = free.clicked();
+    let font = reg(11.0);
+    let parts = path_parts(base);
+    let sep_w = 14.0;
+    let pad = 5.0;
+    let widths: Vec<f32> = parts.iter().map(|(l, _)| crate::shaped::width(&p, l, &font) + 2.0 * pad).collect();
+    // Too long: leave out parts from the front, "…" in their place.
+    let avail = inner.width() - 4.0;
+    let mut first = 0;
+    // "This PC" goes first, quietly (as in Explorer); past it, "…" stands
+    // for what was left out.
+    let total = |from: usize| -> f32 {
+        let lead = if from > 1 { 18.0 + sep_w } else { 0.0 };
+        lead + widths[from..].iter().sum::<f32>() + sep_w * (parts.len() - from).saturating_sub(1) as f32
+    };
+    while first + 1 < parts.len() && total(first) > avail {
+        first += 1;
+    }
+    let h = rect.height() - 10.0;
+    let mut x = inner.min.x;
+    let cy = rect.center().y;
+    let sep = |x: f32| {
+        let m = egui::pos2(x + sep_w / 2.0 + 1.5, cy);
+        let st = egui::Stroke::new(1.3_f32, pl().dm_dim);
+        p.line_segment([m + egui::vec2(-3.0, -3.5), m], st);
+        p.line_segment([m + egui::vec2(-3.0, 3.5), m], st);
+    };
+    if first > 1 {
+        let r = egui::Rect::from_min_size(egui::pos2(x, cy - h / 2.0), egui::vec2(18.0, h));
+        let b = ui.interact(r, egui::Id::new("popup-dir-more"), egui::Sense::click()).on_hover_text(base.clone());
+        if b.hovered() {
+            p.rect_filled(r, 4.0, pl().dm_hover2);
+        }
+        p.stext(r.center(), egui::Align2::CENTER_CENTER, "\u{2026}".to_string(), font.clone(), pl().dm_dim);
+        go_edit |= b.clicked();
+        x = r.max.x;
+        sep(x);
+        x += sep_w;
+    }
+    let last = parts.len().saturating_sub(1);
+    for (i, (label, target)) in parts.iter().enumerate().skip(first) {
+        let w = widths[i].min(inner.max.x - x).max(0.0);
+        if w < 12.0 {
+            break;
+        }
+        let r = egui::Rect::from_min_size(egui::pos2(x, cy - h / 2.0), egui::vec2(w, h));
+        let b = ui.interact(r, egui::Id::new(("popup-dir-part", i)), egui::Sense::click());
+        if b.hovered() {
+            p.rect_filled(r, 4.0, pl().dm_hover2);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let shown = if w < widths[i] { elide_mid(&p, label, font.clone(), w - 2.0 * pad) } else { label.clone() };
+        crate::shaped::draw(&p, egui::pos2(r.min.x + pad, cy), egui::Align2::LEFT_CENTER, &shown, font.clone(), pl().dm_txt);
+        if b.clicked() {
+            if target.is_empty() {
+                go_edit = true;
+            } else {
+                *base = target.clone();
+            }
+        }
+        x = r.max.x;
+        if i < last {
+            sep(x);
+            x += sep_w;
+        }
+    }
+    if go_edit {
+        *edit = 1;
+        ui.ctx().request_repaint();
+    }
+}
+
+/// A folder's parts for the path bar: (label, the folder it goes to). The
+/// first, "This PC" (or "Computer"), has no folder: it opens typing.
+fn path_parts(path: &str) -> Vec<(String, String)> {
+    let path = path.trim();
+    let mut out = Vec::new();
+    #[cfg(windows)]
+    {
+        out.push(("This PC".to_string(), String::new()));
+        let unc = path.starts_with("\\\\") || path.starts_with("//");
+        let comps: Vec<&str> = path.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+        let mut acc;
+        let rest: &[&str];
+        if unc && comps.len() >= 2 {
+            acc = format!("\\\\{}\\{}", comps[0], comps[1]);
+            out.push((format!("{} (\\\\{})", comps[1], comps[0]), acc.clone()));
+            rest = &comps[2..];
+        } else if let Some(d) = comps.first().filter(|d| d.len() == 2 && d.ends_with(':')) {
+            acc = format!("{}\\", d.to_ascii_uppercase());
+            out.push((drive_label(&acc), acc.clone()));
+            rest = &comps[1..];
+        } else {
+            acc = String::new();
+            rest = &comps[..];
+        }
+        for c in rest {
+            if !acc.is_empty() && !acc.ends_with('\\') {
+                acc.push('\\');
+            }
+            acc.push_str(c);
+            out.push((c.to_string(), acc.clone()));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        out.push(("Computer".to_string(), String::new()));
+        out.push(("/".to_string(), "/".to_string()));
+        let mut acc = String::new();
+        for c in path.split('/').filter(|s| !s.is_empty()) {
+            acc.push('/');
+            acc.push_str(c);
+            out.push((c.to_string(), acc.clone()));
+        }
+    }
+    out
+}
+
+/// "Software (D:)" for `D:\`, as Explorer names a drive ("Local Disk (C:)"
+/// without a label). Asked once per drive.
+#[cfg(windows)]
+fn drive_label(root: &str) -> String {
+    use std::collections::HashMap;
+    thread_local! {
+        static SEEN: std::cell::RefCell<HashMap<String, String>> = std::cell::RefCell::new(HashMap::new());
+    }
+    if let Some(l) = SEEN.with(|m| m.borrow().get(root).cloned()) {
+        return l;
+    }
+    let letter = root.trim_end_matches('\\');
+    let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut name = [0u16; 261];
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW(
+            wide.as_ptr(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0;
+    let label = if ok {
+        let n = name.iter().position(|&c| c == 0).unwrap_or(0);
+        String::from_utf16_lossy(&name[..n])
+    } else {
+        String::new()
+    };
+    let shown = if label.trim().is_empty() { format!("Local Disk ({letter})") } else { format!("{} ({letter})", label.trim()) };
+    SEEN.with(|m| m.borrow_mut().insert(root.to_string(), shown.clone()));
+    shown
 }
 
 /// Concept dropdown: field box, current value, trailing caret, option list.
@@ -1315,6 +1516,8 @@ pub fn run() -> eframe::Result<()> {
         rt: Some(rt.clone()),
         spot: crate::model::WindowSpot::new("pos_file_info"),
         show_adv: false,
+        look: crate::complete_scene::current(),
+        path_edit: 0,
         done: false,
         waiting_app: None,
         app_warming: None,
@@ -1592,13 +1795,38 @@ impl eframe::App for ConfirmApp {
             let at = |x: f32, y: f32, w: f32, h: f32| {
                 egui::Rect::from_min_size(egui::pos2(o.x + x, o.y + y), egui::vec2(w, h))
             };
-            p.rect(
-                card,
-                8.0,
-                pl().dm_card,
-                egui::Stroke::new(1.0_f32, pl().dm_line),
-                egui::StrokeKind::Inside,
-            );
+            let pic = self.look != "classic";
+            let dark = ui.visuals().dark_mode;
+            let (row1, row2, row3, act0, bh, btn_h) = if pic {
+                (PIC_ROW1, PIC_ROW2, PIC_ROW3, PIC_ACT, PIC_BOX_H, 32.0)
+            } else {
+                (DM_ROW1, DM_ROW2, DM_ROW3, DM_ACT, DM_BOX_H, 36.0)
+            };
+            // The small buttons inside a box, and their inset.
+            let ib = if pic { 22.0 } else { 28.0 };
+            let inset = (bh - ib) / 2.0;
+            if pic {
+                // The picture is the window: the sky, the horizon and the file
+                // waiting for Download; the form sits on frosted glass.
+                let whole = egui::Rect::from_min_max(o, card.max);
+                let t = ui.input(|i| i.time) as f32;
+                crate::complete_scene::paint_start(&p, whole, &self.look, t, dark, crate::complete_scene::kind_of(&self.filename));
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                let (gf, ge) = crate::complete_scene::glass(dark);
+                let frost = egui::Rect::from_min_max(egui::pos2(o.x + DM_X - 8.0, o.y + row1 - 9.0), egui::pos2(o.x + DM_W - DM_X + 8.0, card.max.y - 6.0));
+                p.rect(frost, 16.0, gf.gamma_multiply(0.45), egui::Stroke::new(1.0_f32, ge), egui::StrokeKind::Inside);
+                p.rect_stroke(card, 0.0, egui::Stroke::new(1.0_f32, ge), egui::StrokeKind::Inside);
+                crate::dm::set_glass(Some((gf, ge)));
+            } else {
+                crate::dm::set_glass(None);
+                p.rect(
+                    card,
+                    8.0,
+                    pl().dm_card,
+                    egui::Stroke::new(1.0_f32, pl().dm_line),
+                    egui::StrokeKind::Inside,
+                );
+            }
             // ---- header: mark + title + window controls (drag to move) ----
             dm_mark(&p, at(15.0, 11.0, 18.0, 18.0));
             p.stext(
@@ -1608,13 +1836,15 @@ impl eframe::App for ConfirmApp {
                 semi(13.0),
                 pl().dm_txt,
             );
-            p.line_segment(
-                [
-                    egui::pos2(o.x + 1.0, o.y + 39.5),
-                    egui::pos2(o.x + DM_W - 1.0, o.y + 39.5),
-                ],
-                egui::Stroke::new(1.0_f32, pl().dm_line),
-            );
+            if !pic {
+                p.line_segment(
+                    [
+                        egui::pos2(o.x + 1.0, o.y + 39.5),
+                        egui::pos2(o.x + DM_W - 1.0, o.y + 39.5),
+                    ],
+                    egui::Stroke::new(1.0_f32, pl().dm_line),
+                );
+            }
             if ui
                 .interact(
                     at(0.0, 0.0, DM_W - 100.0, 39.0),
@@ -1631,10 +1861,10 @@ impl eframe::App for ConfirmApp {
                 _ => {}
             }
             // ---- row 1: URL + clipboard (copies the captured link) ----
-            let url_box = at(DM_X, DM_ROW1, DM_W_IN, DM_BOX_H);
+            let url_box = at(DM_X, row1, DM_W_IN, bh);
             let clip_btn = egui::Rect::from_min_size(
-                egui::pos2(url_box.max.x - 33.0, url_box.min.y + 5.0),
-                egui::Vec2::splat(28.0),
+                egui::pos2(url_box.max.x - ib - 5.0, url_box.min.y + inset),
+                egui::Vec2::splat(ib),
             );
             dm_field(
                 ui,
@@ -1656,24 +1886,16 @@ impl eframe::App for ConfirmApp {
                 }
             }
             // ---- row 2: save folder | size chip ----
-            let path_box = at(DM_X, DM_ROW2, DM_PATH_W, DM_BOX_H);
+            let path_box = at(DM_X, row2, DM_PATH_W, bh);
             let caret_btn = egui::Rect::from_min_size(
-                egui::pos2(path_box.max.x - 32.0, path_box.min.y + 5.0),
-                egui::Vec2::splat(28.0),
+                egui::pos2(path_box.max.x - ib - 4.0, path_box.min.y + inset),
+                egui::Vec2::splat(ib),
             );
             let folder_btn = egui::Rect::from_min_size(
-                egui::pos2(caret_btn.min.x - 30.0, caret_btn.min.y),
-                egui::Vec2::splat(28.0),
+                egui::pos2(caret_btn.min.x - ib - 2.0, caret_btn.min.y),
+                egui::Vec2::splat(ib),
             );
-            dm_field(
-                ui,
-                "popup_dir",
-                path_box,
-                folder_btn.min.x - 6.0,
-                &mut self.save_base,
-                "Save folder",
-                false,
-            );
+            path_bar(ui, path_box, folder_btn.min.x - 6.0, &mut self.save_base, &mut self.path_edit);
             if self.remember_path {
                 // The field holds the base folder; say where the rule sends it.
                 ui.interact(
@@ -1712,7 +1934,7 @@ impl eframe::App for ConfirmApp {
                 }
             }
             // size chip: grid mark, size (with duration when known), tick
-            let chip = at(DM_X + DM_PATH_W + 8.0, DM_ROW2, DM_SIZE_W, DM_BOX_H);
+            let chip = at(DM_X + DM_PATH_W + 8.0, row2, DM_SIZE_W, bh);
             dm_box(&p, chip);
             dm_icon(
                 &p,
@@ -1757,7 +1979,7 @@ impl eframe::App for ConfirmApp {
                 dm_icon(
                     &p,
                     egui::Rect::from_min_size(
-                        egui::pos2(tx + tw + 8.0, chip.min.y + 13.0),
+                        egui::pos2(tx + tw + 8.0, chip.center().y - 6.0),
                         egui::Vec2::splat(12.0),
                     ),
                     DmIcon::Check,
@@ -1766,14 +1988,14 @@ impl eframe::App for ConfirmApp {
                 );
             }
             // ---- row 3: filename + refresh + advanced ----
-            let file_box = at(DM_X, DM_ROW3, DM_FILE_W, DM_BOX_H);
+            let file_box = at(DM_X, row3, DM_W_IN - 2.0 * (bh + 8.0), bh);
             let refr_btn = egui::Rect::from_min_size(
                 egui::pos2(file_box.max.x + 8.0, file_box.min.y),
-                egui::Vec2::splat(38.0),
+                egui::Vec2::splat(bh),
             );
             let gear_btn = egui::Rect::from_min_size(
                 egui::pos2(refr_btn.max.x + 8.0, refr_btn.min.y),
-                egui::Vec2::splat(38.0),
+                egui::Vec2::splat(bh),
             );
             dm_field(
                 ui,
@@ -1829,7 +2051,7 @@ impl eframe::App for ConfirmApp {
             }
             // ---- gear panel: the rows the concept has no place for ----
             if self.show_adv {
-                let panel = at(DM_X, DM_ACT, DM_W_IN, panel_h);
+                let panel = at(DM_X, act0, DM_W_IN, panel_h);
                 dm_box(&p, panel);
                 let cx = panel.min.x + 13.0;
                 let cw = panel.width() - 26.0;
@@ -1977,23 +2199,37 @@ impl eframe::App for ConfirmApp {
                 }
             }
             // ---- actions: Add (queue only) | Download (start) | Cancel ----
-            let act_y = DM_ACT + adv_h;
-            let add_r = at(DM_X, act_y, 100.0, 36.0);
+            let act_y = act0 + adv_h;
+            let add_r = at(DM_X, act_y, 100.0, btn_h);
             let dl_r = egui::Rect::from_min_size(
                 egui::pos2(add_r.max.x + 8.0, add_r.min.y),
-                egui::vec2(140.0, 36.0),
+                egui::vec2(140.0, btn_h),
             );
             let cancel_r = egui::Rect::from_min_size(
                 egui::pos2(o.x + DM_W - 17.0 - 100.0, add_r.min.y),
-                egui::vec2(100.0, 36.0),
+                egui::vec2(100.0, btn_h),
             );
             let a_b = ui.interact(add_r, egui::Id::new("popup-add"), egui::Sense::click());
             let d_b = ui.interact(dl_r, egui::Id::new("popup-start"), egui::Sense::click());
             let x_b = ui.interact(cancel_r, egui::Id::new("popup-cancel"), egui::Sense::click());
-            btn_flat(&p, add_r, a_b.hovered(), "Add");
-            dm_gradient(&p, dl_r, DM_RAD, DM_ACC(), DM_ACC2());
+            // Picture look: round glass pills, Download blue with a soft ring.
+            let rad = if pic { btn_h / 2.0 } else { DM_RAD };
+            if pic {
+                let (gf, ge) = crate::complete_scene::glass(dark);
+                for (r, hov, label) in [(add_r, a_b.hovered(), "Add"), (cancel_r, x_b.hovered(), "Cancel")] {
+                    p.rect(r, rad, gf, egui::Stroke::new(1.0_f32, ge), egui::StrokeKind::Inside);
+                    if hov {
+                        p.rect_filled(r, rad, pl().dm_hover2.gamma_multiply(0.7));
+                    }
+                    p.stext(r.center(), egui::Align2::CENTER_CENTER, crate::i18n::t(label).to_string(), semi(12.5), pl().dm_txt);
+                }
+                p.rect_stroke(dl_r.expand(4.0), rad + 4.0, egui::Stroke::new(4.0_f32, egui::Color32::from_rgba_unmultiplied(59, 130, 246, 60)), egui::StrokeKind::Inside);
+            } else {
+                btn_flat(&p, add_r, a_b.hovered(), "Add");
+            }
+            dm_gradient(&p, dl_r, rad, DM_ACC(), DM_ACC2());
             if d_b.hovered() {
-                p.rect_filled(dl_r, DM_RAD, egui::Color32::from_white_alpha(22));
+                p.rect_filled(dl_r, rad, egui::Color32::from_white_alpha(22));
             }
             p.stext(
                 dl_r.center(),
@@ -2002,7 +2238,9 @@ impl eframe::App for ConfirmApp {
                 semi(13.0),
                 egui::Color32::WHITE,
             );
-            btn_flat(&p, cancel_r, x_b.hovered(), "Cancel");
+            if !pic {
+                btn_flat(&p, cancel_r, x_b.hovered(), "Cancel");
+            }
             if a_b.hovered() || d_b.hovered() || x_b.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -2030,13 +2268,14 @@ impl eframe::App for ConfirmApp {
                 // name was cut off mid-word), the whole text on hover.
                 let max_w = DM_W - 2.0 * DM_X;
                 let shown = elide_mid(&p, &self.notice, reg(11.0), max_w);
-                let at = egui::pos2(o.x + DM_X, act_y + 36.0 + 10.0);
+                let at = egui::pos2(o.x + DM_X, act_y + btn_h + 10.0);
                 if shown != self.notice {
                     let r = egui::Rect::from_min_size(egui::pos2(at.x, at.y - 8.0), egui::vec2(max_w, 16.0));
                     ui.interact(r, egui::Id::new("dfi-notice"), egui::Sense::hover()).on_hover_text(self.notice.clone());
                 }
                 p.stext(at, egui::Align2::LEFT_CENTER, shown, reg(11.0), pl().dm_warn);
             }
+            crate::dm::set_glass(None);
         });
     }
 }
@@ -2060,5 +2299,21 @@ mod audit_inbox_tests {
         assert!(super::claim_inbox_at(&path,"https://example.com/b").is_none());
         assert_eq!(std::fs::read(&path).unwrap(),b"{broken");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod path_bar_tests {
+    #[test]
+    #[cfg(windows)]
+    fn parts_of_a_folder() {
+        let p = super::path_parts(r"d:\Office Tools\Setup");
+        let targets: Vec<&str> = p.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(targets, ["", r"D:\", r"D:\Office Tools", r"D:\Office Tools\Setup"]);
+        assert!(p[1].0.ends_with("(D:)"));
+        assert_eq!(p[2].0, "Office Tools");
+        let u = super::path_parts(r"\\nas\share\films");
+        assert_eq!(u[1].1, r"\\nas\share");
+        assert_eq!(u[2].1, r"\\nas\share\films");
     }
 }

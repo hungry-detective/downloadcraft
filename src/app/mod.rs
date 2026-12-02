@@ -903,6 +903,7 @@ impl CraftApp {
         // path so the desktop can show the app immediately.
         let start_with_windows = app.start_with_windows;
         std::thread::spawn(move || {
+            crate::model::sweep_stale_locks();
             let mut notes = Vec::new();
             // A copy run on a data folder of its own (a test profile, server
             // mode) leaves the browsers talking to the everyday app.

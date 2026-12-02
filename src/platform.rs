@@ -1363,9 +1363,13 @@ unsafe fn hook_frame_off(hwnd: windows_sys::Win32::Foundation::HWND) {
         // Setting the title or the icon makes Windows repaint the caption
         // at once (a Basic title bar over the app): it is done with the
         // window marked hidden for that moment, which skips the painting.
+        // Only while it still has a caption: once the frame is stripped there
+        // is nothing to paint, and the hidden blink showed as the whole
+        // window flickering on Windows 10 with Direct3D, every time the
+        // progress window's title ("38%-…") changed (issue #45).
         if borderless && (msg == WM_SETTEXT || msg == WM_SETICON) {
             let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-            if style & WS_VISIBLE != 0 {
+            if style & WS_VISIBLE != 0 && style & WS_CAPTION != 0 {
                 SetWindowLongW(hwnd, GWL_STYLE, (style & !WS_VISIBLE) as i32);
                 let r = call(lp);
                 SetWindowLongW(hwnd, GWL_STYLE, style as i32);

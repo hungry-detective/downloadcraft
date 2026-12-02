@@ -1357,6 +1357,12 @@ pub async fn download(
         });
     }
     if let Err(e) = download_inner(url.clone(), dest.clone(), connections, opts.clone(), shared.clone()).await {
+        // Cancel or pause pressed: not a failure, and nothing to retry (the
+        // log read "failed … gave up", which looked like an error in reports).
+        if shared.cancelled.load(Ordering::SeqCst) || e.to_string() == "cancelled" {
+            job_log(&log, format!("stopped by you after {}, at {}", log_duration(started.elapsed()), log_progress(&shared)));
+            return Err(e);
+        }
         job_log(&log, format!("failed: {e:#}"));
         if let Err(e) = fallback_chain(e, &url, &dest, connections, &opts, &shared).await {
             let why = explain_failure(&format!("{e:#}"));
