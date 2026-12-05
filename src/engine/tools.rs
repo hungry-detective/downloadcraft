@@ -603,6 +603,9 @@ pub async fn playlist_entries(url: &str, opts: &EngineOpts) -> Result<(String, V
     if let Some(p) = opts.effective_proxy(url) {
         cmd.arg("--proxy").arg(p);
     }
+    if crate::engine::ignore_cert_errors() {
+        cmd.arg("--no-check-certificates");
+    }
     cmd.arg(url).stdin(std::process::Stdio::null());
     let out = tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output())
         .await

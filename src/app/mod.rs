@@ -3247,7 +3247,7 @@ impl eframe::App for CraftApp {
                                     }
                                     for id in &ids {
                                         let id = *id;
-                                        let (sel, fname, cat, size_s, prog, spd, eta, date, st, preparing) = {
+                                        let (sel, fname, cat, size_s, prog, spd, eta, date, st, preparing, sized) = {
                                             let d = self
                                                 .downloads
                                                 .iter()
@@ -3279,9 +3279,14 @@ impl eframe::App for CraftApp {
                                                 d.selected,
                                                 d.filename.clone(),
                                                 d.category().to_string(),
+                                                // Size unknown (no length from the
+                                                // server, or a 0 it sent): what has
+                                                // arrived so far, as IDM shows it.
                                                 d.total_bytes
+                                                    .filter(|t| *t > 0 || d.downloaded_bytes == 0)
                                                     .map(format_bytes)
                                                     .or_else(|| d.est_total.map(|t| format!("~{}", format_bytes(t))))
+                                                    .or_else(|| (d.downloaded_bytes > 0).then(|| format_bytes(d.downloaded_bytes)))
                                                     .unwrap_or_else(|| "--".into()),
                                                 d.progress(),
                                                 d.speed_bps,
@@ -3289,6 +3294,7 @@ impl eframe::App for CraftApp {
                                                 relative_time(&d.created_at),
                                                 d.status.clone(),
                                                 preparing,
+                                                d.total_bytes.or(d.est_total).is_some_and(|t| t > 0),
                                             )
                                         };
                                         // Row spacer = hit + paint rect.
@@ -3360,6 +3366,8 @@ impl eframe::App for CraftApp {
                                                 Status::Failed(_) => ("Error".to_string(), pl().fail),
                                                 Status::Queued if prog <= 0.0 => (String::new(), pl().dim),
                                                 Status::Downloading if !preparing.is_empty() => (preparing.clone(), pl().txt),
+                                                // No size known: a percentage would only ever read 0.
+                                                Status::Paused if !sized => (crate::i18n::t("Paused").to_string(), pl().txt),
                                                 _ => (format!("{:.2}%", prog * 100.0), pl().txt),
                                             };
                                             cell_text_center(&p, crect, &text, 11.0, col);
@@ -3383,7 +3391,11 @@ impl eframe::App for CraftApp {
                                                 status_bar_at(
                                                     &p,
                                                     crect,
-                                                    &format!("{}% {}", (prog * 100.0) as u32, crate::i18n::t("Paused")),
+                                                    &if sized {
+                                                        format!("{}% {}", (prog * 100.0) as u32, crate::i18n::t("Paused"))
+                                                    } else {
+                                                        crate::i18n::t("Paused").to_string()
+                                                    },
                                                     smooth_frac(ui.ctx(), id, prog),
                                                     egui::Color32::from_rgb(0xf5, 0x9e, 0x0b),
                                                 );

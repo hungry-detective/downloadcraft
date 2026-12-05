@@ -1,4 +1,72 @@
-# Download Craft 0.11.28
+# Download Craft 0.11.29
+
+## What's new
+
+- **"Ignore SSL certificate errors"** (#48): some file hosts (uploadrar,
+  for one) send files from servers whose security certificate is expired,
+  self-signed or made for another name. Turn this on in Settings (Proxy /
+  Socks → Certificates; Downloads in the Classic layout) to download from
+  them anyway. It is off by default: use it only for sites you trust, and
+  turn it off again.
+- **Clearer reasons when a video cannot be downloaded:** a removed,
+  private or region-locked video now says what the site said ("This clip
+  is no longer available") instead of "no downloadable video link".
+
+## Fixes
+
+- **YouTube: "the challenge solver could not solve n"** (#49). YouTube
+  gives some viewers a new kind of player that the app could not read, so
+  yt-dlp took over (slower). The app reads it now.
+- **SourceForge links failed** with "server refused (403)". Some sites
+  (SourceForge, Wikimedia) refuse a program that calls itself a browser;
+  the app now tries once more under its own name.
+- **A refused link took 30 seconds to fail** (and to move on to the next
+  way of getting it). Long retries are now kept for YouTube's and
+  Facebook's servers, which need them.
+- **arXiv PDFs failed** with "the file on the server changed". The site's
+  caches hold two builds of each PDF; after such a change the app now
+  downloads it over one connection, so the parts always match.
+- **SoundCloud (and other sites through yt-dlp) failed at 100%** when the
+  link gave the file no extension. The file now gets its real one (.m4a,
+  .mp3, …).
+- **A download of unknown size** showed "0 B" and "0% Paused" in the list;
+  it now shows what has arrived and "Paused".
+- **Command line:** `get <link> -o <folder>` saves into the folder (it
+  failed at 100% with "Access is denied").
+
+## Install
+
+**Windows 10/11.** Run `DownloadCraft-0.11.29-windows-x64-setup.exe` (installs
+for your user, no administrator rights), or extract
+`DownloadCraft-0.11.29-windows-x64-portable.zip` and run `download_craft.exe`.
+Already installed: About → Check again.
+
+**macOS 12+.** Unzip `DownloadCraft-0.11.29-macos-Universal.zip` and move
+`Download Craft.app` into Applications. This build is not notarized: right-click
+→ Open the first time.
+
+**Linux (x86-64, glibc 2.28+).** Ubuntu/Debian/Mint: install
+`downloadcraft_0.11.29_amd64.deb`; Fedora: install
+`downloadcraft-0.11.29-1.x86_64.rpm`; other distributions can use
+`DownloadCraft-0.11.29-x86_64.AppImage`.
+
+**Browser extensions.** Firefox: install
+[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
+or load `DownloadCraft-Firefox-0.11.46.xpi` from
+`about:debugging#/runtime/this-firefox`. Edge: install
+[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
+Chrome and Brave: extract `DownloadCraft-Chrome-0.11.46.zip` and load the
+extracted folder in `chrome://extensions`. With the app running, the
+extension updates itself.
+
+**Server (NAS, home server).** `docker run -d -p 8765:8765 -p 6881:6881 -v dc-data:/data
+-v /path/to/downloads:/downloads ghcr.io/hungry-detective/downloadcraft:0.11.29`, then
+`docker logs` for the address and pairing code. Or run `download_craft --server`.
+
+Settings and queued downloads carry over between versions. Settings → Plugins
+provides yt-dlp, FFmpeg and the JavaScript runtime when needed.
+
+# Earlier: Download Craft 0.11.28
 
 ## What's new
 
@@ -30,38 +98,6 @@
   non-Latin scripts.
 - **A download you cancelled** was written in its log as "failed"; it now
   says "stopped by you".
-
-## Install
-
-**Windows 10/11.** Run `DownloadCraft-0.11.28-windows-x64-setup.exe` (installs
-for your user, no administrator rights), or extract
-`DownloadCraft-0.11.28-windows-x64-portable.zip` and run `download_craft.exe`.
-Already installed: About → Check again.
-
-**macOS 12+.** Unzip `DownloadCraft-0.11.28-macos-Universal.zip` and move
-`Download Craft.app` into Applications. This build is not notarized: right-click
-→ Open the first time.
-
-**Linux (x86-64, glibc 2.28+).** Ubuntu/Debian/Mint: install
-`downloadcraft_0.11.28_amd64.deb`; Fedora: install
-`downloadcraft-0.11.28-1.x86_64.rpm`; other distributions can use
-`DownloadCraft-0.11.28-x86_64.AppImage`.
-
-**Browser extensions.** Firefox: install
-[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
-or load `DownloadCraft-Firefox-0.11.46.xpi` from
-`about:debugging#/runtime/this-firefox`. Edge: install
-[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
-Chrome and Brave: extract `DownloadCraft-Chrome-0.11.46.zip` and load the
-extracted folder in `chrome://extensions`. With the app running, the
-extension updates itself.
-
-**Server (NAS, home server).** `docker run -d -p 8765:8765 -p 6881:6881 -v dc-data:/data
--v /path/to/downloads:/downloads ghcr.io/hungry-detective/downloadcraft:0.11.28`, then
-`docker logs` for the address and pairing code. Or run `download_craft --server`.
-
-Settings and queued downloads carry over between versions. Settings → Plugins
-provides yt-dlp, FFmpeg and the JavaScript runtime when needed.
 
 # Earlier: Download Craft 0.11.27
 

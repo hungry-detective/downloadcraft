@@ -248,6 +248,12 @@ pub fn fmt_clock(secs: f64) -> String {
 pub const BROWSER_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 
+/// The app naming itself, for sites that refuse a browser's agent from a
+/// program (see `fallback_chain`). Not "download_craft/…": that prefix
+/// means "default" to `effective_user_agent`.
+pub const APP_USER_AGENT: &str =
+    concat!("DownloadCraft/", env!("CARGO_PKG_VERSION"), " (+https://github.com/hungry-detective/downloadcraft)");
+
 pub fn effective_user_agent(set: &str) -> String {
     let t = set.trim();
     if t.is_empty() || t.starts_with("download_craft/") {
@@ -778,6 +784,9 @@ impl EngineOpts {
         }
         if !self.http2 {
             b = b.http1_only();
+        }
+        if ignore_cert_errors() {
+            b = b.danger_accept_invalid_certs(true);
         }
         match proxy_choice(&self.proxy_url) {
             ProxyChoice::Direct => b = b.no_proxy(),
@@ -1474,6 +1483,29 @@ async fn fallback_chain(
             }
         }
     }
+    // A browser's user agent with a handshake that is not a browser's is
+    // what some sites refuse (403): SourceForge's /download links,
+    // Wikimedia's upload servers. Both serve a program that names itself
+    // (Wikimedia asks for exactly that), so try once as Download Craft —
+    // only with a browser-like agent (the defaults are) and nothing
+    // captured from a browser, where the browser's own identity matters.
+    if !shared.ytdlp_tried.load(Ordering::SeqCst)
+        && format!("{err:#}").contains("403")
+        && url.starts_with("http")
+        && effective_user_agent(&opts.user_agent).starts_with("Mozilla/")
+        && opts.cookie.trim().is_empty()
+        && opts.captured_headers.headers.is_empty()
+    {
+        job_log(&opts.log_key, "refused with a browser's user agent: trying once as Download Craft");
+        let mut o2 = opts.clone();
+        o2.user_agent = APP_USER_AGENT.to_string();
+        reset_counters(shared);
+        match Box::pin(download_inner(url.to_string(), dest.clone(), connections, o2, shared.clone())).await {
+            Ok(()) => return Ok(()),
+            Err(e) if shared.cancelled.load(Ordering::SeqCst) || e.to_string() == "cancelled" => return Err(e),
+            Err(e) => job_log(&opts.log_key, format!("as Download Craft too: {e:#}")),
+        }
+    }
     // Cloudflare (and similar bot shields) refusing the app but not the
     // browser: the request is the same, the TLS handshake is not, and that
     // fingerprint is what it checks. yt-dlp's bundled curl_cffi presents
@@ -2074,6 +2106,7 @@ async fn download_inner(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
+    let mut ytdlp_says: Option<String> = None;
     if is_html && !is_yt && !wants_page && !shared.ytdlp_tried.load(Ordering::SeqCst) {
         let helper = ensure_ytdlp(&client).await;
         if let Err(e) = &helper {
@@ -2101,7 +2134,10 @@ async fn download_inner(
                     }
                     return Ok(());
                 }
-                Err(e) => job_log(&opts.log_key, format!("yt-dlp could not read the page ({e:#}); reading it here")),
+                Err(e) => {
+                    job_log(&opts.log_key, format!("yt-dlp could not read the page ({e:#}); reading it here"));
+                    ytdlp_says = site_refusal(&format!("{e:#}"));
+                }
             }
         }
     }
@@ -2312,6 +2348,12 @@ async fn download_inner(
                     return Err(anyhow!(
                         "YouTube is rate-limiting this network right now (bot check) — open the video in your browser, click the floating ⬇ Download this video button, and pick a quality there; the app will confirm the download"
                     ));
+                }
+                // yt-dlp read the site's own answer (removed, private,
+                // region-locked, sign-in): that is the reason, not a missing
+                // link.
+                if let Some(why) = ytdlp_says.take() {
+                    return Err(anyhow!("{why}"));
                 }
                 return Err(anyhow!(
                     "page has no downloadable video link — open it in your browser and click the floating ⬇ Download this video button, then pick a quality"

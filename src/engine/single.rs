@@ -138,9 +138,12 @@ pub(crate) async fn single_stream(
                 // retry budget on it instead of failing instantly. A truly
                 // dead link fails every attempt and still reports the refusal
                 // with its type intact for the fallback routing above.
+                // That noise is googlevideo's; elsewhere the first refusal is
+                // the site's answer (30 s of waits only delayed the fallbacks).
                 if is_final_http_error(&e) {
+                    let budget = if crate::engine::is_googlevideo_url(url) || is_fragile_cdn(url) { max_retries } else { max_retries.min(2) };
                     stalled = stalled.saturating_add(1);
-                    if stalled >= max_retries || attempt >= max_retries * 20 {
+                    if stalled >= budget || attempt >= max_retries * 20 {
                         return Err(e);
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(1 << stalled.min(4))).await;
@@ -526,8 +529,13 @@ pub(crate) async fn chunked_stream(
                     }
                     // First-touch refusal: retry within budget (edge throttle
                     // noise 206s on immediate retry — verified live).
+                    // That noise is googlevideo's; elsewhere a refusal of the
+                    // very first request is the site's answer, and waiting
+                    // 2+4+8+16 s for it only delayed the fallbacks (a
+                    // different agent, the bot-shield retry) by 30 s.
+                    let budget = if crate::engine::is_googlevideo_url(url) || is_fragile_cdn(url) { max_retries } else { max_retries.min(2) };
                     stalled = stalled.saturating_add(1);
-                    if stalled >= max_retries || attempt >= max_retries * 30 {
+                    if stalled >= budget || attempt >= max_retries * 30 {
                         return Err(e);
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(1 << stalled.min(4))).await;

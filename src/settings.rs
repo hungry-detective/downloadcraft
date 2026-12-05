@@ -2052,6 +2052,13 @@ impl SettingsApp {
         if c_check(ui, &mut im, "Ignore file modification time changes when resuming a download", true) {
             crate::model::ui_pref_set_bool("ignore_mtime_change", im);
         }
+        // Some file hosts' download servers (#48, uploadrar) carry an
+        // expired, self-signed or wrong-name certificate. Off by default:
+        // with it on, a forged server is not noticed either.
+        let mut ic = crate::engine::ignore_cert_errors();
+        if c_check(ui, &mut ic, "Ignore SSL certificate errors (risky: only for sites you trust)", true) {
+            crate::model::ui_pref_set_bool("ignore_cert_errors", ic);
+        }
         c_check(ui, &mut self.s.double_click_opens, "Double-click a finished download to open it", true);
         c_sep(ui);
         c_text(ui, "If a duplicate download link is added:");
@@ -6883,6 +6890,19 @@ impl SettingsApp {
                 "Use the browser's proxy for downloads caught from it",
                 "A download handed over by the extension goes out the same way the browser reached the site (when \"Use system settings\" is chosen below).",
             );
+        });
+        let mut open = true;
+        card(ui, "Certificates", None, &mut open, |ui| {
+            let mut ic = crate::engine::ignore_cert_errors();
+            if switch_row(
+                ui,
+                "ignore_cert_errors",
+                &mut ic,
+                "Ignore SSL certificate errors",
+                "Download even when a server's certificate is expired, self-signed or for another name (some file hosts' download servers). Risky: a forged server is not noticed either. Use it only for sites you trust, and turn it off again.",
+            ) {
+                crate::model::ui_pref_set_bool("ignore_cert_errors", ic);
+            }
         });
         let mut open = true;
         card(ui, "Connection", None, &mut open, |ui| {

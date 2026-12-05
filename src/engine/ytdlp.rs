@@ -704,6 +704,9 @@ pub(crate) async fn ytdlp_direct(
     if let Some(p) = opts.effective_proxy(url) {
         cmd.arg("--proxy").arg(p);
     }
+    if crate::engine::ignore_cert_errors() {
+        cmd.arg("--no-check-certificates");
+    }
     if opts.impersonate {
         cmd.arg("--impersonate").arg("chrome");
     }
@@ -897,6 +900,12 @@ pub(crate) async fn download_with_ytdlp(
             // yt-dlp names each step's extension itself.
             let stem = dest.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "audio".into());
             format!("{}.%(ext)s", stem.replace('%', "%%"))
+        } else if dest.extension().is_none() {
+            // No extension (a page link named after its last path part,
+            // "flickermood"): FFmpeg cannot tell what to write ("Error
+            // opening output files: Invalid argument" after the whole
+            // download), so yt-dlp adds the right one.
+            format!("{}.%(ext)s", ytdlp_out_name(dest).replace('%', "%%"))
         } else {
             ytdlp_out_name(dest).replace('%',"%%")
         });
@@ -955,6 +964,9 @@ pub(crate) async fn download_with_ytdlp(
     }
     if let Some(p) = opts.effective_proxy(url) {
         cmd.arg("--proxy").arg(p);
+    }
+    if crate::engine::ignore_cert_errors() {
+        cmd.arg("--no-check-certificates");
     }
     if opts.impersonate {
         cmd.arg("--impersonate").arg("chrome");
@@ -1158,11 +1170,21 @@ pub(crate) async fn download_with_ytdlp(
     }
     // Postprocessing can change the extension. Only the exact file reported
     // by this run, with the expected stem and directory, may be promoted.
+    let mut kept = dest.clone();
     if !dest.is_file() {
         if let Some(path)=final_path.filter(|p| valid_ytdlp_output(p,dest)) {
-            tokio::fs::rename(path,dest).await?;
+            if dest.extension().is_none() && path.extension().is_some() && opts.allow_rename {
+                // Keep the extension yt-dlp gave the file nameless of one.
+                if let Some(name) = path.file_name().map(|s| s.to_string_lossy().to_string()) {
+                    mutex_guard(&shared.resolved_name).replace(name);
+                }
+                kept = path;
+            } else {
+                tokio::fs::rename(path,dest).await?;
+            }
         }
     }
+    let dest = &kept;
     let len = tokio::fs::metadata(dest).await.map(|m| m.len()).unwrap_or(0);
     if len == 0 {
         return Err(anyhow!("yt-dlp finished without writing a file"));

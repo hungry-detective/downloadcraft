@@ -131,16 +131,23 @@ pub(crate) fn unreachable_host(low: &str) -> bool {
     .any(|k| low.contains(k))
 }
 
+/// Settings → "Ignore SSL certificate errors" (off by default): downloads
+/// then accept a server whose certificate is expired, self-signed or for
+/// another name (#48: some file hosts' download servers).
+pub(crate) fn ignore_cert_errors() -> bool {
+    crate::model::ui_pref_bool("ignore_cert_errors", false)
+}
+
 /// Plain words for failures whose raw text helps nobody: a redirect loop
-/// (almost always a login or cookie wall) and certificate problems (never
-/// bypassed).
+/// (almost always a login or cookie wall) and certificate problems
+/// (bypassed only with Settings' "Ignore SSL certificate errors").
 pub(crate) fn explain_failure(raw: &str) -> Option<&'static str> {
     let low = raw.to_ascii_lowercase();
     if low.contains("too many redirects") || low.contains("redirect loop") {
         return Some("the server keeps redirecting (usually a login or cookie wall) — open the page in the browser and capture the download with the extension");
     }
     if low.contains("certificate") || low.contains("unknownissuer") || low.contains("invalid peer certificate") {
-        return Some("the site's security certificate is not valid (expired, self-signed or for another name) — Download Craft does not download from it");
+        return Some("the site's security certificate is not valid (expired, self-signed or for another name). If you trust this site, turn on \"Ignore SSL certificate errors\" in Settings and try again");
     }
     None
 }
@@ -547,5 +554,56 @@ mod youtube_link_tests {
             assert!(!is_youtube_media_file(page), "{page}");
             assert!(is_youtube_page(page), "{page}");
         }
+    }
+}
+
+/// The site's own answer inside a yt-dlp error, when it is final: the
+/// video was removed, is private, region-locked or needs a sign-in. Such a
+/// reason beats "no downloadable link" (which sends people off to try the
+/// extension on a video that is simply gone).
+pub(crate) fn site_refusal(err: &str) -> Option<String> {
+    let line = err.lines().find(|l| l.contains("ERROR:")).unwrap_or(err);
+    let after = line.split("ERROR:").nth(1).unwrap_or(line).trim();
+    // "[site] id: reason" → "reason"
+    let reason = match after.strip_prefix('[') {
+        Some(rest) => rest.split_once("]").map(|(_, r)| r.trim()).unwrap_or(rest),
+        None => after,
+    };
+    let reason = match reason.split_once(": ") {
+        Some((id, r)) if !id.contains(' ') => r.trim(),
+        _ => reason,
+    };
+    let low = reason.to_ascii_lowercase();
+    let final_words = [
+        "not found", "no longer available", "has been removed", "been deleted", "may be deleted", "is private",
+        "private video", "geo-restricted", "geo restricted", "not available in your country", "unavailable",
+        "copyright", "members-only", "members only", "requires authentication", "login required", "log in",
+        "sign in", "account", "no video could be found", "does not exist", "age-restricted", "age restricted",
+    ];
+    if !final_words.iter().any(|w| low.contains(w)) || low.contains("unable to download webpage") {
+        return None;
+    }
+    let reason = reason.split(". You might").next().unwrap_or(reason).split(" See  http").next().unwrap_or(reason);
+    let reason = reason.split(" See http").next().unwrap_or(reason).trim().trim_end_matches('.');
+    Some(format!("the site says: {reason}"))
+}
+
+#[cfg(test)]
+mod site_refusal_tests {
+    use super::site_refusal;
+
+    #[test]
+    fn final_answers_are_kept_and_others_are_not() {
+        assert_eq!(
+            site_refusal("yt-dlp exited with exit code: 1: ERROR: [twitch:clips] BloodyEndearingTigerDatSheffy: This clip is no longer available").as_deref(),
+            Some("the site says: This clip is no longer available")
+        );
+        assert_eq!(
+            site_refusal("ERROR: [BiliBili] 1GJ411x7h7: This video may be deleted or geo-restricted. You might want to try a VPN or a proxy server (with --proxy)").as_deref(),
+            Some("the site says: This video may be deleted or geo-restricted")
+        );
+        assert_eq!(site_refusal("ERROR: [dailymotion] x8j6v3m: Not found.").as_deref(), Some("the site says: Not found"));
+        assert_eq!(site_refusal("ERROR: Postprocessing: Error opening output files: Invalid argument"), None);
+        assert_eq!(site_refusal("ERROR: [generic] download: Unable to download webpage: HTTP Error 403: Forbidden"), None);
     }
 }

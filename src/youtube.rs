@@ -36,9 +36,22 @@ const TV_CLIENT_VERSION: &str = "5.20260707";
 const TV_CLIENT_ID: &str = "7";
 const TV_AGENT: &str = "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1";
 const PAGE_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
-/// The solver, yt-dlp/ejs 0.8.0 (SHA-256 c55987fe… and 18da6ce0…).
+/// The solver, yt-dlp/ejs built from its main branch at 5af8de3
+/// (2026-12-05; SHA-256 e6fe4b27… and 0d53402a…): 0.8.0 cannot read the
+/// `tcl` player variants YouTube serves to some viewers ("no solutions",
+/// #49). This build's core asks for its libraries with `require`.
 const SOLVER_LIB: &str = include_str!("../assets/ejs/yt.solver.lib.min.js");
 const SOLVER_CORE: &str = include_str!("../assets/ejs/yt.solver.core.min.js");
+/// Between the two: hands the core its libraries (as ejs' own QuickJS
+/// runner does) and a `structuredClone` for runtimes without one.
+const SOLVER_SHIM: &str = r#"function require(name) {
+  const found = (lib?.lib ?? lib)[name];
+  if (!found) throw `Missing library: ${name}`;
+  return found;
+}
+if (typeof structuredClone !== "function") {
+  globalThis.structuredClone = (x) => JSON.parse(JSON.stringify(x));
+}"#;
 /// The longest pre-roll wait honoured; yt-dlp takes over past it.
 const MOST_AD_WAIT: u64 = 60;
 const PAGE_MOST: usize = 8 << 20;
@@ -490,7 +503,7 @@ async fn solve(player_path: &str, js: &str, ns: Vec<String>, sigs: Vec<String>) 
     }
     let input = json!({"type": "player", "player": js, "requests": requests});
     let program = format!(
-        "{SOLVER_LIB}\nObject.assign(globalThis, lib);\n{SOLVER_CORE}\nconsole.log(JSON.stringify(jsc({input})));\n"
+        "{SOLVER_LIB}\n{SOLVER_SHIM}\n{SOLVER_CORE}\nconsole.log(JSON.stringify((typeof jsc === \"function\" ? jsc : jsc.default)({input})));\n"
     );
     let output = run_js(program).await?;
     let answer: Value = serde_json::from_str(
@@ -926,6 +939,17 @@ fn sts_in_player(js: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// YouTube's tcl player variant (network; `cargo test -- --ignored live_solves_tcl_player`).
+    #[tokio::test]
+    #[ignore]
+    async fn live_solves_tcl_player() {
+        // #49: ejs 0.8.0 answered "no solutions" for the tcl variants.
+        let path = "/s/player/3661b2b3/player_es6_tcl.vflset/en_US/base.js";
+        let js = reqwest::get(format!("https://www.youtube.com{path}")).await.unwrap().text().await.unwrap();
+        let solved = solve(path, &js, vec!["rYKKd90cGmViBQaX".into()], vec![]).await.unwrap();
+        assert_eq!(solved.n.get("rYKKd90cGmViBQaX").map(String::as_str), Some("40yTxc5suauj"));
+    }
 
     /// A real video's title and sizes (network; `cargo test -- --ignored live_video_facts`).
     #[tokio::test]

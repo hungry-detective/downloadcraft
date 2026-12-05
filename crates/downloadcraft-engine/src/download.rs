@@ -607,14 +607,18 @@ pub(crate) async fn run(
     progress: Arc<Progress>,
     control: Arc<Control>,
 ) -> Result<Outcome, Error> {
-    match run_once(dl, job.clone(), progress.clone(), control.clone()).await {
+    match run_once(dl, job.clone(), progress.clone(), control.clone(), 32).await {
         Err(Error::FileChanged(why)) if !control.is_cancelled() => {
             if let Some(f) = &dl.events {
                 f(&Event::Restarted { reason: why });
             }
             remove_partial_in(&job.dest, job.work_dir.as_deref());
+            // Again on one connection: some servers' caches hold different
+            // builds of the same file (arXiv's PDFs: same size, ETags
+            // alternating between requests), so parts from several
+            // connections can never agree, while one stream is one build.
             let fresh = Job { size_hint: None, ranges_hint: false, ..job };
-            run_once(dl, fresh, progress, control).await
+            run_once(dl, fresh, progress, control, 1).await
         }
         r => r,
     }
@@ -631,8 +635,10 @@ async fn run_once(
     job: Job,
     progress: Arc<Progress>,
     control: Arc<Control>,
+    most_conns: usize,
 ) -> Result<Outcome, Error> {
-    let cfg = dl.config.clone();
+    let mut cfg = dl.config.clone();
+    cfg.connections = cfg.connections.min(most_conns);
     let conns = cfg.connections.clamp(1, 32);
     let min_split = cfg.min_split.max(64 * 1024);
     let key = job.resume_key.clone().unwrap_or_else(|| job.url.clone());
@@ -674,7 +680,12 @@ async fn run_once(
         .and_then(|e| e.to_str())
         .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm" | "xhtml" | "shtml"));
     let run = Arc::new(Run {
-        dl: dl.clone(),
+        // With this run's own connection limit (`most_conns`).
+        dl: {
+            let mut d = dl.clone();
+            d.config = cfg.clone();
+            d
+        },
         mirrors: Mutex::new(job.mirrors.clone()),
         has_mirrors: !job.mirrors.is_empty() || cfg.size_identity,
         url: RwLock::new(job.url.clone()),

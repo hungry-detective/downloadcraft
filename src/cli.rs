@@ -298,7 +298,21 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
             if !csum.is_empty() && !crate::model::is_valid_sha256(&csum) {
                 anyhow::bail!("invalid --checksum (want 64 hex chars)");
             }
+            // `-o` names the file; a folder (one that exists, or a path
+            // ending in a separator) means "save into it", named as the
+            // server or the video says. It used to download everything and
+            // then fail at 100% with "Access is denied" (writing onto the
+            // folder itself).
+            let into_folder = output.as_deref().is_some_and(|o| {
+                o.ends_with('/') || o.ends_with('\\') || std::path::Path::new(o).is_dir()
+            });
+            let named_file = output.is_some() && !into_folder;
             let dest = match output {
+                Some(o) if into_folder => {
+                    let dir = std::path::PathBuf::from(o);
+                    std::fs::create_dir_all(&dir)?;
+                    dir.join(filename_from_url(&url))
+                }
                 Some(o) => std::path::PathBuf::from(o),
                 None => dirs::download_dir()
                     .unwrap_or_else(|| std::path::PathBuf::from("."))
@@ -306,7 +320,7 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
             };
             let mut o = global_opts();
             o.speed_limit_bps = 0;
-            o.allow_rename = false;
+            o.allow_rename = !named_file;
             o.expected_sha256 = csum;
             o.quality_pref = quality.filter(|s| !s.trim().is_empty()).unwrap_or_default();
             // Its own log (logs\cli-get.log), as a queued download has.
