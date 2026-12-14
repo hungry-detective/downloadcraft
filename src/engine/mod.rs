@@ -2188,10 +2188,13 @@ async fn download_inner(
                 if from_own_reader && wants_audio_only(&opts.quality_pref) && hit.pair_url.is_none() {
                     drop(_job);
                     shared.set_phase(PHASE_APP_ENGINE);
+                    // What the sound becomes: an MP3, a plain AAC file, or
+                    // (M4A) nothing: the file as served.
+                    let (ext, label) = if wants_aac(&opts.quality_pref) { ("aac", "AAC") } else { ("mp3", "MP3") };
                     let mp3 = !wants_m4a(&opts.quality_pref);
                     if mp3 && ffmpeg_path().is_none() {
                         shared.set_phase("Fetching ffmpeg");
-                        ensure_ffmpeg(&client).await.map_err(|e| anyhow!("MP3 needs FFmpeg, and {e:#}; pick M4A to save the sound as it is"))?;
+                        ensure_ffmpeg(&client).await.map_err(|e| anyhow!("{label} needs FFmpeg, and {e:#}; pick M4A to save the sound as it is"))?;
                     }
                     // MP3: the sound and the MP3 being made live in the
                     // download's work folder ("<name>.dcwork-mp3"), so a
@@ -2214,20 +2217,24 @@ async fn download_inner(
                         }
                     }
                     if mp3 {
-                        shared.set_phase("Converting to MP3");
-                        // The MP3 takes the name asked for ("<title>.mp3"),
+                        shared.set_phase(format!("Converting to {label}"));
+                        // The file takes the name asked for ("<title>.mp3"),
                         // never "<title> (1).mp3".
-                        let own_name = dest.extension().map(|e| e.eq_ignore_ascii_case("mp3")).unwrap_or(false);
-                        let out = if own_name && !dest.exists() { dest.clone() } else { conflict_free_mp3(&dest) };
-                        let work = conv.join("converting.mp3");
-                        job_log(&opts.log_key, "converting to MP3");
-                        ffmpeg_to_mp3(&sound, &work, Some(&shared)).await?;
+                        let own_name = dest.extension().map(|e| e.eq_ignore_ascii_case(ext)).unwrap_or(false);
+                        let out = if own_name && !dest.exists() { dest.clone() } else { conflict_free_ext(&dest, ext) };
+                        let work = conv.join(format!("converting.{ext}"));
+                        job_log(&opts.log_key, format!("converting to {label}"));
+                        if ext == "aac" {
+                            ffmpeg_to_aac(&sound, &work, Some(&shared)).await?;
+                        } else {
+                            ffmpeg_to_mp3(&sound, &work, Some(&shared)).await?;
+                        }
                         if let Err(e) = tokio::fs::rename(&work, &out).await {
                             let _ = tokio::fs::remove_file(&work).await;
-                            return Err(anyhow!("could not name the MP3: {e}"));
+                            return Err(anyhow!("could not name the {label}: {e}"));
                         }
                         let _ = tokio::fs::remove_dir_all(&conv).await;
-                        job_log(&opts.log_key, "MP3 ready");
+                        job_log(&opts.log_key, format!("{label} ready"));
                         if let Some(n) = out.file_name() {
                             mutex_guard(&shared.resolved_name).replace(n.to_string_lossy().into_owned());
                         }

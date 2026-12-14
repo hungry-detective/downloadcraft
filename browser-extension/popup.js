@@ -664,11 +664,11 @@ function linkTextIsWeak(text) {
 // button does); the app fetches it whole, with its sound.
 function socialItem(v, pageUrl) {
   const stem = safeName(v.title || "video", "").replace(/[.]+$/, "") || "video";
-  const opts = [["best", "Best quality"], ["1080p", "1080p"], ["720p", "720p"], ["480p", "480p"], ["360p", "360p"], ["audio-m4a", "Audio (M4A) · fastest"], ["audio", "Audio (MP3)"]].map(([q, label]) => ({
+  const opts = [["best", "Best quality"], ["1080p", "1080p"], ["720p", "720p"], ["480p", "480p"], ["360p", "360p"], ["audio-m4a", "Audio (M4A) · fastest"], ["audio", "Audio (MP3)"], ["audio-aac", "Audio (AAC)"]].map(([q, label]) => ({
     h: parseInt(q, 10) || 0, label, size: 0, url: v.post, browser: null,
     msg: { type: "download", url: v.post, pageUrl: pageUrl || v.post, dur: v.dur || undefined,
-      filename: q === "audio" ? `${stem}.mp3` : q === "audio-m4a" ? `${stem}.m4a` : q === "best" ? `${stem}.mp4` : `${stem} [${q}].mp4`,
-      mime: q === "audio" ? "audio/mpeg" : q === "audio-m4a" ? "audio/mp4" : "video/mp4", quality: q === "best" ? null : q },
+      filename: q === "audio" ? `${stem}.mp3` : q === "audio-m4a" ? `${stem}.m4a` : q === "audio-aac" ? `${stem}.aac` : q === "best" ? `${stem}.mp4` : `${stem} [${q}].mp4`,
+      mime: q === "audio" ? "audio/mpeg" : q === "audio-m4a" ? "audio/mp4" : q === "audio-aac" ? "audio/aac" : "video/mp4", quality: q === "best" ? null : q },
   }));
   const tag = String(v.site || "post").replace(/[.].*$/, "").toUpperCase();
   return { key: `social:${v.post}`, kind: "videos", title: v.title || "Video", thumb: v.thumb, dur: v.dur, tag, link: v.post, page: pageUrl, options: opts, viaApp: true };

@@ -139,6 +139,7 @@ fn queue(sub: &Sub, videos: &[(String, String)]) -> usize {
     let ext = match sub.quality.as_str() {
         "mp3" => "mp3",
         "m4a" => "m4a",
+        "aac" => "aac",
         _ => "mp4",
     };
     let mut ids = Vec::new();
@@ -371,7 +372,7 @@ impl SubsApp {
         let qy = ry + DM_BOX_H + 12.0;
         p.stext(egui::pos2(o.x + x0, o.y + qy + 12.0), egui::Align2::LEFT_CENTER, "Quality for new videos", reg(11.5), pl().dm_lbl);
         let mut cx = o.x + x0 + 150.0;
-        for (k, l) in [("", "Best"), ("1080p", "1080p"), ("720p", "720p"), ("480p", "480p"), ("mp3", "MP3"), ("m4a", "M4A")] {
+        for (k, l) in [("", "Best"), ("1080p", "1080p"), ("720p", "720p"), ("480p", "480p"), ("mp3", "MP3"), ("m4a", "M4A"), ("aac", "AAC")] {
             let w = p.layout_no_wrap(l.to_string(), reg(11.5), pl().dm_dim).size().x + 22.0;
             let r = egui::Rect::from_min_size(egui::pos2(cx, o.y + qy), egui::vec2(w, 24.0));
             let on = self.quality == k;

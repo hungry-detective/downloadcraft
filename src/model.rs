@@ -1139,9 +1139,14 @@ pub fn work_area_rect(ctx: &egui::Context) -> Option<egui::Rect> {
     let monitor = ctx.input(|i| i.viewport().monitor_size);
     #[cfg(windows)]
     {
+        // Points are pixels / (Windows' scale x the interface size): the
+        // same points `OuterPosition` is read in. Windows' scale alone put a
+        // zoomed window (a 4K screen at 200 %) off to the right and down.
+        let zoom = ctx.zoom_factor();
         let scale = ctx
             .input(|i| i.viewport().native_pixels_per_point)
-            .filter(|s| *s > 0.05);
+            .filter(|s| *s > 0.05)
+            .map(|s| s * zoom);
         if let (Some(scale), Some((l, t, r, b))) = (scale, primary_work_area_px()) {
             let rect = egui::Rect::from_min_max(
                 egui::pos2(l / scale, t / scale),
@@ -1312,7 +1317,7 @@ fn on_a_screen(ctx: &egui::Context, p: egui::Pos2) -> bool {
     {
         use windows_sys::Win32::Foundation::POINT;
         use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
-        let scale = ctx.input(|i| i.viewport().native_pixels_per_point).filter(|s| *s > 0.05).unwrap_or(1.0);
+        let scale = ctx.input(|i| i.viewport().native_pixels_per_point).filter(|s| *s > 0.05).unwrap_or(1.0) * ctx.zoom_factor();
         // A little inside the corner: the title bar must be reachable.
         let pt = POINT { x: ((p.x + 40.0) * scale) as i32, y: ((p.y + 10.0) * scale) as i32 };
         !unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONULL) }.is_null()

@@ -574,7 +574,7 @@ impl MergedProgress {
 pub(crate) fn phase_for_line(line: &str) -> Option<&'static str> {
     let l = line.trim_start_matches(['\r', ' ']);
     if l.starts_with("[ExtractAudio]") {
-        return Some("Converting to MP3");
+        return Some("Converting the sound");
     }
     if l.starts_with("[Merger]")
         || l.starts_with("[ffmpeg]")
@@ -851,7 +851,10 @@ pub(crate) async fn download_with_ytdlp(
     if let Some(ip) = source_ip {
         cmd.arg("--source-address").arg(ip.to_string());
     }
-    let format = if wants_audio_only(&opts.quality_pref) {
+    let format = if wants_aac(&opts.quality_pref) {
+        // AAC: YouTube's AAC track first (copied, not re-encoded).
+        "ba[acodec^=mp4a]/ba[ext=m4a]/ba/b".to_string()
+    } else if wants_audio_only(&opts.quality_pref) {
         "ba[ext=m4a]/ba/b".to_string()
     } else if vimeo_needs_audio(url) || opts.require_audio {
         audio_required_format(&opts.quality_pref, merge_ffmpeg.is_some())
@@ -934,7 +937,10 @@ pub(crate) async fn download_with_ytdlp(
         }
         // Audio only: an MP3 (best VBR); without ffmpeg, or when M4A was
         // asked for, the m4a as served.
-        if wants_audio_only(&opts.quality_pref) && !wants_m4a(&opts.quality_pref) {
+        if wants_aac(&opts.quality_pref) {
+            // An AAC track is copied into the .aac; another codec converted.
+            cmd.arg("-x").arg("--audio-format").arg("aac").arg("--audio-quality").arg("192K");
+        } else if wants_audio_only(&opts.quality_pref) && !wants_m4a(&opts.quality_pref) {
             cmd.arg("-x").arg("--audio-format").arg("mp3").arg("--audio-quality").arg(MP3_VBR_QUALITY);
         }
     }

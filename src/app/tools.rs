@@ -409,6 +409,7 @@ impl CraftApp {
                                 let ext = match crate::engine::split_part(&opts.quality_pref).0.to_ascii_lowercase().as_str() {
                                     "mp3" => "mp3",
                                     "m4a" => "m4a",
+                                    "aac" => "aac",
                                     _ => "mp4",
                                 };
                                 disp = Some(crate::engine::sanitize_filename(&format!("{}.{ext}", title.trim())));

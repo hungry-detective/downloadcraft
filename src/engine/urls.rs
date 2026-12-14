@@ -338,11 +338,19 @@ pub(crate) fn social_video_page(raw: &str) -> bool {
 }
 
 /// The extension's "Audio only" choice: yt-dlp fetches the best audio.
-/// The sound alone: "audio" (saved as MP3) or "audio-m4a" (YouTube's own
-/// AAC track as served, no re-encoding).
+/// The sound alone: "audio" (saved as MP3), "audio-m4a" (YouTube's own
+/// AAC track as served, no re-encoding) or "audio-aac" (that AAC track as a
+/// plain .aac file, never Opus).
 pub(crate) fn wants_audio_only(pref: &str) -> bool {
     let p = pref.trim().to_ascii_lowercase();
-    matches!(p.as_str(), "audio" | "mp3" | "audio-m4a" | "m4a")
+    matches!(p.as_str(), "audio" | "mp3" | "audio-m4a" | "m4a" | "audio-aac" | "aac")
+}
+
+/// The sound alone as a plain AAC file (.aac): YouTube's AAC track copied
+/// out of its M4A, or Opus converted when a video has no AAC track.
+pub(crate) fn wants_aac(pref: &str) -> bool {
+    let p = pref.trim().to_ascii_lowercase();
+    matches!(p.as_str(), "audio-aac" | "aac")
 }
 
 /// The sound alone, kept as the M4A YouTube serves (no MP3 conversion).
@@ -353,7 +361,12 @@ pub(crate) fn wants_m4a(pref: &str) -> bool {
 
 /// `dest` as an .mp3 beside it, numbered when that name is taken.
 pub(crate) fn conflict_free_mp3(dest: &std::path::Path) -> std::path::PathBuf {
-    let out = dest.with_extension("mp3");
+    conflict_free_ext(dest, "mp3")
+}
+
+/// `dest` with extension `ext` beside it, numbered when that name is taken.
+pub(crate) fn conflict_free_ext(dest: &std::path::Path, ext: &str) -> std::path::PathBuf {
+    let out = dest.with_extension(ext);
     if out.exists() {
         crate::model::conflict_free_dest(&out)
     } else {
@@ -369,7 +382,23 @@ pub(crate) fn conflict_free_mp3(dest: &std::path::Path) -> std::path::PathBuf {
 pub(crate) const MP3_VBR_QUALITY: &str = "2";
 
 pub(crate) async fn ffmpeg_to_mp3(src: &std::path::Path, out: &std::path::Path, shared: Option<&Arc<SharedState>>) -> Result<()> {
-    let ffmpeg = ffmpeg_path().ok_or_else(|| anyhow!("MP3 needs FFmpeg (Settings -> Plugins)"))?;
+    ffmpeg_sound(src, out, shared, &["-vn", "-c:a", "libmp3lame", "-q:a", MP3_VBR_QUALITY, "-f", "mp3"], "MP3").await
+}
+
+/// `src`'s sound as a plain AAC file (ADTS, ".aac") at `out`: YouTube's
+/// AAC track is copied as it is (no quality lost, a second or two); a sound
+/// in another codec (Opus) is converted to AAC at 192 kbit/s.
+pub(crate) async fn ffmpeg_to_aac(src: &std::path::Path, out: &std::path::Path, shared: Option<&Arc<SharedState>>) -> Result<()> {
+    if ffmpeg_sound(src, out, shared, &["-vn", "-c:a", "copy", "-f", "adts"], "AAC").await.is_ok() {
+        return Ok(());
+    }
+    ffmpeg_sound(src, out, shared, &["-vn", "-c:a", "aac", "-b:a", "192k", "-f", "adts"], "AAC").await
+}
+
+/// Runs FFmpeg on `src`'s sound with `args` into `out`, showing
+/// "Converting to <label> · N%" on the row.
+async fn ffmpeg_sound(src: &std::path::Path, out: &std::path::Path, shared: Option<&Arc<SharedState>>, args: &[&str], label: &str) -> Result<()> {
+    let ffmpeg = ffmpeg_path().ok_or_else(|| anyhow!("{label} needs FFmpeg (Settings -> Plugins)"))?;
     // The sound's length, so the row can say how far the conversion is: a
     // two-hour recording takes minutes, and a still "Downloading" looked hung.
     // YouTube's sound is a fragmented MP4, whose length the headers leave
@@ -388,7 +417,7 @@ pub(crate) async fn ffmpeg_to_mp3(src: &std::path::Path, out: &std::path::Path, 
     }
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-y", "-i"])
         .arg(src)
-        .args(["-vn", "-c:a", "libmp3lame", "-q:a", MP3_VBR_QUALITY, "-f", "mp3"])
+        .args(args)
         .arg(out)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -414,7 +443,7 @@ pub(crate) async fn ffmpeg_to_mp3(src: &std::path::Path, out: &std::path::Path, 
                 let pct = ((us / 1e6) / t * 100.0).clamp(0.0, 99.0) as u32;
                 if pct != shown {
                     shown = pct;
-                    sh.set_phase(format!("Converting to MP3 · {pct}%"));
+                    sh.set_phase(format!("Converting to {label} · {pct}%"));
                 }
             }
         }
@@ -423,7 +452,7 @@ pub(crate) async fn ffmpeg_to_mp3(src: &std::path::Path, out: &std::path::Path, 
     let err = err_task.await.unwrap_or_default();
     if !status.success() {
         let _ = tokio::fs::remove_file(out).await;
-        return Err(anyhow!("making the MP3 failed: {}", err.lines().last().unwrap_or("FFmpeg error")));
+        return Err(anyhow!("making the {label} failed: {}", err.lines().last().unwrap_or("FFmpeg error")));
     }
     Ok(())
 }

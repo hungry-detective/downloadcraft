@@ -149,6 +149,9 @@ pub fn set_hwnd(hwnd: isize) {
     if hwnd != 0 {
         if HWND.swap(hwnd, Ordering::SeqCst) != hwnd {
             round_corners(hwnd);
+            // Calm bursts of setting/display changes, keep a parked window
+            // parked, and name Windows' messages in freeze reports.
+            crate::platform::calm_messages(hwnd);
         }
     }
 }
@@ -248,6 +251,7 @@ pub fn start_keepalive() {
                 nudge_paint();
             }
             seen = now;
+            keep_parked();
             // Windows re-derives the non-client frame from the system theme in
             // a few situations (show after hide, composition changes). Re-send
             // the caption colours every couple of seconds so an explicit light
@@ -258,6 +262,43 @@ pub fn start_keepalive() {
             }
         }
     });
+}
+
+/// A parked window must stay parked and un-minimized: something else (a
+/// shelf or app bar re-placing itself, "show desktop") can minimize it, and
+/// Windows then shows a minimized borderless tool window as a tiny strip at
+/// the bottom of the screen, with no frames running behind it (no paint).
+/// Put it back off-screen, restored, without waiting on the window.
+fn keep_parked() {
+    let hwnd = HWND.load(Ordering::SeqCst);
+    if hwnd == 0 || !PARKED.load(Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        let mut r = win32::Rect::default();
+        let off = win32::GetWindowRect(hwnd, &mut r) != 0 && r.left <= win32::OFFSCREEN + 64;
+        if win32::IsIconic(hwnd) != 0 {
+            win32::ShowWindowAsync(hwnd, win32::SW_SHOWNOACTIVATE);
+        } else if off {
+            return;
+        }
+        win32::SetWindowPos(
+            hwnd,
+            0,
+            win32::OFFSCREEN,
+            win32::OFFSCREEN,
+            0,
+            0,
+            win32::SWP_NOSIZE | win32::SWP_NOZORDER | win32::SWP_NOACTIVATE | win32::SWP_ASYNCWINDOWPOS,
+        );
+    }
+}
+
+/// A placement worth coming back to: a normal-sized window on the screen
+/// (not a minimized strip, not the off-screen spot).
+fn good_placement(p: &win32::WindowPlacement) -> bool {
+    let r = &p.normal_position;
+    r.right - r.left >= 400 && r.bottom - r.top >= 250 && r.left > win32::OFFSCREEN + 64
 }
 
 /// Park the main window off-screen: still visible (so the frame loop keeps
@@ -284,8 +325,12 @@ pub fn park() {
         } else {
             None
         };
+        // Keep the last good placement when this one is not (parked again
+        // while squeezed or minimized): coming back tiny is worse.
         if let Ok(mut slot) = PLACEMENT.lock() {
-            *slot = saved;
+            if saved.as_ref().is_some_and(good_placement) || slot.is_none() {
+                *slot = saved;
+            }
         }
         // Un-minimize/un-maximize so the move off-screen sticks (a maximized
         // window ignores SetWindowPos), then hide -> retag -> show so the
@@ -349,6 +394,7 @@ pub fn show() {
                 );
             }
         }
+        crate::platform::fit_on_screen(hwnd);
         force_foreground(hwnd);
         // Showing a hidden window can make DWM rebuild the frame with the OS
         // theme; put our caption colours back before the user sees it.
@@ -387,6 +433,7 @@ pub fn restore() {
                 );
             }
         }
+        crate::platform::fit_on_screen(hwnd);
         win32::ShowWindow(hwnd, win32::SW_SHOWNOACTIVATE);
         refresh_titlebar();
     }
@@ -751,6 +798,7 @@ mod win32 {
         pub fn InvalidateRect(hwnd: isize, rect: *const Rect, erase: i32) -> i32;
         pub fn RedrawWindow(hwnd: isize, rect: *const Rect, region: isize, flags: u32) -> i32;
         pub fn IsIconic(hwnd: isize) -> i32;
+        pub fn ShowWindowAsync(hwnd: isize, cmd: i32) -> i32;
         pub fn SetActiveWindow(hwnd: isize) -> isize;
         pub fn SetFocus(hwnd: isize) -> isize;
         pub fn keybd_event(vk: u8, scan: u8, flags: u32, extra: usize);
@@ -857,6 +905,7 @@ mod win32 {
     pub const SW_SHOWNORMAL: i32 = 1;
     pub const SW_SHOWMINIMIZED: u32 = 2;
     pub const SW_SHOWNOACTIVATE: i32 = 4;
+    pub const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
     pub const SW_SHOW: i32 = 5;
     pub const SW_RESTORE: i32 = 9;
     pub const GWL_EXSTYLE: i32 = -20;

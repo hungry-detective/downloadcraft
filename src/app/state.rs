@@ -466,10 +466,11 @@ impl CraftApp {
         if let Some(path) = Self::ui_state_path() {
             if let Ok(data) = std::fs::read_to_string(path) {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&data) {
+                    self.ui_scale_auto = v.get("ui_scale").is_none();
                     self.ui_scale = v
                         .get("ui_scale")
                         .and_then(|x| x.as_u64())
-                        .map_or(1.0, |pct| (pct.clamp(75, 200) as f32) / 100.0);
+                        .map_or(1.0, |pct| (pct.clamp(75, 300) as f32) / 100.0);
                     if let Some(arr) = v.get("columns").and_then(|c| c.as_array()) {
                         let mut order = Vec::new();
                         for item in arr {

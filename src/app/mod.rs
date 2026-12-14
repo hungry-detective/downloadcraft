@@ -456,6 +456,9 @@ pub struct CraftApp {
     os_caption: bool,
     /// Interface size (Settings → Appearance), as an egui zoom factor.
     ui_scale: f32,
+    /// No interface size saved yet: a big screen at Windows' 100 % (a 4K
+    /// monitor) picks a larger one once the monitor is known.
+    ui_scale_auto: bool,
     /// Start with Windows (on by default); the Run entry follows this copy.
     start_with_windows: bool,
     /// Launched at sign-in: go to the tray as soon as the window exists.
@@ -769,6 +772,7 @@ impl CraftApp {
             close_to_tray: cfg!(windows),
             os_caption: crate::platform::system_title_bar(),
             ui_scale: 1.0,
+            ui_scale_auto: true,
             start_with_windows: cfg!(windows),
             start_hidden: crate::autostart::is_startup_launch(&std::env::args().collect::<Vec<_>>()),
             startup_frames: 0,
@@ -1586,7 +1590,7 @@ fn breath(elapsed: f64) -> f32 {
 
 /// The qualities the Add dialog offers for a YouTube link: (preference the
 /// engine reads, label).
-const YT_QUALITIES: [(&str, &str); 9] = [
+const YT_QUALITIES: [(&str, &str); 10] = [
     ("", "Best"),
     ("2160p", "2160p (4K)"),
     ("1440p", "1440p"),
@@ -1598,6 +1602,8 @@ const YT_QUALITIES: [(&str, &str); 9] = [
     // and keeps the original quality; MP3 is made from it afterwards.
     ("m4a", "Audio (M4A) · fastest"),
     ("mp3", "Audio (MP3)"),
+    // AAC as a plain .aac (YouTube's own AAC track, never Opus).
+    ("aac", "Audio (AAC)"),
 ];
 
 /// A quality of `YT_QUALITIES` the video has: Best and the sound always;
@@ -1870,8 +1876,22 @@ impl eframe::App for CraftApp {
         self.man.begin(ctx);
         // Interface size: text, icons and spacing grow together, so nothing
         // laid out by hand drifts from its hit area.
-        if (ctx.zoom_factor() - self.ui_scale).abs() > 0.001 {
+        if self.ui_scale_auto {
+            if let Some(m) = ctx.input(|i| i.viewport().monitor_size) {
+                self.ui_scale_auto = false;
+                // The monitor's width at Windows' own scale.
+                let wide = m.x * ctx.zoom_factor();
+                if wide >= 4400.0 {
+                    self.ui_scale = 2.0;
+                } else if wide >= 3200.0 {
+                    self.ui_scale = 1.5;
+                }
+            }
+        }
+        let old_zoom = ctx.zoom_factor();
+        if (old_zoom - self.ui_scale).abs() > 0.001 {
             ctx.set_zoom_factor(self.ui_scale);
+            self.fit_window_to_zoom(ctx, old_zoom);
         }
         // Borderless window: the edges resize it (see `handle_window_edges`).
         self.handle_window_edges(ctx);
@@ -2211,24 +2231,33 @@ impl eframe::App for CraftApp {
                 // turn into a window drag.
                 let mut live: Vec<egui::Rect> = Vec::new();
 
+                // Where the window buttons start: the brand and the menus
+                // stop before it, so a narrow window (one squeezed by a
+                // work-area change) never draws its name over Close.
+                let room = if self.os_caption { bar.right() } else { bar.right() - (WIN_BTN_W * 3.0 + 4.0) } - 4.0;
+
                 // ---- brand: the dialog mark + the product name ----
                 let mark = egui::Rect::from_center_size(
                     egui::pos2(bar.left() + 9.0, cy),
                     egui::Vec2::splat(18.0),
                 );
-                crate::dm::dm_mark(&p, mark);
                 let name = p.layout_no_wrap(
                     crate::model::APP_NAME.to_owned(),
                     crate::fonts::semi(13.0),
                     pl().txt,
                 );
-                p.galley(
-                    egui::pos2(mark.right() + 6.0, cy - name.size().y / 2.0),
-                    name.clone(),
-                    pl().txt,
-                );
                 let mut x = mark.right() + 6.0 + name.size().x + 11.0;
-                p.vline(x, (cy - 9.0)..=(cy + 9.0), egui::Stroke::new(1.0_f32, pl().card_bd));
+                if mark.right() <= room {
+                    crate::dm::dm_mark(&p, mark);
+                }
+                if x <= room {
+                    p.galley(
+                        egui::pos2(mark.right() + 6.0, cy - name.size().y / 2.0),
+                        name.clone(),
+                        pl().txt,
+                    );
+                    p.vline(x, (cy - 9.0)..=(cy + 9.0), egui::Stroke::new(1.0_f32, pl().card_bd));
+                }
                 x += 9.0;
 
                 // ---- menus (`.menu-item`): the same dropdowns, now up here ----
@@ -2239,6 +2268,9 @@ impl eframe::App for CraftApp {
                         egui::pos2(x, cy - 12.0),
                         egui::vec2(gsz.x + 12.0, 24.0),
                     );
+                    if r.right() > room {
+                        break;
+                    }
                     let hov = self.man.hover(&r);
                     // With a menu open, pointing at another menu opens that
                     // one, as in every Windows menu bar (issue #39).
@@ -5295,7 +5327,44 @@ impl eframe::App for CraftApp {
 }
 
 impl CraftApp {
-
+    /// The interface size changed: the window grows (or shrinks) with it, so
+    /// the content keeps the room it had, and its least size follows (a 4K
+    /// screen at 200 % could not make the window big enough). Capped to the
+    /// monitor; a maximized window is left alone.
+    fn fit_window_to_zoom(&mut self, ctx: &egui::Context, old_zoom: f32) {
+        let info = ctx.input(|i| i.viewport().clone());
+        let k = self.ui_scale / old_zoom.max(0.1);
+        // The new zoom takes effect next frame: this frame's commands, like
+        // the monitor and window sizes read here, are in the old zoom's
+        // points. The least size is 840x480 points of the new zoom.
+        let cap = |v: egui::Vec2, f: f32| info.monitor_size.map_or(v, |m| v.min(m * f));
+        let least = cap(egui::vec2(840.0, 480.0) * k, 0.9);
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(least));
+        if info.maximized == Some(true) || info.fullscreen == Some(true) || crate::tray::is_parked() {
+            return;
+        }
+        if let Some(r) = info.inner_rect {
+            let want = cap(r.size() * k, 0.92).max(least);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(want));
+            // Placed in the same frame and the same points as the new size:
+            // right after start in the middle of the work area, later where
+            // it is, kept inside the work area.
+            let outer = info.outer_rect.unwrap_or(r);
+            let extra = outer.size() - r.size();
+            let size = want + extra;
+            if let Some(work) = crate::model::work_area_rect(ctx) {
+                let at = if ctx.cumulative_pass_nr() < 60 {
+                    work.center() - size / 2.0
+                } else {
+                    outer.min
+                };
+                let x = at.x.min(work.max.x - size.x).max(work.min.x);
+                let y = at.y.min(work.max.y - size.y).max(work.min.y);
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+                self.placement_done = true;
+            }
+        }
+    }
 }
 
 /// Byte counts cannot override a failed audio/duration/checksum validation.

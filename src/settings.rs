@@ -38,9 +38,25 @@ const PANES: &[(&str, &str)] = &[
 /// group boxes, check boxes and plain buttons. Set each frame from the look.
 static CLASSIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The saved theme is the Classic look (the window is sized for it).
+/// The saved theme is the Classic look and its Settings are the tabbed
+/// Options dialog (the window is sized for it).
 fn classic_look() -> bool {
-    crate::model::ui_pref_str("theme", "").starts_with("classic")
+    crate::model::ui_pref_str("theme", "").starts_with("classic") && classic_options()
+}
+
+/// Classic's Settings as the tabbed Options dialog (default) or as the
+/// categorized pages every other look has (issue #54).
+fn classic_options() -> bool {
+    crate::model::ui_pref_bool("classic_options", true)
+}
+
+/// Switch Classic's Settings layout and size the window for it.
+fn set_classic_options(ctx: &egui::Context, on: bool) {
+    crate::model::ui_pref_set_bool("classic_options", on);
+    let title = if crate::platform::system_title_bar() { 0.0 } else { TITLE_H };
+    let size = if on { egui::vec2(452.0, CLASSIC_OPTIONS_H + title) } else { egui::vec2(640.0, 460.0 + title) } * settings_scale();
+    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(if on { egui::vec2(420.0, 420.0) } else { egui::vec2(560.0, 400.0) }));
+    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
 }
 
 fn classic() -> bool {
@@ -1249,7 +1265,7 @@ const CLASSIC_OPTIONS_H: f32 = 510.0;
 
 /// Smallest and largest interface size, in percent (Appearance → Interface size).
 const UI_SCALE_MIN: u32 = 75;
-const UI_SCALE_MAX: u32 = 200;
+const UI_SCALE_MAX: u32 = 300;
 
 /// The saved interface size as a zoom factor: Settings follows it too
 /// (issue #10), not only the main window.
@@ -1389,7 +1405,7 @@ impl eframe::App for SettingsApp {
             own_title_bar(ctx);
         }
         let t = tok();
-        CLASSIC.store(crate::skins::active() == "classic", std::sync::atomic::Ordering::Relaxed);
+        CLASSIC.store(crate::skins::active() == "classic" && classic_options(), std::sync::atomic::Ordering::Relaxed);
         if classic() {
             self.classic_frame(ctx);
             if self.ytdlp_busy || self.ffmpeg_busy {
@@ -1499,6 +1515,10 @@ impl eframe::App for SettingsApp {
                     }
                     if button(ui, "Save", true).clicked() {
                         save_now = true;
+                    }
+                    // Classic look: back to its tabbed Options dialog.
+                    if crate::skins::active() == "classic" && button(ui, "Classic view", false).clicked() {
+                        set_classic_options(ctx, true);
                     }
                 });
                 if save_now {
@@ -1726,6 +1746,9 @@ impl SettingsApp {
                         .layout(egui::Layout::right_to_left(egui::Align::Center)),
                 );
                 foot_ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                if c_btn(&mut foot_ui, "Categories", true, 86.0) {
+                    set_classic_options(ctx, false);
+                }
                 if c_btn(&mut foot_ui, "Help", true, 76.0) {
                     crate::platform::open_url("https://github.com/hungry-detective/downloadcraft#readme");
                 }
@@ -4993,7 +5016,7 @@ impl SettingsApp {
                 crate::model::ui_pref_set_u64("ui_scale", *scale as u64);
             }
             ui.add_space(4.0);
-            hint(ui, "Text, icons and spacing of the main window and this Settings window, from 75% to 200%. Applies as soon as you let go of the slider.");
+            hint(ui, "Text, icons and spacing of the main window and this Settings window, from 75% to 300% (Ctrl + and Ctrl - in the main window too). The main window grows with it. Applies as soon as you let go of the slider.");
         });
 
         // ---- Draw with: the graphics the windows are drawn with ----

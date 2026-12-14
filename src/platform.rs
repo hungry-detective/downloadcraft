@@ -1321,7 +1321,22 @@ unsafe fn hook_frame_off(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        let borderless = !FRAMED_PROCESS.load(std::sync::atomic::Ordering::Relaxed);
+        let borderless = GUARD_ON.load(std::sync::atomic::Ordering::Relaxed) && !FRAMED_PROCESS.load(std::sync::atomic::Ordering::Relaxed);
+        let main = hwnd as isize == crate::tray::hwnd();
+        let parked = main && crate::tray::is_parked();
+        // In the tray the window stays where it was parked, never minimized:
+        // a minimized borderless tool window shows as a tiny strip at the
+        // bottom of the screen and runs no frames.
+        if parked && msg == WM_SYSCOMMAND && (wp & 0xFFF0) as u32 == SC_MINIMIZE {
+            return 0;
+        }
+        if parked && msg == WM_WINDOWPOSCHANGING {
+            let pos = lp as *mut WINDOWPOS;
+            if !pos.is_null() && (*pos).flags & SWP_NOMOVE == 0 && (*pos).x > -32000 + 64 {
+                (*pos).x = -32000;
+                (*pos).y = -32000;
+            }
+        }
         let mut lp = lp;
         if borderless && msg == WM_STYLECHANGING && wp as i32 == GWL_STYLE {
             let ss = lp as *mut STYLESTRUCT;
@@ -1376,12 +1391,91 @@ unsafe fn hook_frame_off(hwnd: windows_sys::Win32::Foundation::HWND) {
                 return r;
             }
         }
+        // Bursts: a shelf or app bar re-placing itself sends "a setting
+        // changed" (the work area) and "the display changed" ten times a
+        // second, for minutes. Each one is held until 150 ms pass without
+        // another, and at most one a second gets through meanwhile.
+        if matches!(msg, WM_SETTINGCHANGE | WM_DISPLAYCHANGE) && !CALM_DELIVERING.get() {
+            let text = if msg == WM_SETTINGCHANGE && lp != 0 { Some(wide_copy(lp as *const u16)) } else { None };
+            let deliver_now = CALM_PENDING.lock().map(|mut held| {
+                let at = held.iter().position(|h| h.hwnd == hwnd as usize && h.msg == msg);
+                match at {
+                    Some(i) if held[i].since.elapsed() >= std::time::Duration::from_secs(1) => {
+                        held.remove(i);
+                        true
+                    }
+                    Some(i) => {
+                        held[i].wp = wp;
+                        held[i].lp = lp;
+                        held[i].text = text;
+                        false
+                    }
+                    None => {
+                        held.push(Held { hwnd: hwnd as usize, msg, wp, lp, text, since: std::time::Instant::now() });
+                        false
+                    }
+                }
+            }).unwrap_or(true);
+            if !deliver_now {
+                SetTimer(hwnd, CALM_TIMER + msg as usize, 150, None);
+                return 0;
+            }
+        }
+        if msg == WM_TIMER && (wp == CALM_TIMER + WM_SETTINGCHANGE as usize || wp == CALM_TIMER + WM_DISPLAYCHANGE as usize) {
+            KillTimer(hwnd, wp);
+            let m = (wp - CALM_TIMER) as u32;
+            let held = CALM_PENDING.lock().ok().and_then(|mut held| {
+                let i = held.iter().position(|h| h.hwnd == hwnd as usize && h.msg == m)?;
+                Some(held.remove(i))
+            });
+            if let Some(h) = held {
+                let lp = h.text.as_ref().map(|t| t.as_ptr() as LPARAM).unwrap_or(h.lp);
+                CALM_DELIVERING.set(true);
+                proc(hwnd, m, h.wp, lp);
+                CALM_DELIVERING.set(false);
+            }
+            return 0;
+        }
+        // A freeze report names what the window was doing: a frame (the
+        // app's own steps, then "showing the frame") or one of Windows'
+        // messages; between them it waits for the next message.
+        let label = match msg {
+            WM_PAINT => None,
+            WM_SETTINGCHANGE => Some("handling a Windows message (a setting changed)"),
+            WM_DISPLAYCHANGE => Some("handling a Windows message (the display changed)"),
+            WM_DPICHANGED => Some("handling a Windows message (the screen scale changed)"),
+            WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED | WM_SIZE | WM_MOVE | WM_GETMINMAXINFO | WM_NCCALCSIZE => {
+                Some("handling a Windows message (the window moved or changed size)")
+            }
+            WM_SYSCOMMAND => Some("handling a Windows message (a window command)"),
+            WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED | WM_STYLECHANGING | WM_STYLECHANGED => {
+                Some("handling a Windows message (the window's style)")
+            }
+            _ => Some("handling a Windows message"),
+        };
+        if main {
+            if let Some(l) = label {
+                crate::crash::step(l);
+            }
+        }
         let r = call(lp);
-        if msg == WM_SETTINGCHANGE {
+        if main {
+            crate::crash::step("waiting for Windows messages");
+        }
+        let work_area = msg == WM_SETTINGCHANGE && wp as u32 == SPI_SETWORKAREA;
+        // Re-theme after a real setting change (light/dark), never on a
+        // work-area change: that redid the theme and redrew the frame
+        // (SWP_FRAMECHANGED: a resize and a new frame) on every message.
+        if msg == WM_SETTINGCHANGE && GUARD_ON.load(std::sync::atomic::Ordering::Relaxed) && !work_area {
             if let Ok(mut t) = THEMED.lock() {
                 t.retain(|(w, _)| *w != hwnd as usize);
             }
             keep_theme(hwnd);
+        }
+        // The work area or the display changed: an on-screen main window
+        // must still be a usable size on its monitor.
+        if main && !parked && (work_area || msg == WM_DISPLAYCHANGE) {
+            fit_on_screen(hwnd as isize);
         }
         r
     }
@@ -1402,6 +1496,112 @@ unsafe fn hook_frame_off(hwnd: windows_sys::Win32::Foundation::HWND) {
         }
     }
 }
+
+/// A setting/display change held back while more of them arrive.
+#[cfg(windows)]
+struct Held {
+    hwnd: usize,
+    msg: u32,
+    wp: usize,
+    lp: isize,
+    /// WM_SETTINGCHANGE's text (the setting's name), copied: the sender's
+    /// pointer is only good during its own call.
+    text: Option<Vec<u16>>,
+    since: std::time::Instant,
+}
+
+#[cfg(windows)]
+static CALM_PENDING: std::sync::Mutex<Vec<Held>> = std::sync::Mutex::new(Vec::new());
+#[cfg(windows)]
+const CALM_TIMER: usize = 0xDC00_0000;
+#[cfg(windows)]
+thread_local! {
+    static CALM_DELIVERING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A copy of a zero-ended UTF-16 string (at most 1024 units), with its zero.
+#[cfg(windows)]
+unsafe fn wide_copy(p: *const u16) -> Vec<u16> {
+    let mut v = Vec::new();
+    for i in 0..1024 {
+        let c = *p.add(i);
+        v.push(c);
+        if c == 0 {
+            return v;
+        }
+    }
+    v.push(0);
+    v
+}
+
+/// The main window's message calming (see `hook_frame_off`), on every
+/// Windows version. Called once the window exists.
+#[cfg(windows)]
+pub fn calm_messages(hwnd: isize) {
+    if std::env::var_os("DOWNLOADCRAFT_BORDERLESS_GUARD").is_some_and(|v| v == "0") {
+        return;
+    }
+    // SAFETY: this process's own window; the hook keeps the old procedure.
+    unsafe { hook_frame_off(hwnd as windows_sys::Win32::Foundation::HWND) }
+}
+
+#[cfg(not(windows))]
+pub fn calm_messages(_hwnd: isize) {}
+
+/// Keep a restored main window usable on its monitor: when it is smaller
+/// than the app's least size (a minimized strip, a squeeze by a work-area
+/// change) or mostly off the work area, size and move it inside the
+/// monitor's current work area. Leaves maximized, minimized and parked
+/// windows alone, and a window that fits is not touched (no resize loop).
+#[cfg(windows)]
+pub fn fit_on_screen(hwnd: isize) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let h = hwnd as windows_sys::Win32::Foundation::HWND;
+    // SAFETY: plain queries and one move of this process's own window.
+    unsafe {
+        if h.is_null() || IsIconic(h) != 0 || IsZoomed(h) != 0 {
+            return;
+        }
+        let mut r: RECT = std::mem::zeroed();
+        if GetWindowRect(h, &mut r) == 0 || r.left <= -10000 {
+            return;
+        }
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 {
+            return;
+        }
+        let work = mi.rcWork;
+        let (ww, wh) = (work.right - work.left, work.bottom - work.top);
+        if ww < 200 || wh < 150 {
+            return;
+        }
+        let dpi = GetDpiForWindow(h).max(96) as i32;
+        let (min_w, min_h) = ((640 * dpi / 96).min(ww), (400 * dpi / 96).min(wh));
+        let (w0, h0) = (r.right - r.left, r.bottom - r.top);
+        let shown = r.right.min(work.right) - r.left.max(work.left);
+        let tiny = w0 < min_w || h0 < min_h;
+        let off = shown < 120 || r.top < work.top || r.top > work.bottom - 40;
+        if !tiny && !off {
+            return;
+        }
+        let (w, hh) = if tiny {
+            // Back to the app's normal size (920x500), within the work area.
+            ((920 * dpi / 96).min(ww), (500 * dpi / 96).min(wh))
+        } else {
+            (w0.min(ww), h0.min(wh))
+        };
+        let x = r.left.clamp(work.left, work.right - w);
+        let y = r.top.clamp(work.top, work.bottom - hh);
+        SetWindowPos(h, std::ptr::null_mut(), x, y, w, hh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn fit_on_screen(_hwnd: isize) {}
 
 /// Windows whose visual style was set, and for which colour.
 #[cfg(windows)]

@@ -1142,8 +1142,9 @@ impl CraftApp {
         }
         if zin || zout || zreset {
             let pct = (self.ui_scale * 100.0).round() as i64;
-            let pct = if zreset { 100 } else if zin { pct + 10 } else { pct - 10 }.clamp(75, 200);
+            let pct = if zreset { 100 } else if zin { pct + 10 } else { pct - 10 }.clamp(75, 300);
             self.ui_scale = pct as f32 / 100.0;
+            self.ui_scale_auto = false;
             crate::model::ui_pref_set_u64("ui_scale", pct as u64);
             return;
         }

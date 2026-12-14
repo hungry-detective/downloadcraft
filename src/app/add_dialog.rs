@@ -145,7 +145,7 @@ impl CraftApp {
                 // light): a video, music (a YouTube link as MP3/M4A
                 // too), an archive, a program, a picture, a document.
                 let kind = if is_youtube_video_link(self.add_url.trim()) {
-                    if matches!(self.add_quality.trim().to_ascii_lowercase().as_str(), "mp3" | "m4a") { "Music" } else { "Video" }
+                    if matches!(self.add_quality.trim().to_ascii_lowercase().as_str(), "mp3" | "m4a" | "aac") { "Music" } else { "Video" }
                 } else {
                     category_of(self.add_file.trim())
                 };
@@ -176,6 +176,7 @@ impl CraftApp {
                             "" => "Best",
                             "m4a" => "M4A",
                             "mp3" => "MP3",
+                            "aac" => "AAC",
                             _ => l.split(' ').next().unwrap_or(l),
                         })
                         .unwrap_or("Best");

@@ -7,7 +7,7 @@
   // Must match manifest version + background.js EXT_VER. The background
   // rejects messages from any other version with a "reload this tab"
   // error, so a stale script can never fail mysteriously.
-  const EXT_VER = "0.11.46";
+  const EXT_VER = "0.11.47";
   // Promise-style calls (the `await api.*` one below) go through this handle
   // so one file serves both engines: Firefox exposes the promise-returning
   // `browser` namespace, Chrome only has `chrome` (promise-capable under MV3).
@@ -3394,6 +3394,11 @@
       label: "♪ MP3",
       tip: `Audio only, as MP3${audioSize ? " · about " + fmtSize(Math.round(audioSize * 1.5)) : ""} — the app saves the sound and converts it (takes a little longer)`,
       send: () => { rememberQuality("audio"); sendDownload(location.href, `${stem}.mp3`, "audio/mpeg", null, null, "audio", info.audioDur || null); },
+    });
+    api.addChip({
+      label: "♪ AAC",
+      tip: `Audio only, as AAC${audioSize ? " · " + fmtSize(audioSize) : ""} — YouTube's own AAC sound track in a plain .aac file (never Opus)`,
+      send: () => { rememberQuality("audio"); sendDownload(location.href, `${stem}.aac`, "audio/aac", audioSize || null, null, "audio-aac", info.audioDur || null); },
     });
     api.addChip({
       label: "⏺ " + dcT("chipRecord", "Record"),
