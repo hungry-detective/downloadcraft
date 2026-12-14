@@ -1,4 +1,71 @@
-# Download Craft 0.11.29
+# Download Craft 0.11.30
+
+## What's new
+
+- **YouTube as AAC.** A new "Audio (AAC)" choice (Add download, the
+  extension's YouTube panel and popup, Subscriptions) saves YouTube's own
+  AAC sound track as a plain .aac file: copied as it is, so it is quick
+  and keeps the original quality. A video with only Opus sound is
+  converted to AAC.
+- **Big screens.** The interface size (Settings → Appearance, or Ctrl +
+  and Ctrl - in the main window) now goes up to 300%, and the window grows
+  with it, so the content keeps its room. A 4K screen at Windows' 100%
+  scaling starts at 150-200% until you pick a size.
+- **Classic layout: categorized Settings** (#54). The tabbed Options window
+  has a "Categories" button that opens the categorized Settings pages
+  (Remote control is under Appearance); "Classic view" goes back.
+
+## Fixes
+
+- **"The window stopped responding" while in the tray** (#50, #51, #52,
+  #53, #55, #56). When another program changes the screen's work area or
+  display many times a second (a shelf or app bar re-placing itself, a
+  game starting), the app redid its window frame for each change. It now
+  waits for the changes to settle and handles them once, and never
+  redraws its frame for a work-area change.
+- **The main window could become a tiny strip** at the bottom of the
+  screen, with its name over the Close button. A window in the tray now
+  stays there (it can't be minimized or moved on screen by other
+  programs), comes back at its last normal size, inside the screen, and
+  the title never runs under the window buttons.
+- **Zoomed windows opened off-centre** (to the right and down, sometimes
+  partly off the screen) at an interface size above 100%.
+- Freeze reports now name what Windows asked the window to do, so any
+  freeze left is easier to find.
+
+## Install
+
+**Windows 10/11.** Run `DownloadCraft-0.11.30-windows-x64-setup.exe` (installs
+for your user, no administrator rights), or extract
+`DownloadCraft-0.11.30-windows-x64-portable.zip` and run `download_craft.exe`.
+Already installed: About → Check again.
+
+**macOS 12+.** Unzip `DownloadCraft-0.11.30-macos-Universal.zip` and move
+`Download Craft.app` into Applications. This build is not notarized: right-click
+→ Open the first time.
+
+**Linux (x86-64, glibc 2.28+).** Ubuntu/Debian/Mint: install
+`downloadcraft_0.11.30_amd64.deb`; Fedora: install
+`downloadcraft-0.11.30-1.x86_64.rpm`; other distributions can use
+`DownloadCraft-0.11.30-x86_64.AppImage`.
+
+**Browser extensions.** Firefox: install
+[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
+or load `DownloadCraft-Firefox-0.11.47.xpi` from
+`about:debugging#/runtime/this-firefox`. Edge: install
+[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
+Chrome and Brave: extract `DownloadCraft-Chrome-0.11.47.zip` and load the
+extracted folder in `chrome://extensions`. With the app running, the
+extension updates itself.
+
+**Server (NAS, home server).** `docker run -d -p 8765:8765 -p 6881:6881 -v dc-data:/data
+-v /path/to/downloads:/downloads ghcr.io/hungry-detective/downloadcraft:0.11.30`, then
+`docker logs` for the address and pairing code. Or run `download_craft --server`.
+
+Settings and queued downloads carry over between versions. Settings → Plugins
+provides yt-dlp, FFmpeg and the JavaScript runtime when needed.
+
+# Earlier: Download Craft 0.11.29
 
 ## What's new
 
@@ -33,38 +100,6 @@
   it now shows what has arrived and "Paused".
 - **Command line:** `get <link> -o <folder>` saves into the folder (it
   failed at 100% with "Access is denied").
-
-## Install
-
-**Windows 10/11.** Run `DownloadCraft-0.11.29-windows-x64-setup.exe` (installs
-for your user, no administrator rights), or extract
-`DownloadCraft-0.11.29-windows-x64-portable.zip` and run `download_craft.exe`.
-Already installed: About → Check again.
-
-**macOS 12+.** Unzip `DownloadCraft-0.11.29-macos-Universal.zip` and move
-`Download Craft.app` into Applications. This build is not notarized: right-click
-→ Open the first time.
-
-**Linux (x86-64, glibc 2.28+).** Ubuntu/Debian/Mint: install
-`downloadcraft_0.11.29_amd64.deb`; Fedora: install
-`downloadcraft-0.11.29-1.x86_64.rpm`; other distributions can use
-`DownloadCraft-0.11.29-x86_64.AppImage`.
-
-**Browser extensions.** Firefox: install
-[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
-or load `DownloadCraft-Firefox-0.11.46.xpi` from
-`about:debugging#/runtime/this-firefox`. Edge: install
-[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
-Chrome and Brave: extract `DownloadCraft-Chrome-0.11.46.zip` and load the
-extracted folder in `chrome://extensions`. With the app running, the
-extension updates itself.
-
-**Server (NAS, home server).** `docker run -d -p 8765:8765 -p 6881:6881 -v dc-data:/data
--v /path/to/downloads:/downloads ghcr.io/hungry-detective/downloadcraft:0.11.29`, then
-`docker logs` for the address and pairing code. Or run `download_craft --server`.
-
-Settings and queued downloads carry over between versions. Settings → Plugins
-provides yt-dlp, FFmpeg and the JavaScript runtime when needed.
 
 # Earlier: Download Craft 0.11.28
 

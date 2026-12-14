@@ -17,15 +17,15 @@ yt-dlp, and an extension that works with the app — or on its own.
 
 <br>
 
-[![Download for Windows](https://img.shields.io/badge/Download-Windows-0078D4?style=for-the-badge&logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHZpZXdCb3g9JzAgMCAyNCAyNCc+PHBhdGggZmlsbD0nd2hpdGUnIGQ9J00yIDQuMmw4LjUtMS4ydjguNEgyek0xMS42IDIuOUwyMiAxLjV2OS45SDExLjZ6TTIgMTIuNmg4LjVWMjFMMiAxOS44ek0xMS42IDEyLjZIMjJ2OS45bC0xMC40LTEuNHonLz48L3N2Zz4=)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.11.29/DownloadCraft-0.11.29-windows-x64-setup.exe)
+[![Download for Windows](https://img.shields.io/badge/Download-Windows-0078D4?style=for-the-badge&logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHZpZXdCb3g9JzAgMCAyNCAyNCc+PHBhdGggZmlsbD0nd2hpdGUnIGQ9J00yIDQuMmw4LjUtMS4ydjguNEgyek0xMS42IDIuOUwyMiAxLjV2OS45SDExLjZ6TTIgMTIuNmg4LjVWMjFMMiAxOS44ek0xMS42IDEyLjZIMjJ2OS45bC0xMC40LTEuNHonLz48L3N2Zz4=)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.11.30/DownloadCraft-0.11.30-windows-x64-setup.exe)
 &nbsp;
-[![Download for macOS](https://img.shields.io/badge/Download-macOS-111111?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.11.29/DownloadCraft-0.11.29-macos-Universal.zip)
+[![Download for macOS](https://img.shields.io/badge/Download-macOS-111111?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.11.30/DownloadCraft-0.11.30-macos-Universal.zip)
 &nbsp;
-[![Download for Linux](https://img.shields.io/badge/Download-Linux-E95420?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/tag/v0.11.29)
+[![Download for Linux](https://img.shields.io/badge/Download-Linux-E95420?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/tag/v0.11.30)
 
-[![Chrome / Edge extension](https://img.shields.io/badge/Extension-Chrome%20%2F%20Edge-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.11.29/DownloadCraft-Chrome-0.11.46.zip)
+[![Chrome / Edge extension](https://img.shields.io/badge/Extension-Chrome%20%2F%20Edge-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.11.30/DownloadCraft-Chrome-0.11.47.zip)
 &nbsp;
-[![Firefox extension](https://img.shields.io/badge/Extension-Firefox-FF7139?style=for-the-badge&logo=firefoxbrowser&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.11.29/DownloadCraft-Firefox-0.11.46.xpi)
+[![Firefox extension](https://img.shields.io/badge/Extension-Firefox-FF7139?style=for-the-badge&logo=firefoxbrowser&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.11.30/DownloadCraft-Firefox-0.11.47.xpi)
 
 <sub>Windows 10/11 · macOS 12+ (Apple Silicon & Intel) · Linux x86-64 (DEB, RPM, AppImage) · <a href="https://github.com/hungry-detective/downloadcraft/releases">all releases</a></sub>
 
@@ -61,17 +61,20 @@ https://github.com/user-attachments/assets/acd6afd0-926c-4e11-a718-3edf42c4f7c6
 
 ---
 
-## ✨ What's new in 0.11.29
+## ✨ What's new in 0.11.30
 
-- **YouTube works again for everyone:** the app reads YouTube's newest
-  player, which some viewers get.
-- **More sites download:** SourceForge, arXiv PDFs, SoundCloud; a refused
-  link fails fast instead of after 30 seconds, and a removed or private
-  video says so.
-- **New option:** "Ignore SSL certificate errors", for file hosts whose
-  download servers have a broken certificate.
+- **No more freezes in the tray:** the app stays calm when another program
+  (a shelf, an app bar, a game) changes the screen many times a second,
+  and its window can no longer get stuck as a tiny strip at the bottom of
+  the screen.
+- **Big screens (4K):** the interface size now goes up to 300%, the window
+  grows with it, and a 4K screen at 100% scaling starts larger.
+- **YouTube as AAC:** a new "Audio (AAC)" choice saves YouTube's own AAC
+  sound as a .aac file (never Opus).
+- **Classic layout:** Settings can switch to the categorized pages (with
+  Remote control) and back.
 
-Full notes: [Release 0.11.29](https://github.com/hungry-detective/downloadcraft/releases/tag/v0.11.29).
+Full notes: [Release 0.11.30](https://github.com/hungry-detective/downloadcraft/releases/tag/v0.11.30).
 
 ---
 
@@ -233,17 +236,17 @@ way, in Rust. It contains no IDM code.
 
 | Platform | Download | How |
 |---|---|---|
-| **Windows 10/11** | `DownloadCraft-0.11.29-windows-x64-setup.exe` or `DownloadCraft-0.11.29-windows-x64-portable.zip` | Run the installer (no administrator rights), or extract the zip and run `download_craft.exe`. |
-| **macOS 12+** | `DownloadCraft-0.11.29-macos-Universal.zip` | Move *Download Craft.app* to Applications (development build, not notarized — right-click → Open the first time). |
-| **Ubuntu / Debian / Mint** | `downloadcraft_0.11.29_amd64.deb` | `sudo apt install ./downloadcraft_0.11.29_amd64.deb` |
-| **Fedora** | `downloadcraft-0.11.29-1.x86_64.rpm` | `sudo dnf install ./downloadcraft-0.11.29-1.x86_64.rpm` |
-| **Other Linux** | `DownloadCraft-0.11.29-x86_64.AppImage` | Make it executable and open it. |
+| **Windows 10/11** | `DownloadCraft-0.11.30-windows-x64-setup.exe` or `DownloadCraft-0.11.30-windows-x64-portable.zip` | Run the installer (no administrator rights), or extract the zip and run `download_craft.exe`. |
+| **macOS 12+** | `DownloadCraft-0.11.30-macos-Universal.zip` | Move *Download Craft.app* to Applications (development build, not notarized — right-click → Open the first time). |
+| **Ubuntu / Debian / Mint** | `downloadcraft_0.11.30_amd64.deb` | `sudo apt install ./downloadcraft_0.11.30_amd64.deb` |
+| **Fedora** | `downloadcraft-0.11.30-1.x86_64.rpm` | `sudo dnf install ./downloadcraft-0.11.30-1.x86_64.rpm` |
+| **Other Linux** | `DownloadCraft-0.11.30-x86_64.AppImage` | Make it executable and open it. |
 
 **Browser extension**
-1. **Chrome / Edge / Brave:** extract `DownloadCraft-Chrome-0.11.46.zip`, open `chrome://extensions`, turn on
+1. **Chrome / Edge / Brave:** extract `DownloadCraft-Chrome-0.11.47.zip`, open `chrome://extensions`, turn on
    *Developer mode*, choose **Load unpacked** and pick the `browser-extension` folder.
 2. **Firefox:** open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** → pick
-   `DownloadCraft-Firefox-0.11.46.xpi`.
+   `DownloadCraft-Firefox-0.11.47.xpi`.
 3. In the app, open **Settings → Browser Integration** and press **Install** for your browser, so the
    extension can talk to the app. (Without it, the extension still downloads in the browser.)
 
