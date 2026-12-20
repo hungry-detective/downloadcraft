@@ -49,6 +49,7 @@
   refuses, the app uses your browser's cookies for it (extension 0.11.49).
 - **New builds:** Windows on ARM (arm64), 32-bit Windows (x86) and Linux
   ARM64 (.deb, .rpm, AppImage). Updates pick the right file for your PC.
+  The 32-bit Windows build cannot open RAR archives yet (ZIP and 7z work).
 
 ## Fixes
 

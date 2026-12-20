@@ -3292,12 +3292,14 @@ mod tests {
             {"name": "DownloadCraft-Chrome-0.11.41.zip", "browser_download_url": "https://h/c.zip"},
             {"name": "downloadcraft_0.11.24_amd64.deb", "browser_download_url": "https://h/d.deb"}
         ]});
-        assert_eq!(pick_os_asset(&v, "windows", "").as_deref(), Some("https://h/w.zip"));
-        assert_eq!(pick_os_asset(&v, "macos", "").as_deref(), Some("https://h/m.zip"));
-        assert_eq!(pick_os_asset(&v, "linux", "appimage").as_deref(), Some("https://h/a.AppImage"));
-        assert_eq!(pick_os_asset(&v, "linux", "deb").as_deref(), Some("https://h/d.deb"));
-        assert_eq!(pick_os_asset(&v, "linux", "rpm").as_deref(), Some("https://h/r.rpm"));
-        assert_eq!(pick_os_asset(&v, "freebsd", ""), None);
+        // An x86-64 computer's choice, whatever computer runs the test.
+        let pick = |os: &str, kind: &str| pick_os_asset_for(&v, os, kind, "x86_64");
+        assert_eq!(pick("windows", "").as_deref(), Some("https://h/w.zip"));
+        assert_eq!(pick("macos", "").as_deref(), Some("https://h/m.zip"));
+        assert_eq!(pick("linux", "appimage").as_deref(), Some("https://h/a.AppImage"));
+        assert_eq!(pick("linux", "deb").as_deref(), Some("https://h/d.deb"));
+        assert_eq!(pick("linux", "rpm").as_deref(), Some("https://h/r.rpm"));
+        assert_eq!(pick("freebsd", ""), None);
     }
 
     #[test]

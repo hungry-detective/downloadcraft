@@ -81,10 +81,14 @@ lzma-rs = "0.3"
 # Extract finished archives: 7z in pure Rust; RAR through the UnRAR reader
 # (extraction only; see NOTICE.md for its licence).
 sevenz-rust2 = { version = "0.24", default-features = false, features = ["aes256", "bzip2", "ppmd"] }
-unrar = "0.5"
 # "Remove + delete file" sends the file to the Recycle Bin (Trash on
 # macOS/Linux) unless Settings says to delete for good.
 trash = "5"
+
+# UnRAR's functions are stdcall on 32-bit Windows while the unrar crate
+# calls them as cdecl, so they do not link there: no RAR on 32-bit Windows.
+[target.'cfg(not(all(windows, target_arch = "x86")))'.dependencies]
+unrar = "0.5"
 
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.8"

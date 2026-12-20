@@ -445,13 +445,14 @@ fn sevenz_extract(path: &Path, b: &mut Budget, pw: Option<&str>) -> Result<(), E
 }
 
 /// Android: the UnRAR library does not build for it yet (its build script
-/// picks the build computer's Windows files when made on Windows).
-#[cfg(target_os = "android")]
+/// picks the build computer's Windows files when made on Windows). 32-bit
+/// Windows: UnRAR's stdcall functions do not link with the unrar crate.
+#[cfg(any(target_os = "android", all(windows, target_arch = "x86")))]
 fn rar_extract(_path: &Path, _b: &mut Budget, _pw: Option<&str>) -> Result<(), Error> {
-    Err(Error::Broken("RAR archives cannot be opened on Android yet".into()))
+    Err(Error::Broken("RAR archives cannot be opened in this build yet".into()))
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", all(windows, target_arch = "x86"))))]
 fn rar_extract(path: &Path, b: &mut Budget, pw: Option<&str>) -> Result<(), Error> {
     let broken = |e: unrar::error::UnrarError| {
         if matches!(e.code, unrar::error::Code::MissingPassword | unrar::error::Code::BadPassword) {
@@ -746,6 +747,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(all(windows, target_arch = "x86")))]
     fn rar_extracts_and_reports_passwords() {
         let d = tmp("rar");
         let r = d.join("version.rar");
