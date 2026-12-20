@@ -39,8 +39,8 @@ pub fn hovering() -> bool {
 pub fn links_in(text: &str) -> Vec<String> {
     text.split(|c: char| c.is_whitespace())
         .map(|w| w.trim_matches(|c: char| c == '"' || c == '<' || c == '>' || c == '\0'))
+        .map(crate::model::plain_link)
         .filter(|w| w.starts_with("http://") || w.starts_with("https://") || w.starts_with("magnet:?"))
-        .map(str::to_string)
         .fold(Vec::new(), |mut v, w| {
             if !v.contains(&w) {
                 v.push(w);

@@ -168,6 +168,23 @@ fn read_ui_prefs() -> (String, String) {
 }
 
 /// This download's own speed limit (KB/s, 0 = none).
+/// Ask the app to run this download with `n` connections from now on.
+fn send_cmd_conns(id: u64, n: usize) {
+    let Some(p) = cmd_path() else { return };
+    let _guard = crate::model::fs_lock("cmd");
+    if !_guard.owned() { return; }
+    let mut val: serde_json::Value = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!([]));
+    if let Some(arr) = val.as_array_mut() {
+        arr.push(serde_json::json!({ "action": "conns", "id": id, "value": n }));
+        if let Ok(json) = serde_json::to_string_pretty(&val) {
+            let _ = crate::model::atomic_write(&p, json.as_bytes());
+        }
+    }
+}
+
 fn send_cmd_limit(id: u64, kbps: u64) {
     let Some(p) = cmd_path() else { return };
     let _guard = crate::model::fs_lock("cmd");
@@ -495,6 +512,8 @@ struct ProgressApp {
     /// 0 Info, 1 Speed, 2 Settings — the concept's tabs.
     tab: u8,
     limit_input: String,
+    /// Connections just asked for with − / +, shown until the row has them.
+    conns_asked: Option<usize>,
     limit_known: Option<u64>,
     /// The speed-limit field is in MB/s (else KB/s).
     limit_mb: bool,
@@ -685,6 +704,19 @@ pub fn run() -> eframe::Result<()> {
             eprintln!("--progress needs <id>");
             std::process::exit(2);
         });
+    // Not over a full-screen game or presentation: the window comes when the
+    // user is back, if its download still runs.
+    if crate::platform::quiet_now() {
+        crate::platform::wait_while_busy();
+        let running = config_dir()
+            .and_then(|d| std::fs::read_to_string(d.join("queue.json")).ok())
+            .and_then(|s| serde_json::from_str::<Vec<crate::model::DownloadItem>>(&s).ok())
+            .and_then(|v| v.into_iter().find(|d| d.id == id))
+            .is_some_and(|d| matches!(d.status, crate::model::Status::Downloading | crate::model::Status::Queued));
+        if !running {
+            return Ok(());
+        }
+    }
     let mut host_slot = crate::model::claim_window("progress_host");
     if host_slot.is_none() {
         if hand_to_host(id) {
@@ -790,6 +822,7 @@ fn new_window(id: u64, cascade: f32) -> Option<ProgressApp> {
         snap: Snap::default(),
         tab: 0,
         limit_input,
+        conns_asked: None,
         limit_known: None,
         limit_mb: false,
         finish_sel,
@@ -838,6 +871,10 @@ impl Host {
     /// Windows other processes asked for.
     fn take_requests(&mut self) {
         let Some(dir) = open_requests_dir() else { return };
+        // Requests wait (their files stay) while the user plays or presents.
+        if crate::platform::quiet_now() {
+            return;
+        }
         let Ok(rd) = std::fs::read_dir(&dir) else { return };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
@@ -1354,7 +1391,7 @@ impl ProgressApp {
         row(
             "Speed:",
             if downloading && !finishing && item.speed_bps > 0.0 {
-                format!("{}/s", format_bytes(item.speed_bps as u64))
+                crate::model::format_speed(item.speed_bps)
             } else {
                 "-".into()
             },
@@ -1411,26 +1448,52 @@ impl ProgressApp {
         let ctx = ui.ctx().clone();
         let p = ui.painter().clone();
         let live_conns = self.snap.parts.iter().filter(|(s, e, d)| s + d <= *e).count();
+        // While it runs, − / + change its connections at once (the engine
+        // holds the new count; the app saves it on the row).
+        let shown = self.conns_asked.unwrap_or(item.connections);
+        if self.conns_asked == Some(item.connections) {
+            self.conns_asked = None;
+        }
+        let btns = downloading && !item.url.starts_with("magnet:");
         kv_row(
             &p,
             o,
             84.0,
             "Connections:",
-            if downloading && live_conns > 0 {
-                format!("up to {}, {} parts left (the engine adapts)", item.connections, live_conns)
-            } else {
-                format!("up to {}", item.connections)
+            {
+                let text = if downloading && live_conns > 0 {
+                    format!("up to {shown}, {live_conns} parts left")
+                } else {
+                    format!("up to {shown}")
+                };
+                if btns { format!("{text}        ") } else { text }
             },
             pl().dm_txt,
             reg(12.0),
         );
+        if btns {
+            for (k, glyph, delta) in [(0, "\u{2212}", -1i32), (1, "+", 1)] {
+                let r = egui::Rect::from_min_size(egui::pos2(o.x + IN_R - 46.0 + k as f32 * 24.0, 81.0), egui::vec2(22.0, 20.0));
+                let resp = ui.interact(r, egui::Id::new(("pg-conns", k)), egui::Sense::click());
+                p.rect_filled(r, 5.0, if resp.hovered() { pl().dm_hover2 } else { pl().dm_line });
+                p.stext(r.center(), egui::Align2::CENTER_CENTER, glyph, reg(13.0), pl().dm_txt);
+                if resp.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let next = (shown as i32 + delta).clamp(1, 32) as usize;
+                if resp.clicked() && next != shown {
+                    self.conns_asked = Some(next);
+                    send_cmd_conns(self.id, next);
+                }
+            }
+        }
         kv_row(
             &p,
             o,
             111.0,
             "Current Speed:",
             if downloading && item.speed_bps > 0.0 {
-                format!("{}/s", format_bytes(item.speed_bps as u64))
+                crate::model::format_speed(item.speed_bps)
             } else {
                 "-".into()
             },
@@ -1547,7 +1610,7 @@ impl ProgressApp {
             p.stext(
                 egui::pos2(g.right() - 8.0, g.top() + 9.0),
                 egui::Align2::RIGHT_CENTER,
-                format!("now {}/s  ·  peak {}/s", format_bytes(now as u64), format_bytes(peak as u64)),
+                format!("now {}  ·  peak {}", crate::model::format_speed(now), crate::model::format_speed(peak)),
                 reg(9.5),
                 pl().dm_txt,
             );
@@ -1621,7 +1684,7 @@ impl ProgressApp {
 
     /// Concept Settings tab: what happens when the queue drains.
     ///
-    /// The four choices are cards in a two-column grid (radio, icon, label);
+    /// The five choices are cards in a three-column grid (radio, icon, label);
     /// the picked one is outlined in the accent and tinted with it. The block
     /// sits in the middle of the pane, like the concept's centred pane.
     fn body_settings(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
@@ -1645,17 +1708,19 @@ impl ProgressApp {
             pl().dm_dim,
         );
         // value, label, Material glyph
-        const OPTS: [(&str, &str, &str); 4] = [
+        const OPTS: [(&str, &str, &str); 5] = [
             ("nothing", "Nothing", "\u{e15d}"),
+            ("exit", "Exit app", "\u{e879}"),
             ("shutdown", "Shut down", "\u{e8ac}"),
             ("sleep", "Sleep", "\u{ef44}"),
             ("hibernate", "Hibernate", "\u{eb3b}"),
         ];
         let grid_y = o.y + y0 + 38.0;
-        let cw = (PROG_W - 6.0) / 2.0;
+        // Three to a row (five choices: two rows).
+        let cw = (PROG_W - 12.0) / 3.0;
         for (i, (val, label, glyph)) in OPTS.iter().enumerate() {
-            let col = (i % 2) as f32;
-            let row = (i / 2) as f32;
+            let col = (i % 3) as f32;
+            let row = (i / 3) as f32;
             let r = egui::Rect::from_min_size(
                 egui::pos2(o.x + PAD_X + col * (cw + 6.0), grid_y + row * 39.0),
                 egui::vec2(cw, 33.0),

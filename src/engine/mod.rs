@@ -98,6 +98,9 @@ pub struct SharedState {
     /// The app's own YouTube reader failed for this download: later
     /// resolves (expired links, retries) go straight to the other paths.
     pub youtube_own_failed: AtomicBool,
+    /// Connections asked for while it runs (0 = none): passed to the engine
+    /// by `sync_engine_progress`.
+    pub want_conns: AtomicU64,
 }
 
 impl SharedState {
@@ -131,6 +134,7 @@ impl SharedState {
             frag_count: AtomicU64::new(0),
             ytdlp_tried: AtomicBool::new(false),
             youtube_own_failed: AtomicBool::new(false),
+            want_conns: AtomicU64::new(0),
         }
     }
 
@@ -223,8 +227,101 @@ pub fn split_part(pref: &str) -> (String, Option<(f64, f64)>) {
     }
 }
 
+/// Video choices beyond the quality, carried on it as " +word" tokens
+/// ("1080p +mkv +lang=en", before any "@part="), so they travel with the
+/// download like the part does. yt-dlp does all of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VideoExtras {
+    /// Save as MKV (keeps any codec and every track) instead of MP4.
+    pub mkv: bool,
+    /// "Most compatible": H.264 video and AAC sound, which every player,
+    /// TV and phone plays.
+    pub compat: bool,
+    /// One file per chapter (besides the whole video).
+    pub chapters: bool,
+    /// Only the subtitles (.srt), no video.
+    pub subs_only: bool,
+    /// The sound track in this language ("en", "es", …) when there are
+    /// several; the default one otherwise.
+    pub lang: String,
+}
+
+impl VideoExtras {
+    pub fn is_empty(&self) -> bool {
+        *self == VideoExtras::default()
+    }
+    /// The " +word" tokens, to add to a quality.
+    pub fn tokens(&self) -> String {
+        let mut s = String::new();
+        for (on, word) in [(self.mkv, "mkv"), (self.compat, "compat"), (self.chapters, "chapters"), (self.subs_only, "subs")] {
+            if on {
+                s.push_str(" +");
+                s.push_str(word);
+            }
+        }
+        if !self.lang.is_empty() {
+            s.push_str(" +lang=");
+            s.push_str(&self.lang);
+        }
+        s
+    }
+    /// How people read them: "MKV · H.264 + AAC · chapters · sound: en".
+    pub fn label(&self) -> String {
+        let mut v: Vec<String> = Vec::new();
+        if self.subs_only {
+            v.push("subtitles only".into());
+        }
+        if self.compat {
+            v.push("H.264 + AAC".into());
+        }
+        if self.mkv {
+            v.push("MKV".into());
+        }
+        if self.chapters {
+            v.push("split into chapters".into());
+        }
+        if !self.lang.is_empty() {
+            v.push(format!("sound: {}", self.lang));
+        }
+        v.join(" \u{b7} ")
+    }
+}
+
+/// "1080p +mkv +lang=en@part=1-9" → ("1080p@part=1-9", the extras).
+pub fn split_extras(pref: &str) -> (String, VideoExtras) {
+    let (head, tail) = match pref.find("@part=") {
+        Some(i) => (&pref[..i], &pref[i..]),
+        None => (pref, ""),
+    };
+    // A leading space lets "+mkv" (no quality) split like "720p +mkv".
+    let spaced = format!(" {head}");
+    let mut parts = spaced.split(" +");
+    let base = parts.next().unwrap_or("").trim().to_string();
+    let mut x = VideoExtras::default();
+    for t in parts.map(str::trim) {
+        match t {
+            "mkv" => x.mkv = true,
+            "compat" => x.compat = true,
+            "chapters" => x.chapters = true,
+            "subs" => x.subs_only = true,
+            _ => {
+                if let Some(l) = t.strip_prefix("lang=") {
+                    x.lang = l.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(12).collect();
+                }
+            }
+        }
+    }
+    (format!("{base}{tail}"), x)
+}
+
 /// The quality as people read it: "720p · part 2:10–5:40".
 pub fn quality_label(pref: &str) -> String {
+    let (pref, extras) = split_extras(pref);
+    if !extras.is_empty() {
+        let q = quality_label(&pref);
+        return if q.trim().is_empty() { extras.label() } else { format!("{q} \u{b7} {}", extras.label()) };
+    }
+    let pref = pref.as_str();
     let (q, part) = split_part(pref);
     match part {
         Some((a, b)) if q.trim().is_empty() => format!("part {}–{}", fmt_clock(a), fmt_clock(b)),
@@ -327,9 +424,17 @@ pub struct EngineOpts {
     /// yt-dlp presents a browser's TLS fingerprint (`--impersonate`, its
     /// bundled curl_cffi): set for the Cloudflare retry in `fallback_chain`.
     pub impersonate: bool,
+    /// The browser's own user agent for yt-dlp (`--user-agent`): a bot
+    /// shield's clearance cookie taken from the browser holds only with it.
+    pub ytdlp_user_agent: String,
     /// HTTP Digest login learned from the server's challenge (shared by
     /// every clone of these options).
     pub digest: Arc<std::sync::Mutex<Option<DigestAuth>>>,
+    /// MKV, most compatible, chapters, subtitles only, sound language
+    /// (taken off the quality by `download`).
+    pub extras: VideoExtras,
+    /// A site rule accepts this site's bad certificates.
+    pub ignore_certs: bool,
 }
 
 /// An HTTP Digest challenge (RFC 7616, MD5 / qop=auth).
@@ -436,6 +541,22 @@ pub struct CapturedHeaders {
 }
 
 impl CapturedHeaders {
+    /// A site rule's own headers, sent to that site whatever their name.
+    pub fn with_rule_headers(mut self, url: &str, extra: Vec<(String, String)>) -> Self {
+        if extra.is_empty() {
+            return self;
+        }
+        if let Some(site) = site_of_url(url) {
+            self.site = site;
+            for (k, v) in extra {
+                let k = k.to_ascii_lowercase();
+                self.headers.retain(|(h, _)| *h != k);
+                self.headers.push((k, v));
+            }
+        }
+        self
+    }
+
     pub fn for_url(url: &str, headers: &std::collections::BTreeMap<String, String>) -> Self {
         let Some(site) = site_of_url(url) else { return Self::default() };
         let headers: Vec<(String, String)> = headers
@@ -516,7 +637,10 @@ impl Default for EngineOpts {
             http2: false,
             any_ip: false,
             impersonate: false,
+            ytdlp_user_agent: String::new(),
             digest: Default::default(),
+            extras: VideoExtras::default(),
+            ignore_certs: false,
         }
     }
 }
@@ -785,7 +909,7 @@ impl EngineOpts {
         if !self.http2 {
             b = b.http1_only();
         }
-        if ignore_cert_errors() {
+        if ignore_cert_errors() || self.ignore_certs {
             b = b.danger_accept_invalid_certs(true);
         }
         match proxy_choice(&self.proxy_url) {
@@ -1297,7 +1421,7 @@ pub(crate) fn dbg_step(what: &str) {
 }
 
 pub async fn download(
-    url: String, dest: PathBuf, connections: usize, mut opts: EngineOpts, shared: Arc<SharedState>,
+    mut url: String, dest: PathBuf, connections: usize, mut opts: EngineOpts, shared: Arc<SharedState>,
 ) -> Result<()> {
     dbg_step("download() called");
     if opts.own_limit.is_none() {
@@ -1308,6 +1432,50 @@ pub async fn download(
     let log = opts.log_key.clone();
     log_header(&log, &url, &dest, connections, &opts, &shared);
     let started = std::time::Instant::now();
+    // "Torrents through debrid": the service fetches it; its files come
+    // down as plain downloads (one file here, several as rows of their own).
+    if crate::torrent::is_torrent(&url) && crate::debrid::torrents_on() {
+        job_log(&log, format!("start: {url} (through debrid)"));
+        let client = opts.build_client()?;
+        let got = crate::debrid::torrent(&client, &url, &shared, &log).await?;
+        shared.set_phase("");
+        match got.files.len() {
+            0 => return Err(anyhow!("the debrid service gave no files for this torrent")),
+            1 => {
+                let (direct, name, _) = got.files.into_iter().next().unwrap_or_default();
+                let name = name.rsplit('/').next().unwrap_or(&name).to_string();
+                mutex_guard(&shared.resolved_name).replace(sanitize_filename(&name));
+                job_log(&log, format!("debrid: one file, {name}"));
+                url = direct;
+            }
+            n => {
+                let folder = dest.parent().map(|p| p.join(sanitize_filename(&got.name))).unwrap_or_else(|| PathBuf::from(sanitize_filename(&got.name)));
+                job_log(&log, format!("debrid: {n} files, queued into {}", folder.display()));
+                for (direct, name, size) in got.files {
+                    // "Folder/sub/file.ext" keeps its folders.
+                    let mut dir = folder.clone();
+                    let parts: Vec<&str> = name.split('/').filter(|p| !p.is_empty()).collect();
+                    let file = parts.last().map(|s| s.to_string()).unwrap_or_else(|| "file".into());
+                    for p in parts.iter().take(parts.len().saturating_sub(1)).skip(usize::from(parts.len() > 1 && parts[0] == got.name)) {
+                        dir.push(sanitize_filename(p));
+                    }
+                    let mut item = crate::model::DownloadItem::new(0, direct, sanitize_filename(&file), dir.to_string_lossy().to_string(), connections);
+                    if size > 0 {
+                        item.total_bytes = Some(size);
+                    }
+                    item.description = format!("Torrent through debrid: {}", got.name);
+                    if let crate::model::AppendResult::Added(id) = crate::model::append_to_queue(&mut item) {
+                        let _ = crate::native_host::app_control(Some(id), "resume");
+                    }
+                }
+                // This row's work is done by the new rows: it leaves the list.
+                if let Ok(id) = log.parse::<u64>() {
+                    let _ = crate::native_host::app_control(Some(id), "remove");
+                }
+                return Err(anyhow!("cancelled"));
+            }
+        }
+    }
     // Magnet links and .torrent files go to BitTorrent (src/torrent.rs).
     if crate::torrent::is_torrent(&url) {
         job_log(&log, format!("start: {url} (BitTorrent)"));
@@ -1318,6 +1486,16 @@ pub async fn download(
         job_log(&log, format!("start: {url} (gallery)"));
         let client = opts.build_client()?;
         return crate::gallery::download(&url, &dest, client, shared, &log).await;
+    }
+    // MKV / most compatible / chapters / subtitles only / sound language:
+    // taken off the quality here; yt-dlp does them (the app's own readers
+    // know none of them).
+    let (q, extras) = split_extras(&opts.quality_pref);
+    let extras_on = !extras.is_empty();
+    if extras_on {
+        opts.quality_pref = q;
+        opts.extras = extras;
+        job_log(&log, format!("asked for: {}", opts.extras.label()));
     }
     // Only a part of the video (from-to): yt-dlp fetches just that section
     // (FFmpeg reads it from the server) and cuts it exactly. Works for
@@ -1336,6 +1514,16 @@ pub async fn download(
         if ffmpeg_path().is_none() {
             shared.set_phase("Fetching ffmpeg");
             ensure_ffmpeg(&client).await.map_err(|e| anyhow!("downloading a part needs FFmpeg, and {e:#}"))?;
+        }
+        let exe = ensure_ytdlp(&client).await?;
+        return download_with_ytdlp(&exe, &url, &dest, connections, &opts, &shared).await;
+    }
+    if extras_on && !crate::torrent::is_torrent(&url) {
+        job_log(&log, format!("start: {url} (through yt-dlp: {})", opts.extras.label()));
+        let client = opts.build_client()?;
+        if ffmpeg_path().is_none() && (opts.extras.mkv || opts.extras.compat || opts.extras.chapters || opts.extras.subs_only) {
+            shared.set_phase("Fetching ffmpeg");
+            let _ = ensure_ffmpeg(&client).await;
         }
         let exe = ensure_ytdlp(&client).await?;
         return download_with_ytdlp(&exe, &url, &dest, connections, &opts, &shared).await;
@@ -1418,9 +1606,18 @@ async fn bot_shielded(client: &reqwest::Client, opts: &EngineOpts, url: &str) ->
     let Ok(resp) = opts.get(client, url).header(reqwest::header::RANGE, "bytes=0-0").send().await else {
         return false;
     };
-    let h = resp.headers();
+    // 412 is what Akamai, DataDome and others answer a handshake they do
+    // not trust, whatever they call themselves.
+    resp.status().as_u16() == 412 || shield_headers(resp.headers())
+}
+
+/// A bot shield's marks: Cloudflare, DDoS-Guard, Akamai, DataDome,
+/// Imperva (Incapsula), Sucuri, AWS WAF.
+fn shield_headers(h: &reqwest::header::HeaderMap) -> bool {
     let server = h.get(reqwest::header::SERVER).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
-    h.contains_key("cf-ray") || h.contains_key("cf-mitigated") || server.contains("cloudflare") || server.contains("ddos-guard")
+    ["cf-ray", "cf-mitigated", "x-datadome", "x-iinfo", "x-sucuri-id", "x-amzn-waf-action", "akamai-grn"].iter().any(|k| h.contains_key(*k))
+        || ["cloudflare", "ddos-guard", "akamaighost", "datadome", "sucuri"].iter().any(|s| server.contains(s))
+        || h.get("x-cdn").and_then(|v| v.to_str().ok()).is_some_and(|v| v.to_ascii_lowercase().contains("incapsula"))
 }
 
 /// Safety net after the main path failed, in order:
@@ -1513,20 +1710,39 @@ async fn fallback_chain(
     // Works for HLS playlists and plain files alike.
     let low = format!("{err:#}").to_ascii_lowercase();
     if !shared.ytdlp_tried.load(Ordering::SeqCst)
-        && (low.contains("403") || low.contains("429") || low.contains("503") || low.contains("challenge"))
+        && (low.contains("403") || low.contains("412") || low.contains("429") || low.contains("503") || low.contains("challenge"))
         && url.starts_with("http")
     {
         let client = opts.build_client()?;
         if bot_shielded(&client, opts, url).await {
             if let Ok(exe) = ensure_ytdlp(&client).await {
-                job_log(&opts.log_key, "refused by a bot shield (Cloudflare): retrying with a browser's TLS fingerprint");
+                job_log(&opts.log_key, "refused by a bot shield: retrying with a browser's TLS fingerprint");
                 shared.set_note("the site's bot shield refused the app - retried as a browser (TLS fingerprint)");
                 let mut o2 = opts.clone();
                 o2.impersonate = true;
                 reset_counters(shared);
                 match download_with_ytdlp(&exe, url, &actual, connections, &o2, shared).await {
                     Ok(()) => return Ok(()),
+                    Err(e) if shared.cancelled.load(Ordering::SeqCst) || e.to_string() == "cancelled" => return Err(e),
                     Err(e) => err = e,
+                }
+                // A challenge the handshake alone does not pass: the
+                // browser already passed it, so its clearance cookie and
+                // its user agent (the cookie holds only with that agent).
+                if let Some((cookie, ua)) = crate::grabber::browser_cookies(url).await.filter(|(c, _)| c.as_str() != opts.cookie.trim()) {
+                    job_log(&opts.log_key, "still refused: retrying with the browser's cookies for this site and its user agent");
+                    shared.set_note("retried as the browser: its handshake, cookies and user agent");
+                    let mut o3 = o2.clone();
+                    o3.cookie = cookie;
+                    if !ua.is_empty() {
+                        o3.user_agent = ua.clone();
+                        o3.ytdlp_user_agent = ua;
+                    }
+                    reset_counters(shared);
+                    match download_with_ytdlp(&exe, url, &actual, connections, &o3, shared).await {
+                        Ok(()) => return Ok(()),
+                        Err(e) => err = e,
+                    }
                 }
             }
         }
@@ -5321,6 +5537,38 @@ mod part_tests {
         assert_eq!(quality_label("720p@part=130-340"), "720p · part 2:10–5:40");
         assert_eq!(quality_label("@part=3600-3725"), "part 1:00:00–1:02:05");
         assert_eq!(quality_label("mp3"), "mp3");
+    }
+}
+
+#[cfg(test)]
+mod video_extras_tests {
+    use super::*;
+
+    #[test]
+    fn extras_ride_on_the_quality() {
+        let (q, x) = split_extras("1080p +mkv +compat +lang=es@part=10-20");
+        assert_eq!(q, "1080p@part=10-20");
+        assert!(x.mkv && x.compat && !x.chapters && !x.subs_only);
+        assert_eq!(x.lang, "es");
+        assert_eq!(x.tokens(), " +mkv +compat +lang=es");
+        let (q, x) = split_extras("+subs +chapters");
+        assert_eq!(q, "");
+        assert!(x.subs_only && x.chapters);
+        let (q, x) = split_extras("720p");
+        assert_eq!((q.as_str(), x.is_empty()), ("720p", true));
+        assert_eq!(quality_label("720p +mkv"), "720p \u{b7} MKV");
+        // Most compatible asks for H.264 + AAC first, then the plain choice.
+        let f = with_extras(ytdlp_format_with("720p", true), "720p", &x_of(" +compat"), true);
+        assert!(f.starts_with("bv*[vcodec^=avc1][height<=720]+ba[acodec^=mp4a]/"), "{f}");
+        assert!(f.ends_with(&ytdlp_format_with("720p", true)), "{f}");
+        // A sound language first, the default track after.
+        let f = with_extras(ytdlp_format_with("", true), "", &x_of(" +lang=de"), true);
+        assert!(f.starts_with("bv*+ba[language^=de]"), "{f}");
+        assert!(f.ends_with("bv*+ba[ext=m4a]/bv*+ba/b"), "{f}");
+    }
+
+    fn x_of(tokens: &str) -> VideoExtras {
+        split_extras(tokens).1
     }
 }
 

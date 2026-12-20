@@ -66,6 +66,83 @@ pub fn forget_files(id: &str) {
     }
 }
 
+/// A torrent's own settings (`torrent/opts-<id>.json`), set in its files
+/// window: more trackers, peers to try, and when to stop sharing.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TorrentOpts {
+    /// Trackers asked besides the torrent's own (one URL each).
+    #[serde(default)]
+    pub trackers: Vec<String>,
+    /// Peers to connect to at once ("1.2.3.4:6881").
+    #[serde(default)]
+    pub peers: Vec<String>,
+    /// Keep sharing until this ratio (None: Settings' ratio).
+    #[serde(default)]
+    pub ratio: Option<f64>,
+    /// Stop sharing after this many minutes at most (None: a day).
+    #[serde(default)]
+    pub seed_minutes: Option<u64>,
+}
+
+pub fn opts(id: &str) -> TorrentOpts {
+    dir()
+        .and_then(|d| std::fs::read_to_string(d.join(format!("opts-{id}.json"))).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_opts(id: &str, o: &TorrentOpts) {
+    if let (Some(d), Ok(json)) = (dir(), serde_json::to_string_pretty(o)) {
+        let _ = std::fs::create_dir_all(&d);
+        let _ = crate::model::atomic_write(&d.join(format!("opts-{id}.json")), json.as_bytes());
+    }
+}
+
+/// The torrent's own .torrent file, kept when it was read (for "Save
+/// .torrent as…"; a magnet link's is made from what the peers sent).
+pub fn meta_path(id: &str) -> Option<std::path::PathBuf> {
+    dir().map(|d| d.join(format!("meta-{id}.torrent")))
+}
+
+pub fn save_meta(id: &str, bytes: &[u8]) {
+    if let Some(p) = meta_path(id) {
+        let _ = std::fs::create_dir_all(p.parent().unwrap_or(std::path::Path::new(".")));
+        let _ = crate::model::atomic_write(&p, bytes);
+    }
+}
+
+/// Settings → Torrents → "Leave out files named": patterns like
+/// "*.txt, *sample*, *.nfo" (a `*` stands for any text; case ignored).
+pub fn excluded(name: &str) -> bool {
+    let pats = crate::model::ui_pref_str("torrent_exclude", "");
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name).to_lowercase();
+    pats.split([',', ';', '\n']).map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty()).any(|p| glob(&p, &base))
+}
+
+/// A `*` pattern against a name.
+fn glob(pat: &str, s: &str) -> bool {
+    let parts: Vec<&str> = pat.split('*').collect();
+    if parts.len() == 1 {
+        return pat == s;
+    }
+    let mut rest = s;
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if i == 0 {
+            let Some(r) = rest.strip_prefix(part) else { return false };
+            rest = r;
+        } else if i == parts.len() - 1 {
+            return rest.ends_with(part);
+        } else {
+            let Some(at) = rest.find(part) else { return false };
+            rest = &rest[at + part.len()..];
+        }
+    }
+    true
+}
+
 struct PickApp {
     id: String,
     list: Vec<(String, u64)>,
@@ -78,13 +155,42 @@ struct PickApp {
     placed: bool,
     last_look: f64,
     done: bool,
+    /// Only files whose path holds this (case ignored).
+    search: String,
+    /// The Options tab (trackers, peers, sharing) instead of the files.
+    show_opts: bool,
+    trackers_txt: String,
+    peers_txt: String,
+    ratio_txt: String,
+    minutes_txt: String,
 }
 
 impl PickApp {
+    /// Whether file `i` is in the list as filtered by the search.
+    fn shown(&self, i: usize) -> bool {
+        let q = self.search.trim().to_lowercase();
+        q.is_empty() || self.list[i].0.to_lowercase().contains(&q)
+    }
+
+    fn opts_from_text(&self) -> TorrentOpts {
+        let lines = |s: &str| s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect::<Vec<_>>();
+        TorrentOpts {
+            trackers: lines(&self.trackers_txt),
+            peers: lines(&self.peers_txt),
+            ratio: self.ratio_txt.trim().parse::<f64>().ok().filter(|r| (0.0..=100.0).contains(r)),
+            seed_minutes: self.minutes_txt.trim().parse::<u64>().ok(),
+        }
+    }
+
     fn load(&mut self) {
         self.list = files(&self.id);
         let chosen = picked(&self.id);
-        self.on = (0..self.list.len()).map(|i| chosen.as_ref().is_none_or(|c| c.contains(&i))).collect();
+        // First choice: files named in Settings' "Leave out files named"
+        // start unticked.
+        let fresh = chosen.is_none() && self.start;
+        self.on = (0..self.list.len())
+            .map(|i| if fresh { !excluded(&self.list[i].0) } else { chosen.as_ref().is_none_or(|c| c.contains(&i)) })
+            .collect();
         self.folder = folder(&self.id);
         // Which files are missing matters for a torrent that ran before.
         // Only files that were chosen can be missing.
@@ -103,6 +209,7 @@ impl PickApp {
         let chosen: Vec<usize> = self.on.iter().enumerate().filter(|(_, o)| **o).map(|(i, _)| i).collect();
         let all = chosen.len() == self.list.len();
         save_pick(&self.id, if all { &[] } else { &chosen });
+        save_opts(&self.id, &self.opts_from_text());
         mark_asked(&self.id);
         // A start window's torrent waits for this window to close and reads
         // the choice then. Otherwise the torrent starts again with the new
@@ -235,8 +342,19 @@ pub fn run(id: &str, start: bool) -> eframe::Result<()> {
         placed: false,
         last_look: 0.0,
         done: false,
+        search: String::new(),
+        show_opts: false,
+        trackers_txt: String::new(),
+        peers_txt: String::new(),
+        ratio_txt: String::new(),
+        minutes_txt: String::new(),
     };
     app.load();
+    let o = opts(id);
+    app.trackers_txt = o.trackers.join("\n");
+    app.peers_txt = o.peers.join("\n");
+    app.ratio_txt = o.ratio.map(|r| r.to_string()).unwrap_or_default();
+    app.minutes_txt = o.seed_minutes.map(|m| m.to_string()).unwrap_or_default();
     let own = !crate::platform::system_title_bar();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(if start { "Download torrent" } else { "Torrent files" })
@@ -326,6 +444,30 @@ impl eframe::App for PickApp {
 }
 
 impl PickApp {
+    /// The Options tab: more trackers, peers to try, when to stop sharing.
+    fn options(&mut self, ui: &mut egui::Ui, area: egui::Rect) {
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::top_down(egui::Align::Min)));
+        let ui = &mut child;
+        let w = area.width();
+        let label = |ui: &mut egui::Ui, t: &str| {
+            ui.label(egui::RichText::new(t).font(reg(11.0)).color(pl().dm_dim));
+        };
+        label(ui, "More trackers (one per line)");
+        ui.add(egui::TextEdit::multiline(&mut self.trackers_txt).desired_width(w).desired_rows(3).font(reg(11.5)).hint_text("udp://tracker.example.org:1337/announce"));
+        ui.add_space(6.0);
+        label(ui, "Peers to connect to (address:port, one per line)");
+        ui.add(egui::TextEdit::multiline(&mut self.peers_txt).desired_width(w).desired_rows(2).font(reg(11.5)).hint_text("192.168.1.20:6881"));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            label(ui, "After it is complete, share until ratio");
+            ui.add(egui::TextEdit::singleline(&mut self.ratio_txt).desired_width(50.0).font(reg(11.5)).hint_text("Settings"));
+            label(ui, "for at most");
+            ui.add(egui::TextEdit::singleline(&mut self.minutes_txt).desired_width(50.0).font(reg(11.5)).hint_text("1440"));
+            label(ui, "minutes");
+        });
+        label(ui, "Empty ratio: the one in Settings. 0: stop sharing at once. Saved with Save / Start download.");
+    }
+
     fn draw(&mut self, ui: &mut egui::Ui, own: bool) {
         let ctx = ui.ctx().clone();
         let card = ui.max_rect();
@@ -399,11 +541,38 @@ impl PickApp {
 
         // ---- the files: tick the ones to download ----
         let bar = at(x0, 144.0, wi, 26.0);
-        p.stext(egui::pos2(bar.min.x, bar.center().y), egui::Align2::LEFT_CENTER, "Files", semi(12.0), pl().dm_txt);
+        // Two tabs: the files, and this torrent's options.
+        let mut tab_x = bar.min.x;
+        for (label, opts_tab) in [("Files", false), ("Options", true)] {
+            let w = p.layout_no_wrap(label.to_string(), semi(12.0), pl().dm_txt).size().x + 16.0;
+            let r = egui::Rect::from_min_size(egui::pos2(tab_x, bar.min.y), egui::vec2(w, bar.height()));
+            let b = ui.interact(r, egui::Id::new(("tp-tab", label)), egui::Sense::click());
+            let on = self.show_opts == opts_tab;
+            if on {
+                p.rect_filled(r, DM_RAD, pl().dm_line);
+            } else if b.hovered() {
+                p.rect_filled(r, DM_RAD, pl().dm_hover);
+            }
+            if b.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            p.stext(r.center(), egui::Align2::CENTER_CENTER, label, semi(12.0), if on { pl().dm_txt } else { pl().dm_dim });
+            if b.clicked() {
+                self.show_opts = opts_tab;
+            }
+            tab_x = r.max.x + 4.0;
+        }
+        if !self.show_opts && self.list.len() > 1 {
+            let sr = egui::Rect::from_min_size(egui::pos2(tab_x + 6.0, bar.min.y), egui::vec2(170.0, bar.height()));
+            dm_field(ui, "tp_search", sr, sr.max.x - 8.0, &mut self.search, "Find a file", false);
+        }
         let mut right = bar.max.x;
         let mut links: Vec<&str> = vec!["All", "None"];
         if missing > 0 {
             links.push("Missing");
+        }
+        if self.show_opts {
+            links.clear();
         }
         for label in links.iter().rev() {
             let w = p.layout_no_wrap(label.to_string(), reg(11.0), pl().dm_dim).size().x + 16.0;
@@ -415,9 +584,11 @@ impl PickApp {
             }
             p.stext(r.center(), egui::Align2::CENTER_CENTER, *label, reg(11.0), if b.hovered() { pl().dm_txt } else { pl().dm_dim });
             if b.clicked() {
+                // All / None: the files the search shows.
+                let shown: Vec<bool> = (0..self.list.len()).map(|i| self.shown(i)).collect();
                 match *label {
-                    "All" => self.on.iter_mut().for_each(|o| *o = true),
-                    "None" => self.on.iter_mut().for_each(|o| *o = false),
+                    "All" => self.on.iter_mut().zip(&shown).filter(|(_, s)| **s).for_each(|(o, _)| *o = true),
+                    "None" => self.on.iter_mut().zip(&shown).filter(|(_, s)| **s).for_each(|(o, _)| *o = false),
                     _ => {
                         for (o, p) in self.on.iter_mut().zip(&self.present) {
                             *o = *p == Some(false);
@@ -429,7 +600,9 @@ impl PickApp {
         }
         let list_r = at(x0, 174.0, wi, H - 174.0 - 70.0);
         dm_box(&p, list_r);
-        if self.list.is_empty() {
+        if self.show_opts {
+            self.options(ui, list_r.shrink(12.0));
+        } else if self.list.is_empty() {
             let t = ctx.input(|i| i.time) as f32;
             let a = (t * 360.0) % 360.0;
             let c = list_r.center() - egui::vec2(0.0, 12.0);
@@ -443,6 +616,9 @@ impl PickApp {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let row_w = ui.available_width();
                 for i in 0..self.list.len() {
+                    if !self.shown(i) {
+                        continue;
+                    }
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(row_w, 30.0), egui::Sense::click());
                     let pp = ui.painter();
                     if resp.hovered() {
@@ -527,5 +703,20 @@ impl PickApp {
         } else if x_b.clicked() {
             self.cancel(&ctx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_match_the_patterns() {
+        assert!(glob("*.txt", "readme.txt"));
+        assert!(glob("*sample*", "movie.sample.mkv"));
+        assert!(!glob("*.txt", "movie.mkv"));
+        assert!(glob("rarbg.com.txt", "rarbg.com.txt"));
+        assert!(glob("a*b*c", "axxbyyc"));
+        assert!(!glob("a*b*c", "axxbyy"));
     }
 }

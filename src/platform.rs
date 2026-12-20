@@ -107,6 +107,11 @@ fn renderer_file() -> Option<PathBuf> {
 /// OpenGL again).
 #[cfg(windows)]
 pub fn software_renderer() -> bool {
+    // Direct3D 12 needs Windows 10 (the Windows 7 build always draws with
+    // OpenGL).
+    if before_windows_10() {
+        return false;
+    }
     match std::env::var("DOWNLOAD_CRAFT_RENDERER").unwrap_or_default().to_ascii_lowercase().as_str() {
         "d3d" | "dx12" | "wgpu" | "software" | "warp" => return true,
         "gl" | "opengl" | "glow" => return false,
@@ -235,6 +240,11 @@ pub fn report_startup_failure(error: &str) {
 
 /// AppImage mount paths disappear after exit. Relaunch the permanent image.
 pub fn launch_path() -> std::io::Result<PathBuf> {
+    // Android: one process, one window (the app is a library in an
+    // activity); windows that are their own program elsewhere are drawn
+    // inside the app instead, or not offered.
+    #[cfg(target_os = "android")]
+    return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "Android opens no second program"));
     #[cfg(target_os = "linux")]
     if let Some(path) = std::env::var_os("APPIMAGE").map(PathBuf::from) {
         if path.is_absolute() && path.is_file() {
@@ -1035,13 +1045,98 @@ pub fn drag_files_out(_files: &[PathBuf]) {}
 /// library which app sends it. Without that it looks for an app named
 /// "use_default", and macOS asked the user "Where is use_default?" with a
 /// Choose Application window (#42).
-pub fn notify_ready() {
+/// False when no notification can be shown: Windows 7 and 8 have none of
+/// the toasts notify-rust shows (the Windows 7 build loads that part of
+/// Windows only when it is called, so calling it there would end the app).
+pub fn notify_ready() -> bool {
     #[cfg(target_os = "macos")]
     {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             let _ = notify_rust::set_application("com.downloadcraft.app");
         });
+    }
+    #[cfg(windows)]
+    if before_windows_10() {
+        return false;
+    }
+    true
+}
+
+/// Windows 7, 8 or 8.1 (build below 10240). An unknown build counts as new.
+#[cfg(windows)]
+pub fn before_windows_10() -> bool {
+    let b = windows_build();
+    b != 0 && b < 10240
+}
+
+/// Whether the user is in a full-screen game, film or presentation, by
+/// Windows' own reading (`SHQueryUserNotificationState`: busy, Direct3D
+/// full screen, presentation mode). A full-screen window of Download Craft
+/// itself does not count. Always false on macOS and Linux.
+pub fn user_busy() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::SHQueryUserNotificationState;
+        let mut st = 0;
+        // SAFETY: plain out-parameter call.
+        if unsafe { SHQueryUserNotificationState(&mut st) } != 0 || !matches!(st, 2..=4) {
+            return false;
+        }
+        return !foreground_is_ours();
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+/// The window in front belongs to a Download Craft process (this one or
+/// another copy: the main window, a progress window).
+#[cfg(windows)]
+fn foreground_is_ours() -> bool {
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: Win32 calls with checked handles and a sized buffer.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return false;
+        }
+        if pid == std::process::id() {
+            return true;
+        }
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+        windows_sys::Win32::Foundation::CloseHandle(h);
+        if !ok {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
+        let name = path.rsplit(['\\', '/']).next().unwrap_or("");
+        name.starts_with("download_craft")
+    }
+}
+
+/// Pop-ups wait now: the user is busy (see [`user_busy`]) and Settings'
+/// "Wait while I play or present" is on (ui.json `quiet_when_busy`).
+pub fn quiet_now() -> bool {
+    crate::model::ui_pref_bool("quiet_when_busy", true) && user_busy()
+}
+
+/// Blocks until pop-ups may show (checked every 2 s). For the threads and
+/// processes that open a window or a notice by themselves.
+pub fn wait_while_busy() {
+    while quiet_now() {
+        std::thread::sleep(std::time::Duration::from_secs(2));
     }
 }
 
@@ -1209,6 +1304,91 @@ fn remember_frame_reserved() {
     }
 }
 
+/// Looks up a user32 function by name when it runs, so the program still
+/// starts on a Windows that lacks it (Windows 7 has no `GetDpiForWindow`;
+/// a direct call would stop the program loading at all).
+#[cfg(windows)]
+fn user32_fn(name: &'static [u8], slot: &'static std::sync::OnceLock<usize>) -> usize {
+    *slot.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        let dll: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        // SAFETY: user32 is always loaded in a program with windows; the name
+        // ends with a NUL.
+        unsafe {
+            let m = GetModuleHandleW(dll.as_ptr());
+            if m.is_null() {
+                return 0;
+            }
+            GetProcAddress(m, name.as_ptr()).map_or(0, |f| f as usize)
+        }
+    })
+}
+
+/// `GetWindowLongPtrW` with a pointer-sized answer on 32-bit Windows too
+/// (there it is `GetWindowLongW`, which answers an i32).
+#[cfg(windows)]
+pub unsafe fn get_wnd_long(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    index: windows_sys::Win32::UI::WindowsAndMessaging::WINDOW_LONG_PTR_INDEX,
+) -> isize {
+    windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, index) as isize
+}
+
+/// `SetWindowLongPtrW` with a pointer-sized value on 32-bit Windows too
+/// (there it is `SetWindowLongW`, which takes an i32: the same size).
+#[cfg(windows)]
+pub unsafe fn set_wnd_long(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    index: windows_sys::Win32::UI::WindowsAndMessaging::WINDOW_LONG_PTR_INDEX,
+    value: isize,
+) -> isize {
+    windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, index, value as _) as isize
+}
+
+/// The screen's DPI the old way (Windows 7/8: one DPI for every screen).
+#[cfg(windows)]
+fn screen_dpi() -> u32 {
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, LOGPIXELSY};
+    // SAFETY: the screen's DC, released at once.
+    unsafe {
+        let dc = GetDC(std::ptr::null_mut());
+        if dc.is_null() {
+            return 96;
+        }
+        let d = GetDeviceCaps(dc, LOGPIXELSY as _);
+        ReleaseDC(std::ptr::null_mut(), dc);
+        (d.max(96)) as u32
+    }
+}
+
+/// A window's DPI (at least 96): `GetDpiForWindow` on Windows 10 and
+/// later, the screen's DPI before.
+#[cfg(windows)]
+pub fn window_dpi(hwnd: windows_sys::Win32::Foundation::HWND) -> u32 {
+    static F: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let f = user32_fn(b"GetDpiForWindow\0", &F);
+    if f == 0 {
+        return screen_dpi();
+    }
+    // SAFETY: the address of user32's GetDpiForWindow, which has this type.
+    let get: unsafe extern "system" fn(windows_sys::Win32::Foundation::HWND) -> u32 = unsafe { std::mem::transmute(f) };
+    unsafe { get(hwnd) }.max(96)
+}
+
+/// The system DPI (at least 96): `GetDpiForSystem` on Windows 10 and
+/// later, the screen's DPI before.
+#[cfg(windows)]
+pub fn system_dpi() -> u32 {
+    static F: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let f = user32_fn(b"GetDpiForSystem\0", &F);
+    if f == 0 {
+        return screen_dpi();
+    }
+    // SAFETY: the address of user32's GetDpiForSystem, which has this type.
+    let get: unsafe extern "system" fn() -> u32 = unsafe { std::mem::transmute(f) };
+    unsafe { get() }.max(96)
+}
+
 /// Windows 11 with some themes and theme tools (issue #43): the window
 /// still keeps room for a title bar, so the app's picture sits one title
 /// bar lower than where clicks are read, under a black band. Seen on screen:
@@ -1219,7 +1399,6 @@ fn remember_frame_reserved() {
 unsafe fn misplaced(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
-    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
         return false;
@@ -1228,7 +1407,7 @@ unsafe fn misplaced(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     if GetWindowRect(hwnd, &mut r) == 0 || r.right - r.left < 300 || r.bottom - r.top < 200 || r.left < -10000 {
         return false;
     }
-    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+    let dpi = window_dpi(hwnd) as i32;
     let caption = 31 * dpi / 96;
     let w = r.right - r.left;
     let xs = [r.left + w * 3 / 10, r.left + w / 2, r.left + w * 7 / 10];
@@ -1483,14 +1662,14 @@ unsafe fn hook_frame_off(hwnd: windows_sys::Win32::Foundation::HWND) {
     if hooks.iter().any(|(w, _)| *w == hwnd as usize) {
         return;
     }
-    let old = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+    let old = get_wnd_long(hwnd, GWLP_WNDPROC);
     if old == 0 || old == proc as *const () as usize as isize {
         return;
     }
     // Recorded before the swap, so the first message already finds it.
     hooks.push((hwnd as usize, old));
     drop(hooks);
-    if SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc as *const () as usize as isize) == 0 {
+    if set_wnd_long(hwnd, GWLP_WNDPROC, proc as *const () as usize as isize) == 0 {
         if let Ok(mut h) = FRAME_HOOKS.lock() {
             h.retain(|(w, _)| *w != hwnd as usize);
         }
@@ -1557,7 +1736,6 @@ pub fn calm_messages(_hwnd: isize) {}
 pub fn fit_on_screen(hwnd: isize) {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     let h = hwnd as windows_sys::Win32::Foundation::HWND;
     // SAFETY: plain queries and one move of this process's own window.
@@ -1579,7 +1757,7 @@ pub fn fit_on_screen(hwnd: isize) {
         if ww < 200 || wh < 150 {
             return;
         }
-        let dpi = GetDpiForWindow(h).max(96) as i32;
+        let dpi = window_dpi(h) as i32;
         let (min_w, min_h) = ((640 * dpi / 96).min(ww), (400 * dpi / 96).min(wh));
         let (w0, h0) = (r.right - r.left, r.bottom - r.top);
         let shown = r.right.min(work.right) - r.left.max(work.left);
@@ -1841,7 +2019,8 @@ pub fn windows_build() -> u32 {
 
 #[cfg(not(windows))]
 pub fn frame_unsupported() -> bool {
-    false
+    // Android: one full-screen window, no window buttons to draw.
+    cfg!(target_os = "android")
 }
 
 

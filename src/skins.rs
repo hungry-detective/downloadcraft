@@ -10,6 +10,12 @@
 //!   Options, Scheduler, Start/Stop Queue, Grabber), a Categories tree of
 //!   folders, and a plain list (File Name, Size, Status, Time left, Transfer
 //!   rate, Last Try Date). Drawn here with Download Craft's own icons.
+//! - **Pelican**: laid out like the Pelican Down download manager: a warm
+//!   grey title bar with Menu, Theme and Help, Limit and
+//!   Auto/Light/Dark, a side list (actions, Downloads, Queues, Settings at
+//!   the foot), the list title with search and All/Not done/Done, a row of
+//!   outlined tools, the list in a rounded card, an address box under it and
+//!   a details pane at the right. Reimplemented here (`app/pelican.rs`).
 //!
 //! Both are written here from scratch (palettes, layouts, drawing). Each look has a light and a
 //! dark side; the mode (system, dark, light) chooses between them.
@@ -34,7 +40,7 @@ const fn pm(c: u32, a: u8) -> u8 {
 
 /// Looks in the order the menus list them: (key, name). Ledger was folded
 /// into Classic, which is built on it.
-pub const LOOKS: [(&str, &str); 3] = [("craft", "Craft"), ("classic", "Classic"), ("petal", "Petal")];
+pub const LOOKS: [(&str, &str); 4] = [("craft", "Craft"), ("classic", "Classic"), ("petal", "Petal"), ("pelican", "Pelican")];
 
 /// `"petal:light"` → `("petal", "light")`; a bare mode is Download Craft's look.
 /// A saved Ledger look opens as Classic.
@@ -104,6 +110,9 @@ pub fn palette(look: &str, dark: bool) -> Palette {
     match look {
         "petal" => Palette { radius: PETAL_LIGHT.radius, ..craft },
         "classic" => Palette { radius: CLASSIC_LIGHT.radius, ..craft },
+        // Pelican wears its own warm greys and blue: the layout is meant to
+        // look like the program it copies.
+        "pelican" => if dark { PELICAN_DARK } else { PELICAN_LIGHT },
         _ => craft,
     }
 }
@@ -223,6 +232,104 @@ pub const LEDGER_DARK: Palette = Palette {
     radius: 3.0,
     done: rgb(0x6CCB5F),
     fail: rgb(0xFF9999),
+    ..DARK_PAL
+};
+
+/// Pelican's light side: warm near-white page, a slightly darker side list
+/// and title bar, off-white cards, one blue.
+pub const PELICAN_LIGHT: Palette = Palette {
+    bg: rgb(0xF2F1EE),
+    surface: rgb(0xFAF9F7),
+    surface_lt: rgb(0xE4E4E1),
+    header_bg: rgb(0xE9E8E4),
+    central_bg: rgb(0xFAF9F7),
+    card_bd: rgb(0xCECDCB),
+    primary: rgb(0x1659C4),
+    secondary: rgb(0x1659C4),
+    txt: rgb(0x101014),
+    dim: rgb(0x5D5C5E),
+    success: rgb(0x127536),
+    warning: rgb(0x9A6700),
+    error: rgb(0xB3261E),
+    sel_bg: rgb(0xDFE8F9),
+    sel_bd: rgb(0x1659C4),
+    hover_bg: rgb(0xE4E4E1),
+    modal_bg: rgb(0xFAF9F7),
+    modal_bd: rgb(0xCECDCB),
+    scrim: wash(0x000000, 70),
+    bar_bd: wash(0x000000, 24),
+    track: rgb(0xDBDAD8),
+    dm_card: rgb(0xFAF9F7),
+    dm_line: rgb(0xE9E8E4),
+    dm_box_bd: rgb(0xCECDCB),
+    dm_txt: rgb(0x101014),
+    dm_dim: rgb(0x5D5C5E),
+    dm_hover: rgb(0xE4E4E1),
+    dm_hover2: rgb(0xDBDAD8),
+    dm_trough: rgb(0xE9E8E4),
+    dm_lbl: rgb(0x5D5C5E),
+    dm_head: rgb(0x5D5C5E),
+    dm_warn: rgb(0xB3261E),
+    cg_bg: rgb(0xFAF9F7),
+    cg_bd: rgb(0xCECDCB),
+    cg_txt: rgb(0x101014),
+    cg_box_bg: rgb(0xFFFFFF),
+    cg_box_bd: rgb(0xCECDCB),
+    cg_hover: rgb(0xE4E4E1),
+    acc: rgb(0x1659C4),
+    acc2: rgb(0x2D81FF),
+    radius: 8.0,
+    done: rgb(0x127536),
+    fail: rgb(0xB3261E),
+    ..LIGHT_PAL
+};
+
+/// Pelican's dark side: graphite page, near-black side list and title bar.
+/// `secondary` is the lighter blue Pelican writes with on dark.
+pub const PELICAN_DARK: Palette = Palette {
+    bg: rgb(0x121316),
+    surface: rgb(0x1B1C1F),
+    surface_lt: rgb(0x2A2B2E),
+    header_bg: rgb(0x101014),
+    central_bg: rgb(0x1B1C1F),
+    card_bd: rgb(0x343436),
+    primary: rgb(0x1659C4),
+    secondary: rgb(0x74AAFF),
+    txt: rgb(0xF2F1EE),
+    dim: rgb(0x9A9A99),
+    success: rgb(0x5BBF8F),
+    warning: rgb(0xE0A23A),
+    error: rgb(0xFF6259),
+    sel_bg: rgb(0x1D2F4F),
+    sel_bd: rgb(0x74AAFF),
+    hover_bg: rgb(0x2A2B2E),
+    modal_bg: rgb(0x1B1C1F),
+    modal_bd: rgb(0x343436),
+    scrim: wash(0x000000, 150),
+    bar_bd: wash(0xFFFFFF, 20),
+    track: rgb(0x333437),
+    dm_card: rgb(0x1B1C1F),
+    dm_line: rgb(0x242527),
+    dm_box_bd: rgb(0x343436),
+    dm_txt: rgb(0xF2F1EE),
+    dm_dim: rgb(0x9A9A99),
+    dm_hover: rgb(0x2A2B2E),
+    dm_hover2: rgb(0x333437),
+    dm_trough: rgb(0x121316),
+    dm_lbl: rgb(0x8D8D8D),
+    dm_head: rgb(0x8D8D8D),
+    dm_warn: rgb(0xFF6259),
+    cg_bg: rgb(0x1B1C1F),
+    cg_bd: rgb(0x343436),
+    cg_box_bg: rgb(0x222326),
+    cg_box_bd: rgb(0x343436),
+    cg_btn_bd: rgb(0x6C6C6C),
+    cg_hover: rgb(0x2A2B2E),
+    acc: rgb(0x1659C4),
+    acc2: rgb(0x2D81FF),
+    radius: 8.0,
+    done: rgb(0x5BBF8F),
+    fail: rgb(0xFF6259),
     ..DARK_PAL
 };
 
@@ -348,7 +455,8 @@ mod tests {
         assert_eq!(join("ledger", "system"), "ledger:system");
         // A saved Ledger look opens as Classic; the menus list three looks.
         assert_eq!(split("ledger:dark"), ("classic", "dark"));
-        assert_eq!(LOOKS.map(|(k, _)| k), ["craft", "classic", "petal"]);
+        assert_eq!(LOOKS.map(|(k, _)| k), ["craft", "classic", "petal", "pelican"]);
+        assert_eq!(split("pelican:light"), ("pelican", "light"));
         assert_eq!(join("petal", "black"), "petal:black");
     }
 
@@ -361,6 +469,8 @@ mod tests {
             ("petal dark", PETAL_DARK),
             ("classic light", CLASSIC_LIGHT),
             ("classic dark", CLASSIC_DARK),
+            ("pelican light", PELICAN_LIGHT),
+            ("pelican dark", PELICAN_DARK),
         ] {
             for (what, bg) in [("bg", p.bg), ("surface", p.surface), ("list", p.central_bg)] {
                 assert!(ratio(p.txt, bg) >= 7.0, "{name}: text on {what}");
@@ -388,6 +498,8 @@ pub fn active() -> &'static str {
         "petal"
     } else if r == CLASSIC_LIGHT.radius {
         "classic"
+    } else if r == PELICAN_LIGHT.radius {
+        "pelican"
     } else {
         "craft"
     }

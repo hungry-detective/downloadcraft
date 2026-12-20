@@ -100,7 +100,7 @@ fn colors() -> Colors {
 
 /// The menu font (Windows' own, at the window's scale) and the scale.
 unsafe fn menu_font(hwnd: HWND) -> (HFONT, f32) {
-    let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96);
+    let dpi = crate::platform::window_dpi(hwnd);
     let scale = dpi as f32 / 96.0;
     let mut ncm: NONCLIENTMETRICSW = std::mem::zeroed();
     ncm.cbSize = std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
@@ -114,7 +114,7 @@ unsafe fn menu_font(hwnd: HWND) -> (HFONT, f32) {
 
 #[allow(non_snake_case)]
 unsafe fn GetDpiForSystemOr96() -> u32 {
-    windows_sys::Win32::UI::HiDpi::GetDpiForSystem().max(96)
+    crate::platform::system_dpi()
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -293,7 +293,7 @@ unsafe fn round_corners(hwnd: HWND) {
         }
         *last = (w, h);
     }
-    let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as i32;
+    let dpi = crate::platform::window_dpi(hwnd) as i32;
     let d = 16 * dpi / 96;
     let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
     SetWindowRgn(hwnd, rgn, 1);
@@ -326,7 +326,7 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             r
         }
         WM_NCDESTROY => {
-            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, OLD_PROC.load(std::sync::atomic::Ordering::SeqCst));
+            crate::platform::set_wnd_long(hwnd, GWLP_WNDPROC, OLD_PROC.load(std::sync::atomic::Ordering::SeqCst));
             CallWindowProcW(old, hwnd, msg, wparam, lparam)
         }
         _ => CallWindowProcW(old, hwnd, msg, wparam, lparam),
@@ -336,11 +336,11 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
 unsafe extern "system" fn cbt_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HCBT_CREATEWND as i32 {
         let hwnd = wparam as HWND;
-        if is_menu_window(hwnd) && GetWindowLongPtrW(hwnd, GWLP_WNDPROC) != menu_proc as *const () as usize as isize {
+        if is_menu_window(hwnd) && crate::platform::get_wnd_long(hwnd, GWLP_WNDPROC) != menu_proc as *const () as usize as isize {
             if let Ok(mut last) = RGN_SIZE.lock() {
                 *last = (0, 0);
             }
-            let old = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, menu_proc as *const () as usize as isize);
+            let old = crate::platform::set_wnd_long(hwnd, GWLP_WNDPROC, menu_proc as *const () as usize as isize);
             OLD_PROC.store(old, std::sync::atomic::Ordering::SeqCst);
         }
     }

@@ -204,6 +204,8 @@ impl Job {
 pub struct Control {
     paused: AtomicBool,
     cancelled: AtomicBool,
+    /// Connections asked for while running (0 = no new ask).
+    want_conns: AtomicUsize,
 }
 
 impl Control {
@@ -223,6 +225,15 @@ impl Control {
     }
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+    /// Run with `n` connections from now on (1..=32): growth stops and the
+    /// count is held there (a server refusal can still lower it).
+    pub fn set_connections(&self, n: usize) {
+        self.want_conns.store(n.clamp(1, 32), Ordering::SeqCst);
+    }
+    /// The last ask, taken once.
+    pub(crate) fn take_connections(&self) -> Option<usize> {
+        Some(self.want_conns.swap(0, Ordering::SeqCst)).filter(|n| *n > 0)
     }
 }
 

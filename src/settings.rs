@@ -963,6 +963,13 @@ struct SettingsApp {
     remote_port: String,
     /// A phone shortcut key just made (shown once).
     phone_key: Option<String>,
+    /// Back up and move: the parts ticked for export (see `backup::PARTS`).
+    backup_export: Vec<bool>,
+    /// A backup picked for import: its file, the parts it holds, which of
+    /// them are ticked, and the version that made it.
+    backup_import: Option<(std::path::PathBuf, Vec<String>, Vec<bool>, String)>,
+    /// What the last export or import did.
+    backup_note: String,
     /// Browser Integration cards (Chromium family, Firefox) expanded.
     browser_open: [bool; 2],
     /// Native host registered per browser, asked when the pane first opens
@@ -1084,19 +1091,9 @@ pub fn open_at(card: &str) {
 }
 
 /// Entry point for `--settings`.
-pub fn run() -> eframe::Result<()> {
-    // `--pane <n>` opens a page directly (e.g. 2 = Plugins).
-    let args: Vec<String> = std::env::args().collect();
-    let pane = args
-        .iter()
-        .position(|a| a == "--pane")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|p| *p < PANES.len())
-        .unwrap_or(0);
-    if let Some(card) = args.iter().position(|a| a == "--card").and_then(|i| args.get(i + 1)) {
-        JUMP.with(|j| *j.borrow_mut() = Some((card.clone(), None)));
-    }
+/// Settings' state, ready to draw: its own window on the desktop, a
+/// full screen inside the app on Android (`android_screen`).
+fn build_app(pane: usize) -> SettingsApp {
     // Screenshots and checks: every section open (DOWNLOAD_CRAFT_OPEN_ALL=1).
     let all_open = std::env::var_os("DOWNLOAD_CRAFT_OPEN_ALL").is_some();
     let mut app = SettingsApp {
@@ -1143,6 +1140,9 @@ pub fn run() -> eframe::Result<()> {
         font_note: String::new(),
         remote_port: crate::model::ui_pref_str("remote_port", ""),
         phone_key: None,
+        backup_export: crate::backup::PARTS.iter().map(|p| p.3).collect(),
+        backup_import: None,
+        backup_note: String::new(),
         browser_open: [true, false],
         host_status: None,
         open_updates: true,
@@ -1154,7 +1154,40 @@ pub fn run() -> eframe::Result<()> {
         app.open_complete = true;
         app.open_windows = true;
     }
+    app
+}
 
+/// Android: Settings as a screen over the list (no second program there).
+#[cfg(target_os = "android")]
+pub fn android_screen() -> Box<dyn eframe::App> {
+    Box::new(build_app(0))
+}
+
+/// Close Settings: its window on the desktop, its screen on Android.
+fn close_settings(ctx: &egui::Context) {
+    #[cfg(target_os = "android")]
+    {
+        let _ = ctx;
+        crate::android::close_screen();
+    }
+    #[cfg(not(target_os = "android"))]
+    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+}
+
+pub fn run() -> eframe::Result<()> {
+    // `--pane <n>` opens a page directly (e.g. 2 = Plugins).
+    let args: Vec<String> = std::env::args().collect();
+    let pane = args
+        .iter()
+        .position(|a| a == "--pane")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|p| *p < PANES.len())
+        .unwrap_or(0);
+    let app = build_app(pane);
+    if let Some(card) = args.iter().position(|a| a == "--card").and_then(|i| args.get(i + 1)) {
+        JUMP.with(|j| *j.borrow_mut() = Some((card.clone(), None)));
+    }
     // Separate OS window (own process via `--settings`): never embedded in
     // the main GUI. 640 wide is the concept's window width.
     let mut viewport = egui::ViewportBuilder::default()
@@ -1223,7 +1256,7 @@ fn own_title_bar(ctx: &egui::Context) {
             match crate::dm::title_buttons(ui, bar.max.x - 4.0, bar.center().y, &[WinBtn::Minimize, WinBtn::Maximize(max), WinBtn::Close], "settings") {
                 Some(WinBtn::Minimize) => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
                 Some(WinBtn::Maximize(_)) => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max)),
-                Some(WinBtn::Close) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Some(WinBtn::Close) => close_settings(ctx),
                 None => {}
             }
         });
@@ -1511,7 +1544,7 @@ impl eframe::App for SettingsApp {
                 let mut save_now = false;
                 foot_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if button(ui, "Close", false).clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        close_settings(ctx);
                     }
                     if button(ui, "Save", true).clicked() {
                         save_now = true;
@@ -1758,7 +1791,7 @@ impl SettingsApp {
                             self.ytdlp_rx = Some(ytdlp_probe(false));
                             self.ytdlp_busy = true;
                         }
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        close_settings(ctx);
                     } else {
                         self.notice = "Could not write settings.".to_string();
                     }
@@ -2083,6 +2116,19 @@ impl SettingsApp {
             crate::model::ui_pref_set_bool("ignore_cert_errors", ic);
         }
         c_check(ui, &mut self.s.double_click_opens, "Double-click a finished download to open it", true);
+        let mut good = crate::model::ui_pref_bool("delete_for_good", false);
+        if c_check(ui, &mut good, DELETE_FOR_GOOD, true) {
+            crate::model::ui_pref_set_bool("delete_for_good", good);
+        }
+        let mut quiet = crate::model::ui_pref_bool("quiet_when_busy", true);
+        if c_check(ui, &mut quiet, QUIET_WHEN_BUSY, true) {
+            crate::model::ui_pref_set_bool("quiet_when_busy", quiet);
+        }
+        let mut bits = crate::model::ui_pref_bool("speed_bits", false);
+        if c_check(ui, &mut bits, SPEED_BITS, true) {
+            crate::model::ui_pref_set_bool("speed_bits", bits);
+        }
+        hotkey_combo(ui, "c_hotkey");
         c_sep(ui);
         c_text(ui, "If a duplicate download link is added:");
         let mut dup = crate::model::ui_pref_str("duplicate_action", "ask");
@@ -2181,6 +2227,7 @@ impl SettingsApp {
                 self.idm.exc = None;
             }
         });
+        c_group(ui, "Site rules", None, |ui| site_rules_ui(ui));
         let mut on = self.s.quota_mb.trim().parse::<u64>().unwrap_or(0) > 0;
         let was = on;
         c_group(ui, "Download limits", Some(&mut on), |ui| {
@@ -2636,6 +2683,164 @@ fn cat_dir(save_dir: &str, folder: &str) -> String {
 }
 
 /// Connection exceptions: (server, connections), kept as "host=n;host=n".
+/// Settings → Remote control → "Send to another computer": pair with
+/// another Download Craft by its address and pairing code; paired ones
+/// appear in each download's right-click menu under "Send to".
+fn send_to_ui(ui: &mut Ui) {
+    let id = egui::Id::new("sendto_form");
+    let (mut addr, mut code, mut name, mut note): (String, String, String, String) = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    ui.label(
+        egui::RichText::new("On the other computer turn on Remote control here and note its address and pairing code. Then a download's right-click menu has Send to: unfinished ones go with what was downloaded so far, and leave this list.")
+            .small()
+            .weak(),
+    );
+    ui.add_space(6.0);
+    egui::Grid::new("sendto_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+        ui.label("Address");
+        ui.add(egui::TextEdit::singleline(&mut addr).desired_width(220.0).hint_text("192.168.1.20:8765"));
+        ui.end_row();
+        ui.label("Pairing code");
+        ui.add(egui::TextEdit::singleline(&mut code).desired_width(90.0).hint_text("123456"));
+        ui.end_row();
+        ui.label("Name");
+        ui.add(egui::TextEdit::singleline(&mut name).desired_width(220.0).hint_text("Living room PC"));
+        ui.end_row();
+    });
+    if ui.add_enabled(!addr.trim().is_empty() && code.trim().len() >= 4, egui::Button::new("Pair")).clicked() {
+        note = match crate::sendto::pair(&addr, &code, &name) {
+            Ok(c) => {
+                code.clear();
+                format!("Paired with {}.", c.name)
+            }
+            Err(e) => format!("Could not pair: {e:#}"),
+        };
+    }
+    if !note.is_empty() {
+        ui.label(egui::RichText::new(&note).small());
+    }
+    let pcs = crate::sendto::computers();
+    if !pcs.is_empty() {
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("Paired computers:").small().weak());
+        for c in pcs {
+            ui.horizontal(|ui| {
+                ui.label(format!("{}  \u{b7}  {}", c.name, c.address));
+                if ui.small_button("Forget").clicked() {
+                    crate::sendto::forget(&c.address);
+                }
+            });
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(id, (addr, code, name, note)));
+}
+
+/// Settings → Site rules: a list of sites, and the chosen one's fields
+/// (saved as they change). Used by both Settings looks.
+fn site_rules_ui(ui: &mut Ui) {
+    let mut rules = crate::model::site_rules();
+    let before = rules.clone();
+    let sel_id = egui::Id::new("site_rules_sel");
+    let mut sel: Option<usize> = ui.data(|d| d.get_temp(sel_id)).flatten().filter(|i: &usize| *i < rules.len());
+    ui.label(egui::RichText::new("Each site's own settings, for its subdomains too. Empty fields keep the normal ones.").small().weak());
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ui.button("+ Add site").clicked() {
+            rules.push(crate::model::SiteRule { host: "example.com".into(), ..Default::default() });
+            sel = Some(rules.len() - 1);
+        }
+        if ui.add_enabled(sel.is_some(), egui::Button::new("Delete")).clicked() {
+            if let Some(i) = sel.take() {
+                rules.remove(i);
+            }
+        }
+    });
+    ui.add_space(4.0);
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_min_width(ui.available_width() - 8.0);
+        if rules.is_empty() {
+            ui.label(egui::RichText::new("No site rules yet.").weak());
+        }
+        for (i, r) in rules.iter().enumerate() {
+            let mut bits = Vec::new();
+            if r.connections > 0 {
+                bits.push(format!("{} conn.", r.connections));
+            }
+            if r.limit_kbps > 0 {
+                bits.push(format!("{} KB/s", r.limit_kbps));
+            }
+            if !r.user_agent.is_empty() {
+                bits.push("user agent".into());
+            }
+            if !r.headers.trim().is_empty() {
+                bits.push("headers".into());
+            }
+            if !r.proxy.is_empty() {
+                bits.push(if r.proxy == "direct" { "no proxy".into() } else { "proxy".into() });
+            }
+            if r.ignore_certs {
+                bits.push("any certificate".into());
+            }
+            if !r.folder.is_empty() {
+                bits.push("own folder".into());
+            }
+            let text = if bits.is_empty() { r.host.clone() } else { format!("{}  \u{b7}  {}", r.host, bits.join(", ")) };
+            if ui.selectable_label(sel == Some(i), text).clicked() {
+                sel = if sel == Some(i) { None } else { Some(i) };
+            }
+        }
+    });
+    if let Some(r) = sel.and_then(|i| rules.get_mut(i)) {
+        ui.add_space(6.0);
+        egui::Grid::new("site_rule_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            let w = 300.0;
+            ui.label("Site");
+            ui.add(egui::TextEdit::singleline(&mut r.host).desired_width(w).hint_text("example.com"));
+            ui.end_row();
+            ui.label("Connections");
+            let mut c = if r.connections == 0 { String::new() } else { r.connections.to_string() };
+            if ui.add(egui::TextEdit::singleline(&mut c).desired_width(60.0).hint_text("normal")).changed() {
+                r.connections = c.trim().parse::<usize>().unwrap_or(0).min(32);
+            }
+            ui.end_row();
+            ui.label("Speed limit (KB/s)");
+            let mut l = if r.limit_kbps == 0 { String::new() } else { r.limit_kbps.to_string() };
+            if ui.add(egui::TextEdit::singleline(&mut l).desired_width(60.0).hint_text("none")).changed() {
+                r.limit_kbps = l.trim().parse::<u64>().unwrap_or(0);
+            }
+            ui.end_row();
+            ui.label("User agent");
+            ui.add(egui::TextEdit::singleline(&mut r.user_agent).desired_width(w).hint_text("normal"));
+            ui.end_row();
+            ui.label("Referer");
+            ui.add(egui::TextEdit::singleline(&mut r.referer).desired_width(w).hint_text("when the link has none"));
+            ui.end_row();
+            ui.label("Headers");
+            ui.add(egui::TextEdit::multiline(&mut r.headers).desired_width(w).desired_rows(2).hint_text("Name: value (one per line)"));
+            ui.end_row();
+            ui.label("Proxy");
+            ui.add(egui::TextEdit::singleline(&mut r.proxy).desired_width(w).hint_text("normal · direct · http://host:port · socks5://host:port"));
+            ui.end_row();
+            ui.label("Save to");
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut r.folder).desired_width(w - 80.0).hint_text("where it would go"));
+                if ui.button("Choose\u{2026}").clicked() {
+                    if let Some(f) = rfd::FileDialog::new().pick_folder() {
+                        r.folder = f.to_string_lossy().to_string();
+                    }
+                }
+            });
+            ui.end_row();
+            ui.label("");
+            ui.checkbox(&mut r.ignore_certs, "Ignore this site's certificate errors");
+            ui.end_row();
+        });
+    }
+    ui.data_mut(|d| d.insert_temp(sel_id, sel));
+    if rules != before {
+        crate::model::save_site_rules(&rules);
+    }
+}
+
 fn conn_exceptions() -> Vec<(String, usize)> {
     crate::model::ui_pref_str("conn_exceptions", "")
         .split(';')
@@ -3706,6 +3911,36 @@ fn theme_tile(
 
 /// A settings row with its label + hint on the left and a toggle on the right
 /// (the mock's `.opt-row`). Only the switch is clickable.
+/// "Remove + delete file" sends the file to the Recycle Bin unless this is on.
+const DELETE_FOR_GOOD: &str = if cfg!(windows) {
+    "Delete files for good, without the Recycle Bin"
+} else {
+    "Delete files for good, without the Trash"
+};
+
+/// Pop-ups (Download complete, progress windows, notices) wait while a
+/// full-screen game, film or presentation runs (Windows only).
+const QUIET_WHEN_BUSY: &str = "Wait with pop-ups while I play or present in full screen";
+/// "Show / hide key": the global key that brings the main window forward
+/// or sends it to the tray (src/hotkey.rs).
+fn hotkey_combo(ui: &mut Ui, salt: &str) {
+    let cur = crate::hotkey::current();
+    let name = |k: &str| if k.is_empty() { crate::i18n::t("Off").to_string() } else { k.to_string() };
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(crate::i18n::t("Show / hide key (anywhere in Windows):")).size(11.5));
+        egui::ComboBox::from_id_salt(salt).selected_text(name(&cur)).width(130.0).show_ui(ui, |ui| {
+            for k in crate::hotkey::CHOICES {
+                if ui.selectable_label(cur == *k, name(k)).clicked() {
+                    crate::model::ui_pref_set_str("hotkey", k);
+                }
+            }
+        });
+    });
+}
+
+/// Speeds as internet plans give them (Mbps) instead of bytes (MB/s).
+const SPEED_BITS: &str = "Show speeds in bits (Mbps) instead of bytes (MB/s)";
+
 fn switch_row(ui: &mut Ui, salt: &str, on: &mut bool, label: &str, hint: &str) -> bool {
     let (label, hint) = (crate::i18n::t(label), crate::i18n::t(hint));
     index_note(label);
@@ -4944,7 +5179,7 @@ impl SettingsApp {
                 }
             });
             ui.add_space(4.0);
-            hint(ui, "Craft: Download Craft's own layout. Classic: a large labelled toolbar, a Categories and Status sidebar and a list with grid lines, laid out like a classic download manager. Petal: summary tiles and downloads as cards, round corners. The Theme menu in the main window shows each one as you point at it.");
+            hint(ui, "Craft: Download Craft's own layout. Classic: a large labelled toolbar, a Categories and Status sidebar and a list with grid lines, laid out like a classic download manager. Petal: summary tiles and downloads as cards, round corners. Pelican: laid out like Pelican Down, with a side list, the list in a rounded card, an address box under it and a details pane. The Theme menu in the main window shows each one as you point at it.");
         });
         card(ui, "Mode", None, &mut open_theme, |ui| {
             let gap = 8.0;
@@ -5534,6 +5769,10 @@ impl SettingsApp {
         if let Some(sha) = forget {
             crate::remote::remove_device(&sha);
         }
+        // ---- Send to another computer ----
+        let mut open_pcs = true;
+        ui.add_space(10.0);
+        card(ui, "Send to another computer", None, &mut open_pcs, |ui| send_to_ui(ui));
         // ---- AI assistants (MCP) ----
         let mut open_ai = true;
         let mut ai_on = crate::model::ui_pref_bool("mcp_enabled", true);
@@ -5592,9 +5831,121 @@ impl SettingsApp {
                 crate::platform::open_url(&p.to_string_lossy());
             }
         }
+        self.backup_card(ui);
         if let Ok(p) = self.remote_port.trim().parse::<u16>() {
             if p >= 1024 && self.remote_port.trim() != crate::model::ui_pref_str("remote_port", "") {
                 crate::model::ui_pref_set_str("remote_port", self.remote_port.trim());
+            }
+        }
+    }
+
+    /// "Back up and move": export the ticked parts to one `.dcbackup` file,
+    /// or import a backup, choosing which of its parts come in.
+    fn backup_card(&mut self, ui: &mut Ui) {
+        let mut open = true;
+        let mut do_export = false;
+        let mut pick_import = false;
+        let mut do_import = false;
+        let mut cancel = false;
+        let note = self.backup_note.clone();
+        let export = &mut self.backup_export;
+        let import = &mut self.backup_import;
+        card(ui, "Back up and move", None, &mut open, |ui| {
+            let t = tok();
+            let small = |ui: &mut Ui, s: &str| {
+                ui.label(egui::RichText::new(crate::i18n::t(s)).font(reg(11.0)).color(t.text2));
+            };
+            if let Some((file, held, ticks, ver)) = import.as_mut() {
+                let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                small(ui, &format!("{name} (Download Craft {ver}) holds:"));
+                ui.add_space(4.0);
+                for (i, part) in held.iter().enumerate() {
+                    let Some((_, label, what, _)) = crate::backup::PARTS.iter().find(|p| p.0 == part) else { continue };
+                    checkbox(ui, &mut ticks[i], label, 14.0, 11.5, true);
+                    ui.horizontal(|ui| {
+                        ui.add_space(22.0);
+                        ui.label(egui::RichText::new(crate::i18n::t(what)).font(reg(10.0)).color(t.muted));
+                    });
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if button(ui, "Import the ticked parts", true).clicked() {
+                        do_import = true;
+                    }
+                    if button(ui, "Cancel", false).clicked() {
+                        cancel = true;
+                    }
+                });
+            } else {
+                small(ui, "Save your settings and lists in one file, to keep or to take to another computer.");
+                ui.add_space(4.0);
+                for (i, (_, label, what, _)) in crate::backup::PARTS.iter().enumerate() {
+                    checkbox(ui, &mut export[i], label, 14.0, 11.5, true);
+                    ui.horizontal(|ui| {
+                        ui.add_space(22.0);
+                        ui.label(egui::RichText::new(crate::i18n::t(what)).font(reg(10.0)).color(t.muted));
+                    });
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if button(ui, "Export\u{2026}", true).clicked() {
+                        do_export = true;
+                    }
+                    if button(ui, "Import\u{2026}", false).clicked() {
+                        pick_import = true;
+                    }
+                });
+            }
+            if !note.is_empty() {
+                ui.add_space(4.0);
+                small(ui, &note);
+            }
+        });
+        let Some(dir) = crate::model::config_dir() else { return };
+        if do_export {
+            let parts: Vec<&str> = crate::backup::PARTS.iter().zip(&self.backup_export).filter(|(_, on)| **on).map(|(p, _)| p.0).collect();
+            if parts.is_empty() {
+                self.backup_note = "Tick at least one part to export.".into();
+            } else if let Some(out) = rfd::FileDialog::new()
+                .set_file_name(crate::backup::default_name())
+                .add_filter("Download Craft backup", &["dcbackup"])
+                .save_file()
+            {
+                self.backup_note = match crate::backup::export(&dir, &out, &parts) {
+                    Ok(done) => format!("Saved {} part(s) to {}", done.len(), out.display()),
+                    Err(e) => e,
+                };
+            }
+        }
+        if pick_import {
+            if let Some(file) = rfd::FileDialog::new().add_filter("Download Craft backup", &["dcbackup", "zip"]).pick_file() {
+                match crate::backup::inspect(&file) {
+                    Ok((held, ver)) if !held.is_empty() => {
+                        let ticks = held.iter().map(|_| true).collect();
+                        self.backup_import = Some((file, held, ticks, ver));
+                        self.backup_note.clear();
+                    }
+                    Ok(_) => self.backup_note = "This backup holds nothing to import.".into(),
+                    Err(e) => self.backup_note = e,
+                }
+            }
+        }
+        if cancel {
+            self.backup_import = None;
+        }
+        if do_import {
+            if let Some((file, held, ticks, _)) = self.backup_import.take() {
+                let parts: Vec<&str> = held.iter().zip(&ticks).filter(|(_, on)| **on).map(|(p, _)| p.as_str()).collect();
+                self.backup_note = match crate::backup::import(&dir, &file, &parts) {
+                    Ok(said) if said.is_empty() => "Nothing was imported.".into(),
+                    Ok(said) => {
+                        // The window's own copy of the settings follows, so a
+                        // later Save keeps what came in.
+                        self.s = load();
+                        format!("Imported. {}", said.join(" \u{b7} "))
+                    }
+                    Err(e) => e,
+                };
             }
         }
     }
@@ -5682,6 +6033,23 @@ impl SettingsApp {
                 11.5,
                 true,
             );
+            ui.add_space(1.0);
+            let mut good = crate::model::ui_pref_bool("delete_for_good", false);
+            if checkbox(ui, &mut good, DELETE_FOR_GOOD, 14.0, 11.5, true) {
+                crate::model::ui_pref_set_bool("delete_for_good", good);
+            }
+            ui.add_space(1.0);
+            let mut quiet = crate::model::ui_pref_bool("quiet_when_busy", true);
+            if checkbox(ui, &mut quiet, QUIET_WHEN_BUSY, 14.0, 11.5, true) {
+                crate::model::ui_pref_set_bool("quiet_when_busy", quiet);
+            }
+            ui.add_space(1.0);
+            let mut bits = crate::model::ui_pref_bool("speed_bits", false);
+            if checkbox(ui, &mut bits, SPEED_BITS, 14.0, 11.5, true) {
+                crate::model::ui_pref_set_bool("speed_bits", bits);
+            }
+            ui.add_space(4.0);
+            hotkey_combo(ui, "s_hotkey");
         });
 
         // ---- Performance ----
@@ -5770,10 +6138,21 @@ impl SettingsApp {
             segmented(
                 &mut c,
                 "finish",
-                if cfg!(target_os="macos") { &["nothing", "shutdown", "sleep"] } else { &["nothing", "shutdown", "sleep", "hibernate"] },
+                if cfg!(target_os="macos") { &["nothing", "exit", "shutdown", "sleep"] } else { &["nothing", "exit", "shutdown", "sleep", "hibernate"] },
                 &mut s.finish_action,
             );
             ui.add_space(8.0);
+            let mut test = crate::model::ui_pref_bool("test_archives", true);
+            if switch_row(
+                ui,
+                "test_archives",
+                &mut test,
+                "Test archives when they finish",
+                "Every file inside a finished ZIP, RAR, 7z or tar is read through and checked (saved archive passwords are tried). A damaged one turns Failed, so it can be downloaded again. Nothing is unpacked unless the switch below is on.",
+            ) {
+                crate::model::ui_pref_set_bool("test_archives", test);
+            }
+            ui.add_space(6.0);
             switch_row(
                 ui,
                 "extract_auto",
@@ -6633,6 +7012,32 @@ impl SettingsApp {
                 crate::model::ui_pref_set_bool("click_n_load", cnl);
             }
             ui.add_space(6.0);
+            let mut rpc = crate::aria2rpc::enabled();
+            if switch_row(
+                ui,
+                "cap_aria2",
+                &mut rpc,
+                "aria2 RPC",
+                "Tools made for aria2 (AriaNg, Aria2 Explorer and other aria2 browser add-ons) send downloads to Download Craft and show their progress. Address http://127.0.0.1:6800/jsonrpc, this computer only. Takes effect at the next start.",
+            ) {
+                crate::model::ui_pref_set_bool("aria2_rpc", rpc);
+            }
+            if rpc {
+                let secret = crate::aria2rpc::secret();
+                ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Secret token:").small().weak());
+                    ui.label(egui::RichText::new(&secret).monospace().small());
+                    if ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(secret.clone());
+                    }
+                    if ui.small_button("New").on_hover_text("Make a new token (the old one stops working at the next start)").clicked() {
+                        crate::model::ui_pref_set_str("aria2_secret", "");
+                        let _ = crate::aria2rpc::secret();
+                    }
+                });
+            }
+            ui.add_space(6.0);
             let mut c = field_row(ui, "cap_types", "File types", None, Some("Empty = every download. Example: zip rar 7z exe msi iso mp4 mkv mp3 pdf"));
             let w = c.available_width();
             input_box(&mut c, "cap_types_in", &mut s.capture_types, w, true, false, "every type");
@@ -6856,6 +7261,10 @@ impl SettingsApp {
                 }
             });
         });
+        // ---- Site rules ----
+        let mut open_rules = true;
+        ui.add_space(10.0);
+        card(ui, "Site rules", None, &mut open_rules, |ui| site_rules_ui(ui));
         // ---- Torrents: sharing after the download ----
         let mut open_seed = true;
         let mut ratio = crate::model::ui_pref_str("seed_ratio", "0");
@@ -6864,6 +7273,28 @@ impl SettingsApp {
         card(ui, "Torrents", None, &mut open_seed, |ui| {
             let mut c = field_row(ui, "seed_ratio", "Keep sharing until ratio", None, Some("After a torrent is complete, keep uploading to others until this many times its size went out (at most a day). 0 = stop sharing as soon as it is complete. Right-click a torrent → Choose torrent files… to download only some of its files."));
             input_box(&mut c, "seed_ratio_in", &mut ratio, 70.0, true, false, "0");
+            ui.add_space(6.0);
+            let mut ex = crate::model::ui_pref_str("torrent_exclude", "");
+            let ex_was = ex.clone();
+            let mut c = field_row(ui, "torrent_exclude", "Leave out files named", None, Some("When a torrent starts, its files with these names begin unticked. Commas between names; * stands for any text. Example: *.txt, *.nfo, *sample*"));
+            input_box(&mut c, "torrent_exclude_in", &mut ex, 260.0, true, false, "*.txt, *.nfo, *sample*");
+            if ex != ex_was {
+                crate::model::ui_pref_set_str("torrent_exclude", ex.trim());
+            }
+            ui.add_space(6.0);
+            let mut wd = crate::model::ui_pref_str("torrent_watch_dir", "");
+            let wd_was = wd.clone();
+            let mut c = field_row(ui, "torrent_watch_dir", "Watch a folder", None, Some("Every .torrent file put in this folder is added and started (then renamed \u{2026}.torrent.added). Empty = off."));
+            input_box(&mut c, "torrent_watch_in", &mut wd, 220.0, true, false, "Off");
+            if c.button("Choose\u{2026}").clicked() {
+                if let Some(f) = rfd::FileDialog::new().pick_folder() {
+                    wd = f.to_string_lossy().to_string();
+                }
+            }
+            if wd != wd_was {
+                crate::model::ui_pref_set_str("torrent_watch_dir", wd.trim());
+            }
+            hint(ui, "Each torrent's own trackers, peers and sharing: right-click it \u{2192} Choose torrent files\u{2026} \u{2192} Options.");
         });
         if ratio != ratio_was && ratio.trim().parse::<f64>().is_ok_and(|v| (0.0..=100.0).contains(&v)) {
             crate::model::ui_pref_set_str("seed_ratio", ratio.trim());
@@ -6884,9 +7315,33 @@ impl SettingsApp {
             });
             if !svc.is_empty() {
                 ui.add_space(6.0);
-                let mut c = field_row(ui, "debrid_key", "API key", None, Some("From the service's account page (Real-Debrid: real-debrid.com/apitoken). Kept in the settings file on this computer."));
+                let mega = svc == "megadebrid";
+                let mut c = field_row(
+                    ui,
+                    "debrid_key",
+                    if mega { "Account" } else { "API key" },
+                    None,
+                    Some(if mega {
+                        "Mega-Debrid has no API key: your login and password as login:password. Kept in the settings file on this computer."
+                    } else {
+                        "From the service's account page (Real-Debrid: real-debrid.com/apitoken, TorBox: torbox.app/settings). Kept in the settings file on this computer."
+                    }),
+                );
                 let w = c.available_width().min(320.0);
-                input_box(&mut c, "debrid_key_in", &mut key, w, false, false, "your API key");
+                input_box(&mut c, "debrid_key_in", &mut key, w, false, false, if mega { "login:password" } else { "your API key" });
+                if !mega {
+                    ui.add_space(6.0);
+                    let mut tor = crate::model::ui_pref_bool("debrid_torrents", false);
+                    if switch_row(
+                        ui,
+                        "debrid_torrents",
+                        &mut tor,
+                        "Torrents through debrid",
+                        "Magnet links and .torrent files are fetched by the service, then come down as plain files at full speed (no peers, nothing shared from this computer). A torrent of several files becomes one download per file, in a folder named after it.",
+                    ) {
+                        crate::model::ui_pref_set_bool("debrid_torrents", tor);
+                    }
+                }
             }
         });
         if svc != svc_was {

@@ -42,6 +42,28 @@ pub fn icon(size: f32) -> egui::FontId {
     egui::FontId::new(size, egui::FontFamily::Name(FONT_ICON.into()))
 }
 
+/// Named families of the Pelican layout: Figtree (bundled, SIL Open Font
+/// License: `assets/fonts/OFL-Figtree.txt`) in three weights, each falling
+/// back to the regular families for other scripts.
+pub const FONT_FIG: &str = "figtree";
+pub const FONT_FIG_MED: &str = "figtree-medium";
+pub const FONT_FIG_SEMI: &str = "figtree-semibold";
+
+/// Figtree Regular at `size` (the Pelican layout's text).
+pub fn fig(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name(FONT_FIG.into()))
+}
+
+/// Figtree Medium at `size`.
+pub fn fig_med(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name(FONT_FIG_MED.into()))
+}
+
+/// Figtree SemiBold at `size` (the Pelican layout's headings).
+pub fn fig_semi(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name(FONT_FIG_SEMI.into()))
+}
+
 /// Segoe UI Semibold at `size` — the concept's 500/600 weights.
 pub fn semi(size: f32) -> egui::FontId {
     egui::FontId::new(size, egui::FontFamily::Name(FONT_SEMI.into()))
@@ -235,6 +257,11 @@ impl FontState {
         } else {
             regular.clone()
         };
+        for (family, file) in [(FONT_FIG, "fig-regular"), (FONT_FIG_MED, "fig-medium"), (FONT_FIG_SEMI, "fig-semibold")] {
+            let mut v = vec![file.to_owned()];
+            v.extend(regular.iter().cloned());
+            fonts.families.insert(egui::FontFamily::Name(family.into()), v);
+        }
         fonts.families.insert(egui::FontFamily::Name(FONT_UI.into()), regular);
         fonts.families.insert(egui::FontFamily::Name(FONT_SEMI.into()), semibold);
         // Icon-only family: Material Icons and nothing else, so no system
@@ -306,6 +333,13 @@ pub fn install(cc: &eframe::CreationContext<'_>, primary: bool) {
     }
     if !has_semi {
         has_semi = load_system(&mut defs, "segoe_semi", def_semi, 0);
+    }
+    for (key, data) in [
+        ("fig-regular", &include_bytes!("../assets/fonts/Figtree-Regular.ttf")[..]),
+        ("fig-medium", &include_bytes!("../assets/fonts/Figtree-Medium.ttf")[..]),
+        ("fig-semibold", &include_bytes!("../assets/fonts/Figtree-SemiBold.ttf")[..]),
+    ] {
+        defs.font_data.insert(key.into(), std::sync::Arc::new(egui::FontData::from_static(data)));
     }
     defs.font_data.insert("bundled-bengali".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/NotoSansBengali.ttf"))));
     // Segoe UI leads the fallbacks: it covers Greek, Cyrillic, Arabic,

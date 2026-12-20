@@ -17,15 +17,15 @@ yt-dlp, and an extension that works with the app — or on its own.
 
 <br>
 
-[![Download for Windows](https://img.shields.io/badge/Download-Windows-0078D4?style=for-the-badge&logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHZpZXdCb3g9JzAgMCAyNCAyNCc+PHBhdGggZmlsbD0nd2hpdGUnIGQ9J00yIDQuMmw4LjUtMS4ydjguNEgyek0xMS42IDIuOUwyMiAxLjV2OS45SDExLjZ6TTIgMTIuNmg4LjVWMjFMMiAxOS44ek0xMS42IDEyLjZIMjJ2OS45bC0xMC40LTEuNHonLz48L3N2Zz4=)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.11.30/DownloadCraft-0.11.30-windows-x64-setup.exe)
+[![Download for Windows](https://img.shields.io/badge/Download-Windows-0078D4?style=for-the-badge&logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHZpZXdCb3g9JzAgMCAyNCAyNCc+PHBhdGggZmlsbD0nd2hpdGUnIGQ9J00yIDQuMmw4LjUtMS4ydjguNEgyek0xMS42IDIuOUwyMiAxLjV2OS45SDExLjZ6TTIgMTIuNmg4LjVWMjFMMiAxOS44ek0xMS42IDEyLjZIMjJ2OS45bC0xMC40LTEuNHonLz48L3N2Zz4=)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.0/DownloadCraft-0.12.0-windows-x64-setup.exe)
 &nbsp;
-[![Download for macOS](https://img.shields.io/badge/Download-macOS-111111?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.11.30/DownloadCraft-0.11.30-macos-Universal.zip)
+[![Download for macOS](https://img.shields.io/badge/Download-macOS-111111?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.0/DownloadCraft-0.12.0-macos-Universal.zip)
 &nbsp;
-[![Download for Linux](https://img.shields.io/badge/Download-Linux-E95420?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/tag/v0.11.30)
+[![Download for Linux](https://img.shields.io/badge/Download-Linux-E95420?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/tag/v0.12.0)
 
-[![Chrome / Edge extension](https://img.shields.io/badge/Extension-Chrome%20%2F%20Edge-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.11.30/DownloadCraft-Chrome-0.11.47.zip)
+[![Chrome / Edge extension](https://img.shields.io/badge/Extension-Chrome%20%2F%20Edge-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.0/DownloadCraft-Chrome-0.11.49.zip)
 &nbsp;
-[![Firefox extension](https://img.shields.io/badge/Extension-Firefox-FF7139?style=for-the-badge&logo=firefoxbrowser&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.11.30/DownloadCraft-Firefox-0.11.47.xpi)
+[![Firefox extension](https://img.shields.io/badge/Extension-Firefox-FF7139?style=for-the-badge&logo=firefoxbrowser&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.0/DownloadCraft-Firefox-0.11.49.xpi)
 
 <sub>Windows 10/11 · macOS 12+ (Apple Silicon & Intel) · Linux x86-64 (DEB, RPM, AppImage) · <a href="https://github.com/hungry-detective/downloadcraft/releases">all releases</a></sub>
 
@@ -61,20 +61,30 @@ https://github.com/user-attachments/assets/acd6afd0-926c-4e11-a718-3edf42c4f7c6
 
 ---
 
-## ✨ What's new in 0.11.30
+## ✨ What's new in 0.12.0
 
-- **No more freezes in the tray:** the app stays calm when another program
-  (a shelf, an app bar, a game) changes the screen many times a second,
-  and its window can no longer get stuck as a tiny strip at the bottom of
-  the screen.
-- **Big screens (4K):** the interface size now goes up to 300%, the window
-  grows with it, and a 4K screen at 100% scaling starts larger.
-- **YouTube as AAC:** a new "Audio (AAC)" choice saves YouTube's own AAC
-  sound as a .aac file (never Opus).
-- **Classic layout:** Settings can switch to the categorized pages (with
-  Remote control) and back.
+- **New look: Pelican.** A clean, modern layout (Theme → Pelican) with a
+  side list of types and queues, a details pane and the address box under
+  the list.
+- **Play while downloading:** "Preview" plays a video or song while it is
+  still coming in, and an optional preview pane shows a picture of it.
+- **Folders in one go:** FTP folders, web-server folder listings, Google
+  Drive shared folders and GitHub releases open in the Grabber with their
+  sub-folders kept.
+- **Video extras:** save as MKV, "most compatible" (H.264 + AAC), split
+  into chapters, subtitles only, choose the sound's language.
+- **More control:** site rules (agent, headers, connections, proxy, folder
+  per site), change a running download's connections, a show/hide key
+  (Ctrl+Alt+D), new columns, statistics, back up and move your settings
+  and list, delete to the Recycle Bin, quiet while you game or present.
+- **Torrents:** trackers, peers, share limits, find a file, leave out
+  files by name, a watched folder, Save .torrent as.
+- **Connect more:** aria2 RPC (AriaNg and aria2 add-ons), TorBox and
+  Mega-Debrid, torrents through debrid, send an unfinished download to
+  another computer, sites behind Cloudflare with your browser's cookies.
+- **New builds:** Windows on ARM, 32-bit Windows and Linux ARM64.
 
-Full notes: [Release 0.11.30](https://github.com/hungry-detective/downloadcraft/releases/tag/v0.11.30).
+Full notes: [Release 0.12.0](https://github.com/hungry-detective/downloadcraft/releases/tag/v0.12.0).
 
 ---
 
@@ -236,21 +246,27 @@ way, in Rust. It contains no IDM code.
 
 | Platform | Download | How |
 |---|---|---|
-| **Windows 10/11** | `DownloadCraft-0.11.30-windows-x64-setup.exe` or `DownloadCraft-0.11.30-windows-x64-portable.zip` | Run the installer (no administrator rights), or extract the zip and run `download_craft.exe`. |
-| **macOS 12+** | `DownloadCraft-0.11.30-macos-Universal.zip` | Move *Download Craft.app* to Applications (development build, not notarized — right-click → Open the first time). |
-| **Ubuntu / Debian / Mint** | `downloadcraft_0.11.30_amd64.deb` | `sudo apt install ./downloadcraft_0.11.30_amd64.deb` |
-| **Fedora** | `downloadcraft-0.11.30-1.x86_64.rpm` | `sudo dnf install ./downloadcraft-0.11.30-1.x86_64.rpm` |
-| **Other Linux** | `DownloadCraft-0.11.30-x86_64.AppImage` | Make it executable and open it. |
+| **Windows 10/11** | `DownloadCraft-0.12.0-windows-x64-setup.exe` or `DownloadCraft-0.12.0-windows-x64-portable.zip` | Run the installer (no administrator rights), or extract the zip and run `download_craft.exe`. |
+| **macOS 12+** | `DownloadCraft-0.12.0-macos-Universal.zip` | Move *Download Craft.app* to Applications (development build, not notarized — right-click → Open the first time). |
+| **Ubuntu / Debian / Mint** | `downloadcraft_0.12.0_amd64.deb` | `sudo apt install ./downloadcraft_0.12.0_amd64.deb` |
+| **Fedora** | `downloadcraft-0.12.0-1.x86_64.rpm` | `sudo dnf install ./downloadcraft-0.12.0-1.x86_64.rpm` |
+| **Other Linux** | `DownloadCraft-0.12.0-x86_64.AppImage` | Make it executable and open it. |
+| **Windows on ARM / 32-bit** | `DownloadCraft-0.12.0-windows-arm64-setup.exe` / `DownloadCraft-0.12.0-windows-x86-setup.exe` (or the `-windows-arm64.zip` / `-windows-x86.zip`) | Same as Windows 10/11. |
+| **Linux ARM64** | `downloadcraft_0.12.0_arm64.deb`, `downloadcraft-arm64-0.12.0-1.aarch64.rpm` or `DownloadCraft-arm64-0.12.0.AppImage` | Same as the x86-64 files. |
 
 **Browser extension**
-1. **Chrome / Edge / Brave:** extract `DownloadCraft-Chrome-0.11.47.zip`, open `chrome://extensions`, turn on
+1. **Chrome / Edge / Brave:** extract `DownloadCraft-Chrome-0.11.49.zip`, open `chrome://extensions`, turn on
    *Developer mode*, choose **Load unpacked** and pick the `browser-extension` folder.
 2. **Firefox:** open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** → pick
-   `DownloadCraft-Firefox-0.11.47.xpi`.
+   `DownloadCraft-Firefox-0.11.49.xpi`.
 3. In the app, open **Settings → Browser Integration** and press **Install** for your browser, so the
    extension can talk to the app. (Without it, the extension still downloads in the browser.)
 
 Your queue and settings live in `%APPDATA%\download_craft` (Windows) and carry over between versions.
+
+**Code signing:** Windows builds are signed through SignPath once that is set up; see the
+[code signing policy](CODE-SIGNING.md). Free code signing provided by
+[SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
 
 ---
 

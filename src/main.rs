@@ -5,7 +5,12 @@
 
 mod aes128;
 mod archive;
+mod preview;
+mod sendto;
+mod folders;
+mod aria2rpc;
 mod app;
+mod backup;
 mod basket;
 mod cnl;
 mod bars;
@@ -50,6 +55,8 @@ mod theme_files;
 mod setup;
 mod about;
 mod shaped;
+mod stats_window;
+mod hotkey;
 mod selfupdate;
 mod autostart;
 mod sysproxy;
@@ -65,6 +72,9 @@ mod tray_menu;
 mod tray;
 mod platform;
 mod helpers;
+// The Android app's entry point (android/rust builds this file as a library).
+#[cfg(target_os = "android")]
+mod android;
 
 use app::CraftApp;
 use clap::Parser;
@@ -198,6 +208,9 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--history") {
         return window_result(history::run());
     }
+    if args.iter().any(|a| a == "--stats") {
+        return window_result(stats_window::run());
+    }
     if args.iter().any(|a| a == "--subs") {
         return window_result(subs::run());
     }
@@ -289,6 +302,11 @@ fn main() -> eframe::Result<()> {
         .with_inner_size([920.0, 500.0])
         .with_min_inner_size([840.0, 480.0])
         .with_decorations(crate::platform::system_title_bar());
+    // The phone layout checked on the desktop: a phone-sized window with
+    // Windows' own frame (the layout draws no window buttons).
+    if crate::app::phone_mode() {
+        viewport = viewport.with_inner_size([412.0, 860.0]).with_min_inner_size([320.0, 480.0]).with_decorations(true);
+    }
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
@@ -299,6 +317,12 @@ fn main() -> eframe::Result<()> {
     std::thread::spawn(crate::crash::offer_if_pending);
     // A window that stops answering gets a report too.
     crate::crash::watch_for_freezes();
+    // aria2's RPC: AriaNg and aria2 browser add-ons send downloads here.
+    if crate::aria2rpc::enabled() {
+        if let Err(e) = crate::aria2rpc::start() {
+            eprintln!("aria2 RPC is off: {e}");
+        }
+    }
     // Click'n'Load: link sites hand their packages to the app.
     if crate::cnl::enabled() {
         if let Err(e) = crate::cnl::start() {

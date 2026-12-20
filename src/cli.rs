@@ -223,7 +223,8 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
                 return Ok(());
             }
             let fname = name.unwrap_or_else(|| filename_from_url(&url));
-            let dir = dir.unwrap_or_else(|| {
+            // No --dir: a site rule's folder (Settings → Site rules) first.
+            let dir = dir.or_else(|| crate::model::site_rule(&url).map(|r| r.folder).filter(|f| !f.trim().is_empty())).unwrap_or_else(|| {
                 dirs::download_dir()
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_else(|| crate::model::default_download_dir().to_string_lossy().into_owned())

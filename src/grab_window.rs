@@ -272,9 +272,14 @@ impl GrabWin {
             let l = &self.found[i];
             let n = counts.entry(l.kind.as_str()).or_insert(0);
             *n += 1;
-            let name = file_name_for(l, *n);
             let mut dir = std::path::PathBuf::from(&prefs.save_dir);
-            if prefs.category_folders {
+            // A folder download keeps its folders and its files' own names.
+            let name = if l.sub.is_empty() { file_name_for(l, *n) } else { l.name.clone() };
+            if !l.sub.is_empty() {
+                for part in l.sub.split('/').filter(|p| !p.is_empty() && *p != "." && *p != "..") {
+                    dir.push(crate::engine::sanitize_filename(part));
+                }
+            } else if prefs.category_folders {
                 dir.push(crate::model::category_of(&name));
             }
             let mut item = crate::model::DownloadItem::new(0, l.url.clone(), crate::engine::sanitize_filename(&name), dir.to_string_lossy().to_string(), prefs.connections);
@@ -478,6 +483,9 @@ impl GrabWin {
                     pp.stext(egui::pos2(tx, r.center().y - 9.0), egui::Align2::LEFT_CENTER, elide_left(&name, 80), reg(12.0), if self.on[i] { pl().dm_txt } else { pl().dm_dim });
                     let kind_word = KINDS.iter().find(|k| k.0 == l.kind).map_or("File", |k| k.1.trim_end_matches('s'));
                     let mut bits = vec![kind_word.to_string()];
+                    if !l.sub.is_empty() {
+                        bits.push(l.sub.clone());
+                    }
                     if !l.note.is_empty() {
                         bits.push(l.note.clone());
                     }

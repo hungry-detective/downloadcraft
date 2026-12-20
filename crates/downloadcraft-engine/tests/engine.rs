@@ -356,6 +356,44 @@ async fn connections_stop_growing_when_they_do_not_help() {
     assert!(!log.iter().any(|e| e.contains("ConnectionsAdded { to: 16")), "no second step: {log:?}");
 }
 
+/// Connections changed while it runs (the progress window's − / +): up
+/// from 2 to 6 the server sees more at once, and down to 1 it sees one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connections_change_while_running() {
+    let size = 48 * MIB;
+    let srv = Arc::new(Server::start(Behaviour { size, rate: 2 * MIB as u64, ..Default::default() }).await);
+    let dest = tmp("liveconns");
+    let job = Job::new(srv.url("/f"), &dest).size_hint(Some(size as u64), true);
+    let cfg = Config { connections: 2, min_split: MIB as u64, ..quick() };
+    let dl = Downloader::new(reqwest::Client::new()).config(cfg);
+    let (progress, control) = (Arc::new(Progress::default()), Arc::new(Control::default()));
+    let (p2, c2) = (progress.clone(), control.clone());
+    let watch = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let before = p2.connections();
+        c2.set_connections(6);
+        let mut most = 0;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            most = most.max(p2.connections());
+        }
+        c2.set_connections(1);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut after = usize::MAX;
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            after = after.min(p2.connections());
+        }
+        (before, most, after)
+    });
+    dl.download(job, progress, control).await.unwrap();
+    let (before, most, after) = watch.await.unwrap();
+    assert_eq!(std::fs::metadata(&dest).unwrap().len(), size as u64);
+    assert!(before <= 2, "started with 2: {before}");
+    assert!(most >= 5, "rose to 6: {most}");
+    assert!(after <= 1, "fell to 1: {after}");
+}
+
 #[tokio::test]
 async fn first_request_is_the_probe() {
     // No size hint: one connection starts, the others join after its reply.

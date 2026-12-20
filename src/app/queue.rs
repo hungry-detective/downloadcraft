@@ -357,28 +357,43 @@ impl CraftApp {
         shared
             .downloaded
             .store(item.downloaded_bytes, Ordering::SeqCst);
-        shared.limit_bps.store(item.limit_kbps * 1024, Ordering::SeqCst);
+        // Settings → Site rules: this site's own way of downloading.
+        let rule = crate::model::site_rule(&item.url).unwrap_or_default();
+        let limit_kbps = if item.limit_kbps == 0 { rule.limit_kbps } else { item.limit_kbps };
+        shared.limit_bps.store(limit_kbps * 1024, Ordering::SeqCst);
         let url = item.url.clone();
         let dest = item.dest_path();
         // Options -> Connection -> Exceptions: a server's own number.
-        let conns = crate::model::conn_exception(&url).unwrap_or(item.connections);
+        let conns = if rule.connections > 0 {
+            rule.connections.clamp(1, 32)
+        } else {
+            crate::model::conn_exception(&url).unwrap_or(item.connections)
+        };
+        if !rule.host.is_empty() {
+            crate::engine::job_log_pub(&item.id.to_string(), format!("site rule: {}", rule.host));
+        }
         let opts = EngineOpts {
             // The global limit is applied live through `global_limit` (see
             // refresh_speed_limit), not frozen into the task at start.
             speed_limit_bps: 0,
             timeout_secs: item.eff_timeout(self.timeout_secs),
             max_retries: item.eff_retries(self.max_retries),
-            user_agent: if self.user_agent.trim().is_empty() {
+            user_agent: if !rule.user_agent.trim().is_empty() {
+                rule.user_agent.trim().to_string()
+            } else if self.user_agent.trim().is_empty() {
                 format!("download_craft/{}", crate::model::APP_VERSION)
             } else {
                 self.user_agent.clone()
             },
-            referer: item.referer.clone(),
+            referer: if item.referer.trim().is_empty() { rule.referer.trim().to_string() } else { item.referer.clone() },
             cookie: item.cookie.clone(),
-            captured_headers: crate::engine::CapturedHeaders::for_url(&item.url, &item.extra_headers),
+            captured_headers: crate::engine::CapturedHeaders::for_url(&item.url, &item.extra_headers).with_rule_headers(&item.url, rule.header_pairs()),
             username: item.username.clone(),
             password: item.password.clone(),
-            proxy_url: self.proxy_url.clone(),
+            proxy_url: match rule.proxy.trim() {
+                "" => self.proxy_url.clone(),
+                p => p.to_string(),
+            },
             // A background download keeps the name its Download window shows,
             // so Start can reveal it as it is (a rename would move its file).
             allow_rename: !item.prefetch,
@@ -397,7 +412,10 @@ impl CraftApp {
             http2: false,
             any_ip: false,
             impersonate: false,
+            ytdlp_user_agent: String::new(),
             digest: Default::default(),
+            extras: Default::default(),
+            ignore_certs: rule.ignore_certs,
             part: None,
         };
         let shared2 = shared.clone();
@@ -428,6 +446,8 @@ impl CraftApp {
                 handle,
                 last_sample: Instant::now(),
                 last_bytes: self.downloads[idx].downloaded_bytes,
+                began: Instant::now(),
+                began_bytes: self.downloads[idx].downloaded_bytes,
             },
         );
         self.downloads[idx].status = Status::Downloading;
@@ -787,6 +807,10 @@ impl CraftApp {
     }
 
     pub(crate) fn resume(&mut self, id: u64) {
+        // A row another process just added (aria2 RPC, `add`): read it in.
+        if !self.downloads.iter().any(|d| d.id == id) {
+            self.merge_queue_from_disk();
+        }
         if let Some(t) = self.tasks.get(&id) {
             t.shared.paused.store(false, Ordering::SeqCst);
             if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
@@ -872,6 +896,22 @@ impl CraftApp {
         self.save_queue();
     }
 
+    /// Send a row to a paired computer (`sendto::computers()[i]`).
+    pub(crate) fn send_row_to(&mut self, id: u64, i: usize) {
+        let Some(to) = crate::sendto::computers().get(i).cloned() else { return };
+        // Stopped first, so its data on disk is complete and its journal
+        // written (an abort could skip that).
+        if let Some(t) = self.tasks.get(&id) {
+            crate::engine::stop_for_handover(&t.shared, &t.handle, std::time::Duration::from_secs(5));
+        }
+        self.cancel_task(id);
+        self.save_queue();
+        if let Some(d) = self.downloads.iter().find(|d| d.id == id).cloned() {
+            self.push_log(format!("Sending {} to {}…", d.filename, to.name));
+            crate::sendto::send_in_background(d, to);
+        }
+    }
+
     pub(crate) fn remove(&mut self, id: u64) {
         self.cancel_task(id);
         self.downloads.retain(|d| d.id != id);
@@ -928,7 +968,8 @@ impl CraftApp {
 
     /// One link opens the Add dialog with it; several open the
     /// pick-and-queue window under `title`.
-    pub(crate) fn offer_urls(&mut self, mut urls: Vec<String>, title: &str) {
+    pub(crate) fn offer_urls(&mut self, urls: Vec<String>, title: &str) {
+        let mut urls: Vec<String> = urls.iter().map(|u| crate::model::plain_link(u)).collect();
         match urls.len() {
             0 => {}
             1 => {
@@ -950,6 +991,48 @@ impl CraftApp {
     }
 
     /// Named queues: start/stop at their times, and sync finished files.
+    /// Settings → Torrents → "Watch a folder": every .torrent dropped there
+    /// is queued and started (looked at every 5 s). The file is copied into
+    /// the app's own folder for the row, and the one in the watched folder
+    /// renamed "….torrent.added" so it is taken once.
+    pub(crate) fn watch_torrent_folder(&mut self) {
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5)) {
+                return;
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        let dir = crate::model::ui_pref_str("torrent_watch_dir", "");
+        if dir.trim().is_empty() {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir.trim()) else { return };
+        let Some(keep) = crate::model::config_dir().map(|d| d.join("torrent").join("watched")) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_file() || !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("torrent")) {
+                continue;
+            }
+            let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let _ = std::fs::create_dir_all(&keep);
+            let copy = keep.join(format!("{}-{name}", chrono::Local::now().format("%Y%m%d%H%M%S")));
+            if std::fs::copy(&p, &copy).is_err() {
+                continue;
+            }
+            let _ = std::fs::rename(&p, p.with_file_name(format!("{name}.added")));
+            let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "torrent".into());
+            let mut item = DownloadItem::new(0, copy.to_string_lossy().to_string(), stem, self.add_dir.clone(), self.connections_default);
+            if self.persist_new_item(&mut item) {
+                let id = item.id;
+                self.downloads.push(item);
+                self.push_log(format!("Watched folder: {name} added."));
+                self.resume(id);
+            }
+        }
+    }
+
     pub(crate) fn tick_queues(&mut self) {
         let now = chrono::Local::now();
         let today = now.format("%Y-%m-%d").to_string();

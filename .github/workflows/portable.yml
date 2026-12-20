@@ -33,6 +33,30 @@ jobs:
         with:
           name: DownloadCraft-Linux
           path: dist/*
+  linux-arm:
+    # Raspberry Pi 4/5, ARM servers and laptops: built and tested on an ARM
+    # machine. Its files are named so they sort after the x86_64 ones (older
+    # copies update to the first .AppImage/.rpm GitHub lists).
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config libx11-dev libxi-dev libxcursor-dev libxrandr-dev libgl1-mesa-dev libdbus-1-dev libxkbcommon-dev rpm squashfs-tools
+      - run: pip install cargo-zigbuild ziglang==0.17.0
+      - run: cargo test --locked --release --workspace
+      - run: cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.28
+      - name: Package DEB, RPM and AppImage
+        run: |
+          curl -fL https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-aarch64 -o /tmp/runtime-aarch64
+          python scripts/package_linux.py --arch aarch64 --binary target/aarch64-unknown-linux-gnu/release/download_craft --runtime /tmp/runtime-aarch64
+          for image in dist/DownloadCraft-arm64-*.AppImage; do "$image" --appimage-extract-and-run --version; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DownloadCraft-Linux-arm64
+          path: dist/*
   macos:
     runs-on: macos-15
     env:
@@ -58,18 +82,56 @@ jobs:
           name: DownloadCraft-macOS
           path: dist/*.zip
   windows:
-    runs-on: windows-latest
+    # x64, ARM64 (Surface Pro X / Snapdragon laptops, built on an ARM
+    # machine) and 32-bit. ARM64 and 32-bit files have no "-portable" in
+    # their names: copies before 0.12 update to the first "-portable" zip.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+          - arch: x86
+            runner: windows-latest
+            target: i686-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
     env:
       WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+      # SignPath (free signing for open source, CODE-SIGNING.md): only for
+      # release tags, and only once the secret and variables are set.
+      SIGNPATH: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+      EXE: target/${{ matrix.target }}/release/download_craft.exe
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: actions/setup-node@v4
+        if: matrix.arch == 'x64'
         with:
           node-version: 22
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      # The TLS libraries' assembly: 32-bit needs NASM, ARM64 needs clang.
+      - name: NASM (32-bit)
+        if: matrix.arch == 'x86'
+        shell: pwsh
+        run: |
+          choco install nasm --no-progress -y
+          "C:\Program Files\NASM" >> $env:GITHUB_PATH
+      - name: clang (ARM64)
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            choco install llvm --no-progress -y
+            "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+          }
       - name: Windows resource compiler
         shell: pwsh
         run: |
@@ -77,9 +139,11 @@ jobs:
           $resource = Get-ChildItem C:\ProgramData\chocolatey\lib\mingw -Filter windres.exe -Recurse | Select-Object -First 1
           if ($resource) { "WINDRES=$($resource.FullName)" >> $env:GITHUB_ENV }
       - run: node --test browser-extension/*.test.js
+        if: matrix.arch == 'x64'
         shell: bash
-      - run: cargo test --locked --release --workspace
-      - run: cargo build --locked --release
+      # 32-bit tests run on the 64-bit runner (Windows runs 32-bit programs).
+      - run: cargo test --locked --release --workspace --target ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }}
       # Code signing (optional): with a certificate saved as the secrets
       # WINDOWS_CERT_PFX_BASE64 (the .pfx file, base64) and
       # WINDOWS_CERT_PASSWORD, the app and its installer are signed, so
@@ -94,20 +158,54 @@ jobs:
           $pfx = Join-Path $env:RUNNER_TEMP "sign.pfx"
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
           $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Filter signtool.exe -Recurse | Where-Object { $_.FullName -like "*\x64\*" } | Sort-Object FullName -Descending | Select-Object -First 1
-          & $signtool.FullName sign /f $pfx /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /d "Download Craft" target\release\download_craft.exe
+          & $signtool.FullName sign /f $pfx /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /d "Download Craft" $env:EXE
           if ($LASTEXITCODE -ne 0) { exit 1 }
           "SIGNTOOL=$($signtool.FullName)" >> $env:GITHUB_ENV
           "SIGN_PFX=$pfx" >> $env:GITHUB_ENV
-      - run: python scripts/package.py --platform windows --arch x64
+      # SignPath signs the program itself first, so the zip and the
+      # installer both carry the signed copy.
+      - name: Program for SignPath
+        id: unsigned-exe
+        if: env.SIGNPATH == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-exe-${{ matrix.arch }}
+          path: ${{ env.EXE }}
+          retention-days: 1
+      - name: Sign the program (SignPath)
+        if: env.SIGNPATH == 'true'
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'downloadcraft' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: program
+          github-artifact-id: ${{ steps.unsigned-exe.outputs.artifact-id }}
+          wait-for-completion: true
+          # Release signing waits for a person to approve it in SignPath.
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed-exe
+      - name: Use the signed program
+        if: env.SIGNPATH == 'true'
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem signed-exe -Filter download_craft.exe -Recurse | Select-Object -First 1
+          if (-not $signed) { throw "SignPath sent back no download_craft.exe" }
+          $sig = Get-AuthenticodeSignature $signed.FullName
+          if ($sig.Status -ne 'Valid') { throw "signature is $($sig.Status): $($sig.StatusMessage)" }
+          "Signed by $($sig.SignerCertificate.Subject)"
+          Copy-Item $signed.FullName $env:EXE -Force
+      - run: python scripts/package.py --platform windows --arch ${{ matrix.arch }} --binary ${{ env.EXE }}
       - name: Windows installer (Inno Setup)
         shell: pwsh
         run: |
           choco install innosetup --no-progress -y
           $version = (Get-Content VERSION -Raw).Trim()
-          $zip = Get-ChildItem dist -Filter "*-windows-x64.zip" | Select-Object -First 1
+          $zip = Get-ChildItem dist -Filter "*-windows-${{ matrix.arch }}.zip" | Select-Object -First 1
           Expand-Archive $zip.FullName -DestinationPath stage -Force
           $src = (Get-ChildItem stage -Directory | Select-Object -First 1).FullName
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "/DSourceDir=$src" "/O$PWD\dist" installer\downloadcraft.iss
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "/DAppArch=${{ matrix.arch }}" "/DSourceDir=$src" "/O$PWD\dist" installer\downloadcraft.iss
       - name: Sign the installer
         if: env.SIGNTOOL != ''
         shell: pwsh
@@ -118,12 +216,76 @@ jobs:
           & $env:SIGNTOOL sign /f $env:SIGN_PFX /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /d "Download Craft" $setup.FullName
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Remove-Item $env:SIGN_PFX -Force
+      - name: Installer for SignPath
+        id: unsigned-setup
+        if: env.SIGNPATH == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-setup-${{ matrix.arch }}
+          path: dist/*-setup.exe
+          retention-days: 1
+      - name: Sign the installer (SignPath)
+        if: env.SIGNPATH == 'true'
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'downloadcraft' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.unsigned-setup.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed-setup
+      - name: Use the signed installer
+        if: env.SIGNPATH == 'true'
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem signed-setup -Filter "*-setup.exe" -Recurse | Select-Object -First 1
+          if (-not $signed) { throw "SignPath sent back no installer" }
+          $sig = Get-AuthenticodeSignature $signed.FullName
+          if ($sig.Status -ne 'Valid') { throw "signature is $($sig.Status): $($sig.StatusMessage)" }
+          Copy-Item $signed.FullName (Join-Path dist $signed.Name) -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: DownloadCraft-Windows
+          name: DownloadCraft-Windows-${{ matrix.arch }}
           path: |
             dist/*.zip
             dist/*-setup.exe
+  windows7:
+    # Windows 7 SP1 and 8.1, 64-bit: Rust's win7 target (nightly, with its
+    # own build of the standard library). Draws with OpenGL only and shows
+    # no desktop notifications; WinRT (notifications) and Direct3D's shader
+    # compiler are delay-loaded, so the program starts without them.
+    # Built and checked on every push, but not part of the release (its
+    # artifact name does not start with "DownloadCraft-") until someone has
+    # run it on Windows 7.
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Windows resource compiler
+        shell: pwsh
+        run: |
+          choco install mingw --no-progress -y
+          $resource = Get-ChildItem C:\ProgramData\chocolatey\lib\mingw -Filter windres.exe -Recurse | Select-Object -First 1
+          if ($resource) { "WINDRES=$($resource.FullName)" >> $env:GITHUB_ENV; $resource.DirectoryName >> $env:GITHUB_PATH }
+      - name: Build
+        env:
+          RUSTFLAGS: --cfg getrandom_backend="windows_legacy" -C link-arg=/DELAYLOAD:api-ms-win-core-winrt-l1-1-0.dll -C link-arg=/DELAYLOAD:d3dcompiler_47.dll -C link-arg=delayimp.lib
+        run: cargo +nightly build --locked --release -Z build-std=std,panic_abort --target x86_64-win7-windows-msvc
+      - run: python scripts/check_win7_imports.py target/x86_64-win7-windows-msvc/release/download_craft.exe
+      - run: python scripts/package.py --platform windows --arch x64-win7 --binary target/x86_64-win7-windows-msvc/release/download_craft.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows7-untested
+          path: dist/*.zip
   docker:
     # Server mode's image: built on every push (so a break shows), published
     # to ghcr.io/<owner>/downloadcraft on release tags.
@@ -156,7 +318,7 @@ jobs:
           cache-to: type=gha,mode=max
   publish-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, macos, windows]
+    needs: [linux, linux-arm, macos, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write

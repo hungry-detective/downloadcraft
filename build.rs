@@ -103,9 +103,21 @@ VALUE "Translation", 0x0, 0x04b0
     std::fs::write(scratch.join("main.rc"), rc).map_err(|e| format!("writing the .rc: {e}"))?;
 
     let windres = find_windres()?;
+    // windres makes x86 objects only. 32-bit asks for an i386 one; ARM64
+    // (MSVC) gets a compiled .res, which Microsoft's linker takes for any
+    // processor.
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    let (out_name, extra): (&str, &[&str]) = match arch.as_str() {
+        "x86" => ("main.o", &["-F", "pe-i386"]),
+        "aarch64" if msvc => ("main.res", &["-O", "res"]),
+        "aarch64" => return Err("no resource compiler for ARM64 MinGW".into()),
+        _ => ("main.o", &[]),
+    };
     let output = Command::new(&windres)
         .current_dir(&scratch)
-        .args(["main.rc", "-o", "main.o"])
+        .args(["main.rc", "-o", out_name])
+        .args(extra)
         .output()
         .map_err(|e| format!("running {}: {e}", windres.display()))?;
     if !output.status.success() {
@@ -115,7 +127,7 @@ VALUE "Translation", 0x0, 0x04b0
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    let object = scratch.join("main.o");
+    let object = scratch.join(out_name);
     if !object.is_file() {
         return Err("windres produced no object file".into());
     }

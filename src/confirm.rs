@@ -404,6 +404,9 @@ const PIC_ROW2: f32 = 140.0;
 const PIC_ROW3: f32 = 174.0;
 const PIC_ACT: f32 = 211.0;
 const PIC_BOX_H: f32 = 28.0;
+/// The gear panel's video rows (MKV / H.264 + AAC / chapters / subtitles
+/// only, then the sound's language), shown for videos.
+const VIDEO_ROWS_H: f32 = 22.0 + 8.0 + 28.0 + 8.0;
 /// Height of one dim note line inside the panel.
 const NOTE_H: f32 = 12.0;
 
@@ -824,6 +827,65 @@ impl ConfirmApp {
             out.push(cur);
         }
         out
+    }
+
+    /// A video page or stream: the gear panel offers the video choices.
+    fn video_like(&self) -> bool {
+        let u = self.url.to_ascii_lowercase();
+        !self.quality_pref.trim().is_empty()
+            || u.contains("youtube.com/")
+            || u.contains("youtu.be/")
+            || engine::is_stream_manifest(&self.url, None, &self.page_mime)
+            || self.pair_url.starts_with("http")
+    }
+
+    /// The gear panel's video rows; they rewrite the quality's " +word"
+    /// tokens (see `engine::split_extras`).
+    fn video_rows(&mut self, ui: &mut egui::Ui, cx: f32, cw: f32, cy: f32) {
+        let (base, mut x) = engine::split_extras(self.quality_pref.trim());
+        let before = x.clone();
+        let quarter = cw / 4.0;
+        for (i, (label, on)) in [
+            ("MKV", &mut x.mkv),
+            ("H.264 + AAC", &mut x.compat),
+            ("Chapters", &mut x.chapters),
+            ("Subtitles only", &mut x.subs_only),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = egui::Rect::from_min_size(egui::pos2(cx + i as f32 * quarter, cy), egui::vec2(quarter - 6.0, 22.0));
+            let tip = match i {
+                0 => "Save as MKV: keeps every codec and track",
+                1 => "Most compatible: H.264 video and AAC sound, plays on every TV and phone",
+                2 => "Also one file per chapter",
+                _ => "Only the subtitles (.srt), no video",
+            };
+            if check_row(ui, r, &format!("vx{i}"), *on, label).on_hover_text(tip).clicked() {
+                *on = !*on;
+            }
+        }
+        let lrow = cy + 22.0 + 8.0;
+        let p = ui.painter().clone();
+        p.stext(egui::pos2(cx, lrow + 14.0), egui::Align2::LEFT_CENTER, "Sound language", reg(11.0), pl().dm_dim);
+        let field = egui::Rect::from_min_size(egui::pos2(cx + 110.0, lrow), egui::vec2(120.0, 28.0));
+        let mut lang = x.lang.clone();
+        dm_field(ui, "popup_lang", field, field.max.x - 10.0, &mut lang, "default", false);
+        x.lang = lang.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(12).collect();
+        p.stext(
+            egui::pos2(field.max.x + 10.0, lrow + 14.0),
+            egui::Align2::LEFT_CENTER,
+            "en, es, fr… (when the video has several)",
+            reg(10.5),
+            pl().dm_dim,
+        );
+        if x != before {
+            let (head, tail) = match base.find("@part=") {
+                Some(i) => (base[..i].to_string(), base[i..].to_string()),
+                None => (base.clone(), String::new()),
+            };
+            self.quality_pref = format!("{}{}{}", head.trim_end(), x.tokens(), tail).trim().to_string();
+        }
     }
 
     /// Extra one-line facts the concept has no place for; shown under the
@@ -1765,7 +1827,9 @@ impl eframe::App for ConfirmApp {
         // concept surface itself never changes size or position.
         let notes = self.extra_notes();
         let panel_h = if self.show_adv {
-            PANEL_H + if notes.is_empty() { 0.0 } else { 4.0 + NOTE_H * notes.len() as f32 }
+            PANEL_H
+                + if self.video_like() { VIDEO_ROWS_H } else { 0.0 }
+                + if notes.is_empty() { 0.0 } else { 4.0 + NOTE_H * notes.len() as f32 }
         } else {
             0.0
         };
@@ -2187,6 +2251,11 @@ impl eframe::App for ConfirmApp {
                     self.remember_path = !self.remember_path;
                 }
                 cy += 22.0;
+                if self.video_like() {
+                    cy += 8.0;
+                    self.video_rows(ui, cx, cw, cy);
+                    cy += VIDEO_ROWS_H - 8.0;
+                }
                 for n in &notes {
                     p.stext(
                         egui::pos2(cx, cy + 6.0),

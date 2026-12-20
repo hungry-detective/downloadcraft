@@ -354,6 +354,15 @@ impl CraftApp {
                         finished_info = Some((d.filename.clone(), d.dest_path()));
                         // Kept in the history, also after the row is removed.
                         crate::history::record(&d.url, &d.dest_path(), d.total_bytes.unwrap_or(d.downloaded_bytes));
+                        // Statistics: the site, and this run's own bytes and time.
+                        // The list's "Time taken" and "Avg speed" columns.
+                        let secs = task.began.elapsed().as_secs_f64();
+                        let got = d.downloaded_bytes.saturating_sub(task.began_bytes);
+                        d.took_secs = secs.round().max(1.0) as u64;
+                        d.avg_bps = if secs >= 1.0 { got as f64 / secs } else { 0.0 };
+                        if !d.prefetch {
+                            crate::model::record_stat_done(&d.url, got, secs);
+                        }
                     } else {
                         let reason = task
                             .shared
@@ -420,6 +429,7 @@ impl CraftApp {
                             d.total_bytes = None;
                         }
                         if !repaired && !d.prefetch {
+                            crate::model::record_stat_failed(&d.url);
                             crate::platform::play_event("failed");
                             notify_failed(id, &d.filename, &reason, &d.page());
                         } else {
@@ -491,7 +501,7 @@ impl CraftApp {
         if !quiet {
             notify("Download Craft — download finished", name);
         }
-        crate::model::record_finished_bytes(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0));
+        crate::model::record_finished_bytes(crate::model::size_on_disk(path));
         self.stats_at = Instant::now().checked_sub(std::time::Duration::from_secs(60)).unwrap_or_else(Instant::now);
         crate::platform::play_event("complete");
         if !self.antivirus_cmd.trim().is_empty() {
@@ -506,10 +516,35 @@ impl CraftApp {
         self.extract_archive(path, false);
     }
 
-    /// Unpack a finished archive on a worker thread. `manual` is the row
-    /// menu's Extract; otherwise it is the automatic run after a download,
-    /// which follows Settings → On completion. A multi-part RAR waits until
-    /// every part of it in the list has finished.
+    /// A finished archive's rows (the file, or every part of its set) turn
+    /// Failed when its test found it damaged: "Download again" fetches it
+    /// anew.
+    pub(crate) fn take_bad_archives(&mut self) {
+        let mut changed = false;
+        while let Ok((path, why)) = self.bad_archive_rx.try_recv() {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let set = crate::archive::volume_of(&name).and_then(|v| v.set);
+            for d in self.downloads.iter_mut() {
+                let same = d.dest_path() == path
+                    || (set.as_ref().is_some_and(|s| crate::archive::in_set(&d.filename, s)) && d.dest_path().parent() == path.parent());
+                if same && matches!(d.status, Status::Completed) {
+                    d.status = Status::Failed(format!("the archive is damaged ({why}); download it again"));
+                    changed = true;
+                }
+            }
+            self.push_log(format!("Archive test failed: {name}: {why}"));
+            notify("Download Craft \u{2014} damaged archive", &format!("{name}: {why}"));
+        }
+        if changed {
+            self.save_queue();
+        }
+    }
+
+    /// After a download (`manual` false): test a finished archive (Settings →
+    /// On completion, "Test archives when they finish", on by default), then
+    /// unpack it when Settings says so. The row menu's Extract (`manual`)
+    /// unpacks straight away. Runs on a worker thread. A multi-part RAR
+    /// waits until every part of it in the list has finished.
     pub(crate) fn extract_archive(&mut self, path: &std::path::Path, manual: bool) {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let Some(vol) = crate::archive::volume_of(&name) else {
@@ -518,9 +553,13 @@ impl CraftApp {
             }
             return;
         };
+        let mut test = false;
+        let mut unpack = true;
         if !manual {
             let wanted = self.extract_types.split_whitespace().any(|k| k.eq_ignore_ascii_case(vol.kind.key()));
-            if !self.extract_auto || !wanted {
+            test = crate::model::ui_pref_bool("test_archives", true);
+            unpack = self.extract_auto && wanted;
+            if !test && !unpack {
                 return;
             }
             if let Some(set) = &vol.set {
@@ -544,21 +583,47 @@ impl CraftApp {
         let dest = crate::archive::destination(&first, into_folder);
         let delete = self.extract_delete && !manual;
         let tx = self.conv_tx.clone();
-        self.push_log(format!("Extracting {}…", vol.first));
+        let bad = self.bad_archive_tx.clone();
+        let finished = path.to_path_buf();
+        self.push_log(if test { format!("Testing {}…", vol.first) } else { format!("Extracting {}…", vol.first) });
         std::thread::spawn(move || {
             let shown = vol.first.clone();
             // Settings → Archives → Archive passwords: tried in order after
             // no password; the one that opens it moves to the top.
             let passwords = archive_passwords();
+            if test {
+                match crate::archive::test_with(&first, &passwords) {
+                    Ok((out, used)) => {
+                        remember_archive_password(&passwords, used);
+                        let _ = tx.send(format!("Archive OK: {shown} ({} file(s), {})", out.files, crate::model::format_bytes(out.bytes)));
+                    }
+                    // Protected and no saved password fits: it cannot be
+                    // tested (nor unpacked); the download itself stays done.
+                    Err(crate::archive::Error::Password) => {
+                        let _ = tx.send(format!("{shown} is password-protected; not tested."));
+                        return;
+                    }
+                    // Too big to read through: left as it is.
+                    Err(crate::archive::Error::Limit(why)) => {
+                        let _ = tx.send(format!("{shown} not tested: {why}"));
+                    }
+                    Err(e) => {
+                        let why = match e {
+                            crate::archive::Error::Broken(s) | crate::archive::Error::Io(s) => s,
+                            other => other.to_string(),
+                        };
+                        let _ = bad.send((finished, why));
+                        return;
+                    }
+                }
+                if !unpack {
+                    return;
+                }
+                let _ = tx.send(format!("Extracting {shown}…"));
+            }
             let line = match crate::archive::extract_with(&first, &dest, &passwords) {
                 Ok((out, used)) => {
-                    if let Some(pw) = used {
-                        let mut list = passwords.clone();
-                        list.retain(|p| p.trim() != pw);
-                        list.insert(0, pw);
-                        crate::model::ui_pref_set_str("archive_passwords", &list.join("
-"));
-                    }
+                    remember_archive_password(&passwords, used);
                     let mut line = format!("Extracted {} file(s) from {shown} to {}", out.files, out.dest.display());
                     if out.skipped > 0 {
                         line += &format!(" — {} already there, kept", out.skipped);
@@ -625,6 +690,16 @@ impl CraftApp {
             self.push_log(format!(
                 "Queue drained with {leftovers} paused/failed item(s) left — finish action still runs."
             ));
+        }
+        // "Exit Download Craft": quit once the last download is done (after
+        // the notice below; the tray's Exit path saves and closes cleanly).
+        if self.finish_action == "exit" {
+            self.push_log("Queue done \u{2014} closing Download Craft.");
+            notify("Download Craft \u{2014} queue finished", "All downloads completed. Download Craft closed.");
+            crate::platform::play_event("queue_done");
+            self.save_queue();
+            crate::tray::request_quit();
+            return;
         }
         #[cfg(windows)]
         match self.finish_action.as_str() {
@@ -1038,10 +1113,16 @@ impl CraftApp {
             "Paused" => matches!(d.status, Status::Paused),
             "Downloading" => matches!(d.status, Status::Downloading),
             "Queued" => matches!(d.status, Status::Queued),
-            // Classic's tree: a category under Unfinished or Finished.
+            // Pelican's queues: "q:Main" (no queue named) or "q:<name>".
+            f if f.starts_with("q:") => {
+                let q = &f[2..];
+                if q == "Main" { d.queue.is_empty() || d.queue == "Main" } else { d.queue == q }
+            }
+            // Classic's tree: a category under Unfinished or Finished (and
+            // Pelican's part with a type or a queue).
             f if f.contains('/') => {
                 let (st, cat) = f.split_once('/').unwrap_or((f, ""));
-                Self::matches_filter(d, st) && d.category() == cat
+                Self::matches_filter(d, st) && (d.category() == cat || cat.starts_with("q:") && Self::matches_filter(d, cat))
             }
             cat => d.category() == cat,
         }
@@ -1068,6 +1149,9 @@ impl CraftApp {
                 SortCol::Speed => da.speed_bps.partial_cmp(&db.speed_bps).unwrap_or(std::cmp::Ordering::Equal),
                 SortCol::Eta => da.downloaded_bytes.cmp(&db.downloaded_bytes),
                 SortCol::Date => da.created_at.cmp(&db.created_at),
+                SortCol::Folder => da.save_dir.to_lowercase().cmp(&db.save_dir.to_lowercase()),
+                SortCol::AvgSpeed => da.avg_bps.partial_cmp(&db.avg_bps).unwrap_or(std::cmp::Ordering::Equal),
+                SortCol::Took => da.took_secs.cmp(&db.took_secs),
             };
             if asc { ord } else { ord.reverse() }
         });

@@ -1,4 +1,88 @@
-# Download Craft 0.11.30
+# Download Craft 0.12.0
+
+## What's new
+
+- **Pelican layout.** A new clean look (Theme → Pelican): a side list with
+  your file types and queues, a row of tools, the list in a rounded card,
+  the address box under it, and a details pane for the selected download
+  on wide windows. All / Not done / Done and Search sit in the title bar.
+- **Preview while downloading.** Right-click a video or song → "Preview
+  (play while downloading)" plays it in VLC, mpv or your browser while it
+  is still coming in. View → "Show preview pane" shows a picture of the
+  selected video beside the list.
+- **Whole folders.** Paste an FTP folder, a web-server folder listing, a
+  Google Drive shared folder or a GitHub releases page: the Grabber lists
+  every file and keeps the sub-folders when it saves them.
+- **Video extras** (gear in Download File Info): save as MKV, "Most
+  compatible" (H.264 + AAC), split into chapters, subtitles only, and the
+  sound's language. The extension shows each YouTube quality's codec.
+- **Site rules** (Settings → Proxy / Socks): per site, its own user agent,
+  referer, headers, connections, speed limit, proxy, certificate check and
+  save folder.
+- **Change connections while it runs:** − and + on the progress window's
+  Speed tab.
+- **Show / hide key** (Ctrl+Alt+D by default), new list columns (Save To,
+  Avg Speed, Took: right-click the list header), speeds in bits (Mbps),
+  "Exit Download Craft" when all downloads finish, and Thunder, FlashGet
+  and QQ links.
+- **Statistics** (Tools → Statistics): today, this month and all time,
+  average and fastest speed, failures, the last 30 days and top sites.
+- **Back up and move** (Settings → Appearance): save your settings,
+  download list, history, subscriptions and themes to one file, and choose
+  what to bring back on another PC.
+- **Delete to the Recycle Bin** instead of for good (you can switch it
+  back in Settings → Storage).
+- **Quiet while you game or present:** pop-ups and Download complete wait
+  while a full-screen app runs; Snooze on Download complete.
+- **Archives are checked** when they finish (ZIP, 7z, RAR): a damaged one
+  shows as failed instead of done.
+- **Torrents:** an Options tab (more trackers, peers to try, share until a
+  ratio or for some minutes), "Find a file", leave out files by name, a
+  watched folder for .torrent files, and "Save .torrent as".
+- **aria2 RPC** (Settings → Browser Integration, off by default): AriaNg
+  and aria2 browser add-ons can send downloads to Download Craft.
+- **Debrid:** TorBox and Mega-Debrid, and torrents through Real-Debrid,
+  AllDebrid, Premiumize or TorBox.
+- **Send to another computer:** move an unfinished download to another PC
+  running Download Craft; it carries on from where it stopped.
+- **Sites behind Cloudflare and similar shields:** when a site still
+  refuses, the app uses your browser's cookies for it (extension 0.11.49).
+- **New builds:** Windows on ARM (arm64), 32-bit Windows (x86) and Linux
+  ARM64 (.deb, .rpm, AppImage). Updates pick the right file for your PC.
+
+## Fixes
+
+- A site that answers "412" now gets the browser-like retry at once,
+  instead of five slow retries first.
+
+## Install
+
+**Windows 10/11.** Run `DownloadCraft-0.12.0-windows-x64-setup.exe` (installs
+for your user, no administrator rights), or extract
+`DownloadCraft-0.12.0-windows-x64-portable.zip` and run `download_craft.exe`.
+Windows on ARM: `DownloadCraft-0.12.0-windows-arm64-setup.exe`; 32-bit
+Windows: `DownloadCraft-0.12.0-windows-x86-setup.exe`. Already installed:
+About → Check again.
+
+**macOS 12+.** Unzip `DownloadCraft-0.12.0-macos-Universal.zip` and move
+`Download Craft.app` into Applications. This build is not notarized: right-click
+→ Open the first time.
+
+**Linux (glibc 2.28+).** x86-64: `downloadcraft_0.12.0_amd64.deb`,
+`downloadcraft-0.12.0-1.x86_64.rpm` or `DownloadCraft-0.12.0-x86_64.AppImage`.
+ARM64: `downloadcraft_0.12.0_arm64.deb`, `downloadcraft-arm64-0.12.0-1.aarch64.rpm`
+or `DownloadCraft-arm64-0.12.0.AppImage`.
+
+**Browser extensions.** Firefox: install
+[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
+or load `DownloadCraft-Firefox-0.11.49.xpi` from
+`about:debugging#/runtime/this-firefox`. Edge: install
+[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
+Chrome and Brave: extract `DownloadCraft-Chrome-0.11.49.zip` and load the
+extracted folder in `chrome://extensions`. With the app running, the
+extension updates itself.
+
+# Earlier: Download Craft 0.11.30
 
 ## What's new
 
@@ -32,38 +116,6 @@
   partly off the screen) at an interface size above 100%.
 - Freeze reports now name what Windows asked the window to do, so any
   freeze left is easier to find.
-
-## Install
-
-**Windows 10/11.** Run `DownloadCraft-0.11.30-windows-x64-setup.exe` (installs
-for your user, no administrator rights), or extract
-`DownloadCraft-0.11.30-windows-x64-portable.zip` and run `download_craft.exe`.
-Already installed: About → Check again.
-
-**macOS 12+.** Unzip `DownloadCraft-0.11.30-macos-Universal.zip` and move
-`Download Craft.app` into Applications. This build is not notarized: right-click
-→ Open the first time.
-
-**Linux (x86-64, glibc 2.28+).** Ubuntu/Debian/Mint: install
-`downloadcraft_0.11.30_amd64.deb`; Fedora: install
-`downloadcraft-0.11.30-1.x86_64.rpm`; other distributions can use
-`DownloadCraft-0.11.30-x86_64.AppImage`.
-
-**Browser extensions.** Firefox: install
-[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
-or load `DownloadCraft-Firefox-0.11.47.xpi` from
-`about:debugging#/runtime/this-firefox`. Edge: install
-[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
-Chrome and Brave: extract `DownloadCraft-Chrome-0.11.47.zip` and load the
-extracted folder in `chrome://extensions`. With the app running, the
-extension updates itself.
-
-**Server (NAS, home server).** `docker run -d -p 8765:8765 -p 6881:6881 -v dc-data:/data
--v /path/to/downloads:/downloads ghcr.io/hungry-detective/downloadcraft:0.11.30`, then
-`docker logs` for the address and pairing code. Or run `download_craft --server`.
-
-Settings and queued downloads carry over between versions. Settings → Plugins
-provides yt-dlp, FFmpeg and the JavaScript runtime when needed.
 
 # Earlier: Download Craft 0.11.29
 

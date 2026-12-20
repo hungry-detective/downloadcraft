@@ -82,8 +82,7 @@ pub fn record(url: &str, path: &Path, size: u64) {
         }
         // The same contents as a file downloaded earlier, under another
         // name or in another folder: say so (both are kept).
-        if let Some(old) = same_contents_in(&load(), &e) {
-            crate::platform::notify_ready();
+        if let Some(old) = same_contents_in(&load(), &e).filter(|_| crate::platform::notify_ready()) {
             let _ = notify_rust::Notification::new()
                 .summary("Download Craft — the same file again")
                 .body(&format!("{} has the same contents as {} ({}).", e.name, old.name, old.path))

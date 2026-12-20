@@ -150,6 +150,12 @@ pub(crate) async fn single_stream(
                     continue;
                 }
                 let msg = e.to_string();
+                // 412: a bot shield refusing the handshake (the app sends no
+                // preconditions). Waiting changes nothing; the browser-like
+                // retry in the fallbacks is what helps.
+                if msg.contains("HTTP 412") || msg.contains("412 Precondition") {
+                    return Err(e);
+                }
                 match classify_attempt(&msg) {
                     "cut" => cuts += 1,
                     "stalled" => stalls += 1,
@@ -542,6 +548,12 @@ pub(crate) async fn chunked_stream(
                     continue;
                 }
                 let msg = e.to_string();
+                // 412: a bot shield refusing the handshake (the app sends no
+                // preconditions). Waiting changes nothing; the browser-like
+                // retry in the fallbacks is what helps.
+                if msg.contains("HTTP 412") || msg.contains("412 Precondition") {
+                    return Err(e);
+                }
                 match classify_attempt(&msg) {
                     "cut" => cuts += 1,
                     "stalled" => stalls += 1,
@@ -987,6 +999,10 @@ pub(crate) fn sync_engine_progress(
         control.pause();
     } else {
         control.resume();
+    }
+    let want = shared.want_conns.swap(0, Ordering::SeqCst);
+    if want > 0 {
+        control.set_connections(want as usize);
     }
     let segs = progress.segments();
     if !segs.is_empty() {

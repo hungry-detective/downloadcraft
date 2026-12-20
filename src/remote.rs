@@ -275,6 +275,168 @@ async fn add(headers: HeaderMap, Json(req): Json<AddReq>) -> Response {
     }
 }
 
+/// Another Download Craft sends one of its downloads here ("Send to …"):
+/// the whole row, waiting (not started) when its unfinished data follows.
+#[derive(Deserialize)]
+struct TakeReq {
+    url: String,
+    filename: String,
+    #[serde(default)]
+    referer: String,
+    #[serde(default)]
+    page_url: String,
+    #[serde(default)]
+    cookie: String,
+    #[serde(default)]
+    extra_headers: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    quality_pref: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    total: Option<u64>,
+    #[serde(default)]
+    downloaded: u64,
+    /// Its unfinished data, uploaded first (`/api/upload/{stage}/…`).
+    #[serde(default)]
+    stage: String,
+    #[serde(default)]
+    from: String,
+}
+
+async fn take(headers: HeaderMap, Json(req): Json<TakeReq>) -> Response {
+    if !authorized(&headers) {
+        return deny();
+    }
+    if !crate::model::is_download_url(&req.url) {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "not a download link" }))).into_response();
+    }
+    let prefs = crate::confirm::load_prefs();
+    let name = crate::engine::sanitize_filename(&req.filename);
+    let mut item = DownloadItem::new(0, req.url, name, prefs.save_dir.clone(), prefs.connections);
+    item.referer = req.referer;
+    item.page_url = req.page_url;
+    item.cookie = req.cookie;
+    item.extra_headers = req.extra_headers;
+    item.quality_pref = req.quality_pref;
+    item.total_bytes = req.total;
+    item.description = if req.from.is_empty() { req.description } else { format!("From {}{}", req.from, if req.description.is_empty() { String::new() } else { format!(": {}", req.description) }) };
+    let staged = (!req.stage.is_empty()).then(|| staged_files(&req.stage)).flatten();
+    if staged.is_some() {
+        item.downloaded_bytes = req.downloaded;
+        item.resumable = true;
+    }
+    match crate::model::append_to_queue(&mut item) {
+        crate::model::AppendResult::Added(id) | crate::model::AppendResult::AlreadyQueued(id) => {
+            // Its data goes beside the file, as this computer's own.
+            let mut took = false;
+            if let Some((data, journal)) = staged {
+                let dest = config_dir()
+                    .and_then(|d| crate::model::read_queue_items(&d.join("queue.json")).ok())
+                    .and_then(|v| v.into_iter().find(|d| d.id == id))
+                    .map(|d| d.dest_path());
+                if let Some(dest) = dest {
+                    took = place_partial(&data, &journal, &dest).is_ok();
+                }
+            }
+            crate::confirm::request_start(&[id]);
+            Json(serde_json::json!({ "id": id, "resumed": took })).into_response()
+        }
+        crate::model::AppendResult::Error(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+fn incoming_dir() -> Option<std::path::PathBuf> {
+    config_dir().map(|d| d.join("incoming"))
+}
+
+fn stage_ok(stage: &str) -> bool {
+    (16..=64).contains(&stage.len()) && stage.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Both uploaded parts of `stage`, when they are there.
+fn staged_files(stage: &str) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    if !stage_ok(stage) {
+        return None;
+    }
+    let d = incoming_dir()?;
+    let (data, journal) = (d.join(format!("{stage}.dcdata")), d.join(format!("{stage}.dcjournal")));
+    (data.is_file() && journal.is_file()).then_some((data, journal))
+}
+
+/// Move uploaded data beside `dest`. The journal names the file it belongs
+/// to (the sender's path): it now names this one.
+fn place_partial(data: &std::path::Path, journal: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    let to_data = downloadcraft_engine::data_path_in(dest, None);
+    let to_journal = downloadcraft_engine::journal_path_in(dest, None);
+    if let Some(p) = dest.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    let mut j: serde_json::Value = serde_json::from_slice(&std::fs::read(journal)?).map_err(std::io::Error::other)?;
+    j["key"] = serde_json::json!(dest.to_string_lossy());
+    let move_file = |from: &std::path::Path, to: &std::path::Path| -> std::io::Result<()> {
+        if std::fs::rename(from, to).is_err() {
+            // Another drive: copy, then remove.
+            std::fs::copy(from, to)?;
+            std::fs::remove_file(from)?;
+        }
+        Ok(())
+    };
+    move_file(data, &to_data)?;
+    std::fs::write(&to_journal, serde_json::to_vec(&j).map_err(std::io::Error::other)?)?;
+    let _ = std::fs::remove_file(journal);
+    Ok(())
+}
+
+/// The unfinished data of a download about to be sent (`/api/take` with
+/// the same `stage` follows): `kind` "data" (the bytes so far) or
+/// "journal" (which ranges are still missing). Kept in `incoming/` until
+/// the row comes.
+async fn upload(headers: HeaderMap, axum::extract::Path((stage, kind)): axum::extract::Path<(String, String)>, body: axum::body::Body) -> Response {
+    if !authorized(&headers) {
+        return deny();
+    }
+    let bad = |m: &str| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": m }))).into_response();
+    let suffix = match kind.as_str() {
+        "data" => ".dcdata",
+        "journal" => ".dcjournal",
+        _ => return bad("unknown part"),
+    };
+    if !stage_ok(&stage) {
+        return bad("bad upload name");
+    }
+    let Some(dir) = incoming_dir() else { return bad("no data folder") };
+    let _ = std::fs::create_dir_all(&dir);
+    let target = dir.join(format!("{stage}{suffix}"));
+    let mut incoming = target.as_os_str().to_os_string();
+    incoming.push(".incoming");
+    let incoming = std::path::PathBuf::from(incoming);
+    let written = async {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        let mut f = tokio::fs::File::create(&incoming).await?;
+        let mut stream = body.into_data_stream();
+        let mut n: u64 = 0;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(std::io::Error::other)?;
+            n += chunk.len() as u64;
+            f.write_all(&chunk).await?;
+        }
+        f.flush().await?;
+        drop(f);
+        tokio::fs::rename(&incoming, &target).await?;
+        Ok::<u64, std::io::Error>(n)
+    }
+    .await;
+    match written {
+        Ok(n) => Json(serde_json::json!({ "bytes": n })).into_response(),
+        Err(e) => {
+            let _ = std::fs::remove_file(&incoming);
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response()
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct ControlReq {
     #[serde(default)]
@@ -318,6 +480,8 @@ pub async fn serve(port: u16, mut stop: tokio::sync::watch::Receiver<bool>) -> R
         .route("/api/list", get(list))
         .route("/api/add", post(add))
         .route("/api/control", post(control))
+        .route("/api/take", post(take))
+        .route("/api/upload/{stage}/{kind}", axum::routing::put(upload).layer(axum::extract::DefaultBodyLimit::disable()))
         .with_state(Arc::new(Shared { fails: Mutex::new((Instant::now(), 0)) }));
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
         .await

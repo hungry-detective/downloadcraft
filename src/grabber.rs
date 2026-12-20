@@ -35,6 +35,9 @@ pub struct GrabLink {
     pub thumb: String,
     /// A video's or a sound's length in seconds (0: not known).
     pub dur: u64,
+    /// A folder download: the file's folder under the listed one, and the
+    /// listed folder's name ("Release 1.2/docs"); empty for a page's files.
+    pub sub: String,
 }
 
 /// The kinds, in the order the grabber's filter shows them.
@@ -352,7 +355,7 @@ pub fn extract_page_links(html: &str, base_url: &str) -> Vec<String> {
     out
 }
 
-async fn fetch_html(
+pub(crate) async fn fetch_html(
     client: &reqwest::Client,
     opts: &EngineOpts,
     url: &str,
@@ -408,6 +411,27 @@ pub async fn browser_links(page: &str) -> BrowserAnswer {
 }
 
 async fn ask_browser(page: &str) -> Result<Vec<GrabLink>, String> {
+    let body = ask_extension(page, page, "links").await?;
+    let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let page_url = v.get("page").and_then(|p| p.as_str()).unwrap_or(page).to_string();
+    let items = v.get("files").and_then(|f| f.as_array()).ok_or("no files")?;
+    Ok(browser_files(items, &page_url))
+}
+
+/// The browser's cookies for `url` and its user agent (a bot shield's
+/// clearance cookie only works with the agent it was given to). None when
+/// no browser with the extension answers, or it has none for that site.
+pub async fn browser_cookies(url: &str) -> Option<(String, String)> {
+    let body = ask_extension(url, url, "cookies").await.ok()?;
+    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let cookie = v.get("cookie")?.as_str()?.trim().to_string();
+    let ua = v.get("ua").and_then(|u| u.as_str()).unwrap_or("").trim().to_string();
+    (!cookie.is_empty()).then_some((cookie, ua))
+}
+
+/// Ask the browser extension (through the browser helper's page-fetch
+/// folder) and wait for its whole answer.
+async fn ask_extension(url: &str, page: &str, mode: &str) -> Result<String, String> {
     let dir = crate::native_host::page_fetch_dir().ok_or("no folder")?;
     tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -423,7 +447,7 @@ async fn ask_browser(page: &str) -> Result<Vec<GrabLink>, String> {
     let errf = dir.join(format!("{id}.err"));
     let notopen = dir.join(format!("{id}.notopen"));
     let seen = dir.join(format!("{id}.seen"));
-    tokio::fs::write(&req, serde_json::json!({ "url": page, "page": page, "mode": "links" }).to_string()).await.map_err(|e| e.to_string())?;
+    tokio::fs::write(&req, serde_json::json!({ "url": url, "page": page, "mode": mode }).to_string()).await.map_err(|e| e.to_string())?;
     let cleanup = || {
         for f in [&req, &part, &res, &errf, &notopen, &seen] {
             let _ = std::fs::remove_file(f);
@@ -469,12 +493,9 @@ async fn ask_browser(page: &str) -> Result<Vec<GrabLink>, String> {
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
-    let body = std::fs::read_to_string(&res).ok();
+    let body = std::fs::read_to_string(&res).map_err(|e| e.to_string());
     cleanup();
-    let v: serde_json::Value = serde_json::from_str(&body.unwrap_or_default()).map_err(|e| e.to_string())?;
-    let page_url = v.get("page").and_then(|p| p.as_str()).unwrap_or(page).to_string();
-    let items = v.get("files").and_then(|f| f.as_array()).ok_or("no files")?;
-    Ok(browser_files(items, &page_url))
+    body
 }
 
 /// The browser's answer as grab links: typed, junk left out.
@@ -511,7 +532,7 @@ fn browser_files(items: &[serde_json::Value], page: &str) -> Vec<GrabLink> {
             .unwrap_or_default()
             .to_string();
         let dur = it.get("dur").and_then(|d| d.as_f64()).filter(|d| d.is_finite() && *d > 0.0).map_or(0, |d| d.round() as u64);
-        out.push(GrabLink { url, name, kind, note, page: page.to_string(), from_browser: true, thumb, dur });
+        out.push(GrabLink { url, name, kind, note, page: page.to_string(), from_browser: true, thumb, dur, sub: String::new() });
     }
     out
 }
@@ -537,6 +558,11 @@ pub async fn grab_site(
     stay_under: bool,
     max_pages: usize,
 ) -> Result<Vec<GrabLink>, String> {
+    // A folder (FTP, a web server's "Index of", Google Drive, a GitHub
+    // release): its file list, with sub-folders kept.
+    if let Some(r) = crate::folders::list(client, opts, start_url).await {
+        return r;
+    }
     // The browser and the app's own crawl at once; the browser's list
     // (what the user sees) first.
     let (browser, crawl) = tokio::join!(browser_links(start_url), crawl_site(client, opts, start_url, exts, depth, stay_under, max_pages));

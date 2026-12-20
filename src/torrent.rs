@@ -206,6 +206,7 @@ pub async fn download(url: &str, dest: &Path, shared: Arc<SharedState>, log: &st
     // files chosen there (all when none were).
     let list: Vec<(String, u64)> = meta.info.iter_file_details().map(|f| (f.filename.to_string(), f.len)).collect();
     crate::torrent_pick::save_files(log, &list);
+    crate::torrent_pick::save_meta(log, &meta.torrent_bytes);
     // The start window: where the files go, then wait for its answer.
     if let Some(mut child) = picker {
         let tname = meta.info.name().map(|n| crate::engine::sanitize_filename(&n)).unwrap_or_default();
@@ -246,6 +247,13 @@ pub async fn download(url: &str, dest: &Path, shared: Arc<SharedState>, log: &st
         format!("torrent: {name}, {} file(s), {total} bytes, into {}", meta.info.iter_file_lengths().count(), out.display()),
     );
 
+    // This torrent's own settings: more trackers, peers to try, sharing.
+    let own = crate::torrent_pick::opts(log);
+    let trackers: Vec<String> = own.trackers.iter().map(|t| t.trim().to_string()).filter(|t| url::Url::parse(t).is_ok()).collect();
+    let peers: Vec<std::net::SocketAddr> = own.peers.iter().filter_map(|p| p.trim().parse().ok()).collect();
+    if !trackers.is_empty() || !peers.is_empty() {
+        crate::engine::job_log_pub(log, format!("torrent: {} more tracker(s), {} peer(s) to try", trackers.len(), peers.len()));
+    }
     // 2. The download itself, from the metadata just read (no second wait
     //    for peers). Files already on disk are checked and kept.
     let added = session
@@ -255,6 +263,8 @@ pub async fn download(url: &str, dest: &Path, shared: Arc<SharedState>, log: &st
                 output_folder: Some(out.to_string_lossy().into_owned()),
                 overwrite: true,
                 only_files: only.clone(),
+                trackers: (!trackers.is_empty()).then(|| trackers.clone()),
+                initial_peers: (!peers.is_empty()).then(|| peers.clone()),
                 ..Default::default()
             }),
         )
@@ -338,13 +348,14 @@ pub async fn download(url: &str, dest: &Path, shared: Arc<SharedState>, log: &st
     // Done: sharing goes on in the background up to Settings' ratio (0 =
     // none); stopped or failed: the torrent leaves the session at once.
     // Every byte on disk stays for a later resume.
-    let ratio: f64 = crate::model::ui_pref_str("seed_ratio", "0").trim().parse().unwrap_or(0.0);
+    let ratio: f64 = own.ratio.unwrap_or_else(|| crate::model::ui_pref_str("seed_ratio", "0").trim().parse().unwrap_or(0.0));
+    let seed_for = std::time::Duration::from_secs(own.seed_minutes.filter(|m| *m > 0).map(|m| m * 60).unwrap_or(24 * 3600));
     if result.is_ok() && ratio > 0.0 {
         leave.keep();
         let (session, handle, goal) = (session.clone(), handle.clone(), (total as f64 * ratio) as u64);
         crate::engine::job_log_pub(log, format!("torrent: sharing until {goal} bytes are uploaded (ratio {ratio})"));
         tokio::spawn(async move {
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(24 * 3600);
+            let until = std::time::Instant::now() + seed_for;
             while handle.stats().uploaded_bytes < goal && std::time::Instant::now() < until {
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
             }

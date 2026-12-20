@@ -1,0 +1,6 @@
+[package]
+name = "trash"
+version = "5.99.0"
+edition = "2021"
+description = "Android stand-in for trash: Android has no recycle bin for apps, files are deleted."
+license = "MIT"

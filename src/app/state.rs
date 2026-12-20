@@ -160,6 +160,17 @@ impl CraftApp {
                 "cancel" => self.cancel_task(id),
                 // The phone remote's Remove (the file stays).
                 "remove" => self.remove(id),
+                "preview" => {
+                    self.save_queue();
+                    if let Err(e) = crate::preview::open(id) {
+                        self.push_log(format!("Preview: {e}"));
+                    }
+                }
+                // Send to a paired computer: "value" is its place in the list.
+                "send_to" => {
+                    let i = c.get("value").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                    self.send_row_to(id, i);
+                }
                 // Download it again from the start (the row's Redownload).
                 "redownload" => self.redownload(id),
                 // Tests only: hold the window for 20 s (a freeze report).
@@ -254,6 +265,20 @@ impl CraftApp {
                     self.save_queue();
                 }
                 // A progress window's limit for its own download.
+                // A progress window's − / +: this download's connections, now.
+                "conns" => {
+                    if let Some(n) = c.get("value").and_then(|x| x.as_u64()) {
+                        let n = n.clamp(1, 32);
+                        if let Some(t) = self.tasks.get(&id) {
+                            t.shared.want_conns.store(n, Ordering::SeqCst);
+                        }
+                        if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
+                            d.connections = n as usize;
+                        }
+                        self.save_queue();
+                        self.push_log(format!("#{id}: {n} connections."));
+                    }
+                }
                 "limit_one" => {
                     if let Some(k) = c.get("kbps").and_then(|x| x.as_u64()) {
                         if let Some(t) = self.tasks.get(&id) {
@@ -276,7 +301,7 @@ impl CraftApp {
                 }
                 "finish" => {
                     if let Some(v) = c.get("value").and_then(|x| x.as_str()) {
-                        if ["nothing", "shutdown", "sleep", "hibernate"].contains(&v) {
+                        if ["nothing", "exit", "shutdown", "sleep", "hibernate"].contains(&v) {
                             self.finish_action = v.to_string();
                             self.save_ui_state();
                             self.push_log(format!("Finish action set to {v} from a progress window."));
@@ -351,6 +376,11 @@ impl CraftApp {
     }
 
     pub(crate) fn open_settings_window() {
+        #[cfg(target_os = "android")]
+        {
+            crate::android::open_screen(crate::settings::android_screen());
+            return;
+        }
         let Ok(exe) = crate::platform::launch_path() else {
             return;
         };
@@ -482,14 +512,7 @@ impl CraftApp {
                                 }
                             }
                         }
-                        for c in [
-                            SortCol::Name,
-                            SortCol::Size,
-                            SortCol::Status,
-                            SortCol::Speed,
-                            SortCol::Eta,
-                            SortCol::Date,
-                        ] {
+                        for c in SortCol::ALL {
                             if !order.contains(&c) {
                                 order.push(c);
                             }

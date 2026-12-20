@@ -635,6 +635,202 @@ async fn transfer_once(
     Err(anyhow!("ftp transfer aborted ({code} {text}) — resuming"))
 }
 
+// ---- folder listing (Site Grabber: download a whole FTP folder) -------------
+
+/// One file found in an FTP folder.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FtpEntry {
+    /// The file's own ftp:// link (login kept).
+    pub url: String,
+    /// Its folder under the listed one ("" = the listed folder itself).
+    pub sub: String,
+    pub name: String,
+    pub size: Option<u64>,
+}
+
+/// Whether an ftp link names a folder (ends in "/", or its last part has
+/// no extension).
+pub fn looks_like_folder(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else { return false };
+    if !matches!(u.scheme(), "ftp" | "ftps" | "ftpes") {
+        return false;
+    }
+    let p = u.path();
+    p.is_empty() || p.ends_with('/') || !p.rsplit('/').next().unwrap_or("").contains('.')
+}
+
+/// Every file in the folder `url` names and its sub-folders (at most
+/// `max_files`, 8 folders deep). MLSD where the server has it, else LIST.
+pub async fn list_folder(url: &str, max_files: usize) -> Result<Vec<FtpEntry>> {
+    let t = parse_target(url)?;
+    let (mut r, mut w) = ftp_login(&t, 20).await?;
+    let base = url::Url::parse(url).map_err(|_| anyhow!("bad ftp URL"))?;
+    let root = if t.path.ends_with('/') { t.path.clone() } else { format!("{}/", t.path) };
+    let mut out = Vec::new();
+    let mut todo: std::collections::VecDeque<(String, String, usize)> = std::collections::VecDeque::from([(root, String::new(), 0)]);
+    let mut mlsd = true;
+    let mut folders = 0;
+    while let Some((dir, sub, depth)) = todo.pop_front() {
+        folders += 1;
+        if folders > 500 || out.len() >= max_files {
+            break;
+        }
+        let text = match list_once(&t, &mut w, &mut r, &dir, mlsd).await {
+            Ok(Some(text)) => text,
+            // MLSD unknown: this server gets LIST from now on.
+            Ok(None) if mlsd => {
+                mlsd = false;
+                match list_once(&t, &mut w, &mut r, &dir, false).await {
+                    Ok(Some(text)) => text,
+                    Ok(None) => return Err(anyhow!("the server refused to list {dir}")),
+                    Err(e) if out.is_empty() && depth == 0 => return Err(e),
+                    Err(_) => continue,
+                }
+            }
+            Ok(None) => continue,
+            Err(e) if out.is_empty() && depth == 0 => return Err(e),
+            Err(_) => continue,
+        };
+        let entries = if mlsd { parse_mlsd(&text) } else { parse_list(&text) };
+        for (name, is_dir, size) in entries {
+            if name == "." || name == ".." || name.contains('/') {
+                continue;
+            }
+            let path = format!("{dir}{name}");
+            let sub_here = if sub.is_empty() { name.clone() } else { format!("{sub}/{name}") };
+            if is_dir {
+                if depth < 8 {
+                    todo.push_back((format!("{path}/"), sub_here, depth + 1));
+                }
+                continue;
+            }
+            let mut u = base.clone();
+            u.set_path(&path);
+            out.push(FtpEntry { url: u.to_string(), sub: sub.clone(), name, size });
+            if out.len() >= max_files {
+                break;
+            }
+        }
+    }
+    let _ = cmd(&mut w, &mut r, "QUIT").await;
+    Ok(out)
+}
+
+/// One listing's text; None when the server does not know the command.
+async fn list_once(t: &FtpTarget, w: &mut CtlW, r: &mut CtlR, dir: &str, mlsd: bool) -> Result<Option<String>> {
+    let plan = prepare_data(t, w, r).await?;
+    let verb = if mlsd { "MLSD" } else { "LIST" };
+    let (code, text) = cmd(w, r, &format!("{verb} {dir}")).await?;
+    if code == 500 || code == 501 || code == 502 || code == 504 {
+        return Ok(None);
+    }
+    if !(100..200).contains(&code) {
+        // 550: not there / no permission (an empty folder on some servers).
+        return if code == 550 || code == 450 { Ok(Some(String::new())) } else { Err(anyhow!("ftp {verb} refused ({code} {text})")) };
+    }
+    let data_tcp = plan.connected().await?;
+    let mut data = start_data(t, data_tcp).await?;
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(30), data.read(&mut chunk))
+            .await
+            .map_err(|_| anyhow!("ftp listing stalled"))?
+            .or_else(data_eof)
+            .map_err(|e| anyhow!("ftp data: {e}"))?;
+        if n == 0 || buf.len() > 16 << 20 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    drop(data);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(30), read_reply(r)).await;
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+/// MLSD lines: "type=file;size=123;modify=…; name".
+fn parse_mlsd(text: &str) -> Vec<(String, bool, Option<u64>)> {
+    text.lines()
+        .filter_map(|l| {
+            let l = l.trim_end_matches('\r');
+            let (facts, name) = l.split_once(' ')?;
+            let mut kind = "";
+            let mut size = None;
+            for f in facts.split(';') {
+                let (k, v) = f.split_once('=').unwrap_or((f, ""));
+                match k.to_ascii_lowercase().as_str() {
+                    "type" => kind = if v.eq_ignore_ascii_case("dir") { "dir" } else if v.eq_ignore_ascii_case("file") { "file" } else { "other" },
+                    "size" => size = v.parse().ok(),
+                    _ => {}
+                }
+            }
+            match kind {
+                "dir" => Some((name.to_string(), true, None)),
+                "file" => Some((name.to_string(), false, size)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// LIST lines, Unix style ("drwxr-xr-x 2 u g 4096 Jan 1 12:00 name") or
+/// Windows/IIS style ("01-02-20  10:00AM  <DIR>  name").
+fn parse_list(text: &str) -> Vec<(String, bool, Option<u64>)> {
+    let mut out = Vec::new();
+    for l in text.lines() {
+        let l = l.trim_end_matches('\r');
+        let fields: Vec<&str> = l.split_whitespace().collect();
+        if fields.len() >= 9 && matches!(l.chars().next(), Some('d' | '-' | 'l')) {
+            // The name is what follows the 8th field (names may hold spaces).
+            let mut rest = l;
+            for _ in 0..8 {
+                rest = rest.trim_start();
+                rest = &rest[rest.find(char::is_whitespace).unwrap_or(rest.len())..];
+            }
+            let name = rest.trim_start();
+            match l.chars().next() {
+                Some('d') => out.push((name.to_string(), true, None)),
+                Some('-') => out.push((name.to_string(), false, fields[4].parse().ok())),
+                // A link: "name -> target"; taken as a file by its name.
+                _ => out.push((name.split(" -> ").next().unwrap_or(name).to_string(), false, None)),
+            }
+        } else if fields.len() >= 4 && fields[0].contains('-') && fields[1].len() >= 6 {
+            let mut rest = l;
+            for _ in 0..3 {
+                rest = rest.trim_start();
+                rest = &rest[rest.find(char::is_whitespace).unwrap_or(rest.len())..];
+            }
+            let name = rest.trim_start().to_string();
+            if fields[2] == "<DIR>" {
+                out.push((name, true, None));
+            } else {
+                out.push((name, false, fields[2].replace(',', "").parse().ok()));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+
+    #[test]
+    fn listings_are_read() {
+        let m = parse_mlsd("type=cdir;modify=1; .\r\ntype=dir;modify=1; Sub Folder\r\ntype=file;size=1234;modify=1; a b.zip\r\n");
+        assert_eq!(m, vec![("Sub Folder".to_string(), true, None), ("a b.zip".to_string(), false, Some(1234))]);
+        let u = parse_list("drwxr-xr-x    2 ftp      ftp          4096 Jan 01 12:00 pub\r\n-rw-r--r--    1 ftp      ftp      10485760 Feb 03  2020 10 MB file.bin\r\ntotal 8\r\n");
+        assert_eq!(u, vec![("pub".to_string(), true, None), ("10 MB file.bin".to_string(), false, Some(10485760))]);
+        let w = parse_list("01-02-20  10:00AM       <DIR>          Old Stuff\r\n01-02-20  10:01AM            12,345 notes.txt\r\n");
+        assert_eq!(w, vec![("Old Stuff".to_string(), true, None), ("notes.txt".to_string(), false, Some(12345))]);
+        assert!(looks_like_folder("ftp://h/pub/"));
+        assert!(looks_like_folder("ftp://h/pub"));
+        assert!(!looks_like_folder("ftp://h/pub/a.zip"));
+        assert!(!looks_like_folder("https://h/pub/"));
+    }
+}
+
 // ---- segmented FTP (IDM's FTPSession: several logins, one part each) --------
 
 /// Log in on a fresh control connection and switch to binary mode.

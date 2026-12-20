@@ -547,6 +547,7 @@ impl CraftApp {
                     21 => ("black", mode),
                     22 => ("light", mode),
                     26 => ("craft", look),
+                    27 => ("pelican", look),
                     28 => ("petal", look),
                     29 => ("classic", look),
                     40..=59 => {
@@ -635,6 +636,21 @@ impl CraftApp {
                 Ok(()) => self.push_log(format!("Batch pattern: {n} links - pick them in the window that opened.")),
                 Err(e) => self.push_log(format!("Batch pattern: {e}")),
             }
+            self.show_add = false;
+            return;
+        }
+        // A Thunder / FlashGet / QQ link: the address inside it.
+        if let Some(inner) = crate::model::decode_vendor_link(&self.add_url) {
+            if self.add_file.trim().is_empty() || self.add_file == filename_from_url(self.add_url.trim()) {
+                self.add_file = filename_from_url(&inner);
+            }
+            self.add_url = inner;
+        }
+        // A whole folder (FTP folder, Drive folder, GitHub release): its
+        // files are listed in the Site Grabber to tick and queue.
+        if crate::folders::is_folder_link(self.add_url.trim()) {
+            crate::grab_window::spawn(self.add_url.trim());
+            self.push_log("Folder link: pick its files in the Site Grabber window.".to_string());
             self.show_add = false;
             return;
         }

@@ -267,7 +267,7 @@ impl CraftApp {
                     folder = Some(dest.clone());
                 }
             } else if dest.exists() {
-                let _ = std::fs::remove_file(&dest);
+                let _ = crate::model::delete_user_file(&dest);
             }
             for p in Self::part_files(&dest) {
                 let _ = std::fs::remove_file(p);
@@ -295,7 +295,7 @@ impl CraftApp {
             // The torrent lets go of its files a moment after it stops.
             std::thread::spawn(move || {
                 for _ in 0..40 {
-                    if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+                    if crate::model::delete_user_file(&dir).is_ok() || !dir.exists() {
                         return;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(250));

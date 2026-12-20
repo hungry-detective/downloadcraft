@@ -48,6 +48,25 @@ fn read_item(id: u64) -> Option<DownloadItem> {
     items.into_iter().find(|d| d.id == id)
 }
 
+/// How long Snooze puts the dialog away.
+const SNOOZE_SECS: u64 = 10 * 60;
+
+/// Snooze: the same dialog again in [`SNOOZE_SECS`], from a new process
+/// (this one ends at once, so its window claim is free by then).
+fn snooze(ctx: &egui::Context, id: u64) {
+    if let Ok(exe) = crate::platform::launch_path() {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--complete").arg(id.to_string()).arg("--after").arg(SNOOZE_SECS.to_string());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x00000008);
+        }
+        let _ = cmd.spawn();
+    }
+    close_soon(ctx);
+}
+
 /// Close bulletproofing: viewport Close is async and has been observed to
 /// no-op; back it with a delayed process exit (harmless if the window already
 /// closed). Dropping the claim file happens in the OS, so it is safe either
@@ -171,10 +190,31 @@ impl CompleteApp {
         }
         p.stext(egui::pos2(o.x + TITLE_X, o.y + HDR_CY), egui::Align2::LEFT_CENTER, title, semi(13.0), ink);
         if ui
-            .interact(at(o, 0.0, 0.0, CW - 90.0, HDR_H), egui::Id::new("cw-header"), egui::Sense::click_and_drag())
+            .interact(at(o, 0.0, 0.0, CW - 160.0, HDR_H), egui::Id::new("cw-header"), egui::Sense::click_and_drag())
             .drag_started()
         {
             crate::platform::start_drag(ctx);
+        }
+        // Snooze, as a small glass chip before the window buttons.
+        let label = crate::i18n::t("Snooze").to_string();
+        let lw = p.layout_no_wrap(label.clone(), reg(11.0), ink).size().x;
+        let chip = egui::Rect::from_min_max(
+            egui::pos2(o.x + CW - 4.0 - 74.0 - 8.0 - lw - 20.0, o.y + HDR_CY - 11.0),
+            egui::pos2(o.x + CW - 4.0 - 74.0 - 8.0, o.y + HDR_CY + 11.0),
+        );
+        let sz = ui
+            .interact(chip, egui::Id::new("cw-snooze"), egui::Sense::click())
+            .on_hover_text(crate::i18n::t("Show this again in 10 minutes"));
+        if sz.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let (fill, edge) = crate::complete_scene::glass(dark);
+        p.rect_filled(chip, 11.0, if sz.hovered() { crate::app::mix(fill, egui::Color32::WHITE, 0.12) } else { fill });
+        p.rect_stroke(chip, 11.0, egui::Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
+        p.stext(chip.center(), egui::Align2::CENTER_CENTER, label, reg(11.0), ink);
+        if sz.clicked() {
+            snooze(ctx, self.item.id);
+            return;
         }
         // Glass hover over the picture (the theme's grey hardly shows on it).
         crate::dm::set_glass(Some(crate::complete_scene::glass(ui.visuals().dark_mode)));
@@ -200,6 +240,11 @@ pub fn run() -> eframe::Result<()> {
             eprintln!("--complete needs <id>");
             std::process::exit(2);
         });
+    // Snoozed ("--after <seconds>"): wait that long first, before claiming
+    // the window (the snoozed dialog still holds it while it closes).
+    if let Some(secs) = args.iter().position(|a| a == "--after").and_then(|i| args.get(i + 1)).and_then(|s| s.parse::<u64>().ok()) {
+        std::thread::sleep(Duration::from_secs(secs.min(24 * 3600)));
+    }
     // One dialog per download: a second spawn (or a Re-download while this one
     // is still up) must not stack duplicates. Windows drops the claim the
     // moment this process ends, so nothing has to clean up after a crash.
@@ -212,6 +257,9 @@ pub fn run() -> eframe::Result<()> {
         }
         return Ok(());
     };
+    // Not over a full-screen game, film or presentation: it shows when the
+    // user is back.
+    crate::platform::wait_while_busy();
     // Nothing to announce if the row was removed before we got here.
     let Some(item) = read_item(id) else {
         return Ok(());
@@ -355,7 +403,7 @@ impl CompleteApp {
         field(&p, o, C_LBL_1_Y, "Address", &item.url);
         field(&p, o, C_LBL_2_Y, "The file saved as", &item.dest_path().to_string_lossy());
         let path = item.dest_path();
-        let mut acts = vec![("Open", "open"), ("Open folder", "folder"), ("Close", "close")];
+        let mut acts = vec![("Open", "open"), ("Open folder", "folder"), ("Snooze", "snooze"), ("Close", "close")];
         #[cfg(windows)]
         acts.insert(1, ("Open with...", "open-with"));
         let bw = (C_IN_R - C_PAD_X - C_BTN_GAP * (acts.len() as f32 - 1.0)) / acts.len() as f32;
@@ -371,6 +419,7 @@ impl CompleteApp {
                     "open" => crate::app::open_path(&path, false),
                     "open-with" => open_with(&path),
                     "folder" => crate::app::open_path(&path, true),
+                    "snooze" => return snooze(&ctx, item.id),
                     _ => {}
                 }
                 // Every action ends the dialog: the opened file, picker or

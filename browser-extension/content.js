@@ -7,7 +7,7 @@
   // Must match manifest version + background.js EXT_VER. The background
   // rejects messages from any other version with a "reload this tab"
   // error, so a stale script can never fail mysteriously.
-  const EXT_VER = "0.11.47";
+  const EXT_VER = "0.11.49";
   // Promise-style calls (the `await api.*` one below) go through this handle
   // so one file serves both engines: Firefox exposes the promise-returning
   // `browser` namespace, Chrome only has `chrome` (promise-capable under MV3).
@@ -316,6 +316,15 @@
       const d = durOf(f);
       return br > 0 && d > 0 ? Math.round((br * d) / 8) : 0;
     };
+    // The video codec as people know it, from mimeType's codecs="…".
+    const codecOf = (f) => {
+      const c = (String(f.mimeType || "").match(/codecs="([^"]+)"/) || [])[1] || "";
+      if (/^avc1/i.test(c)) return "H.264";
+      if (/^(vp09|vp9)/i.test(c)) return "VP9";
+      if (/^av01/i.test(c)) return "AV1";
+      if (/^vp8/i.test(c)) return "VP8";
+      return "";
+    };
     const qlabel = (f) => {
       // qualityLabel is "1080p" but often lacks fps; append it like IDM
       // ("1080p60") when the stream is high-frame-rate.
@@ -334,12 +343,12 @@
                       : String(f.mimeType || "").startsWith("audio/")));
     const cipherRows = (arr, wantVideo, kind) => ciphered(arr, wantVideo).map((f) => {
       const mime = String(f.mimeType || "").split(";")[0];
-      return { url: null, label: qlabel(f), mime, disp: contOf(mime), kind, itag: f.itag || 0, ciphered: true, _size: sizeOf(f), _est: estOf(f), _dur: durOf(f), w: f.width || 0, h: f.height || 0 };
+      return { url: null, label: qlabel(f), mime, codec: codecOf(f), disp: contOf(mime), kind, itag: f.itag || 0, ciphered: true, _size: sizeOf(f), _est: estOf(f), _dur: durOf(f), w: f.width || 0, h: f.height || 0 };
     });
     // Progressive = video+audio in one file (ready to play).
     const streams = direct(pr.streamingData.formats).map((f) => {
       const mime = String(f.mimeType || "").split(";")[0];
-      return { url: f.url, label: qlabel(f), mime, disp: contOf(mime), kind: "av", itag: f.itag || 0, _size: sizeOf(f), _est: estOf(f), _dur: durOf(f), w: f.width || 0, h: f.height || 0 };
+      return { url: f.url, label: qlabel(f), mime, codec: codecOf(f), disp: contOf(mime), kind: "av", itag: f.itag || 0, _size: sizeOf(f), _est: estOf(f), _dur: durOf(f), w: f.width || 0, h: f.height || 0 };
     });
     cipherRows(pr.streamingData.formats, true, "av").forEach((s) => {
       if (!streams.some((x) => x.label === s.label && x.disp === s.disp)) streams.push(s);
@@ -352,7 +361,7 @@
       .filter((f) => String(f.mimeType || "").startsWith("video/"))
       .map((f) => {
         const mime = String(f.mimeType || "").split(";")[0];
-        return { url: f.url, label: qlabel(f), mime, disp: contOf(mime), kind: "v", itag: f.itag || 0, _size: sizeOf(f), _est: estOf(f), _dur: durOf(f), w: f.width || 0, h: f.height || 0 };
+        return { url: f.url, label: qlabel(f), mime, codec: codecOf(f), disp: contOf(mime), kind: "v", itag: f.itag || 0, _size: sizeOf(f), _est: estOf(f), _dur: durOf(f), w: f.width || 0, h: f.height || 0 };
       })
       .filter((s) => {
         const k = `${s.label}|${s.disp}`;
@@ -3240,9 +3249,9 @@
         st,
         // Ciphered/"via app" rows have no container pairing of their own —
         // the app decides, so no "+ audio" marker there.
-        format: cont + (viaApp ? " via app" : (kind === "v" ? " + audio" : "")),
+        format: cont + (st.codec ? ` ${st.codec}` : "") + (viaApp ? " via app" : (kind === "v" ? " + audio" : "")),
         res: resWH(st.label, st.w, st.h),
-        tip: `${st.label}${fps ? ` (${fps} fps)` : ""} · ${cont} · ${info.title}`
+        tip: `${st.label}${fps ? ` (${fps} fps)` : ""} · ${cont}${st.codec ? ` (${st.codec})` : ""} · ${info.title}`
           + (kind === "v" ? " — merged with the audio track when the download finishes" : "")
           + (viaApp ? " — the app resolves this quality itself" : ""),
         send: () => sendStream(st, tagged(fname, st)),

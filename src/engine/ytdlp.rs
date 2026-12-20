@@ -96,6 +96,25 @@ pub(crate) fn ytdlp_format_with(pref: &str, can_merge: bool) -> String {
     }
 }
 
+/// The format with the video extras applied: "most compatible" asks for
+/// H.264 video and AAC sound first, a sound language asks for that track
+/// first; each falls back to the plain choice when the video has none.
+pub(crate) fn with_extras(format: String, pref: &str, x: &VideoExtras, can_merge: bool) -> String {
+    let mut f = format;
+    if x.compat && can_merge {
+        let cap = quality_cap(pref).map(|h| format!("[height<={h}]")).unwrap_or_default();
+        f = format!("bv*[vcodec^=avc1]{cap}+ba[acodec^=mp4a]/b[vcodec^=avc1][acodec^=mp4a]{cap}/{f}");
+    }
+    if !x.lang.is_empty() {
+        let l = &x.lang;
+        let tagged = f.replace("+ba", &format!("+ba[language^={l}]")).replace("ba[ext=m4a]/ba/b", &format!("ba[language^={l}][ext=m4a]/ba[language^={l}]/ba[ext=m4a]/ba/b"));
+        if tagged != f {
+            f = format!("{tagged}/{f}");
+        }
+    }
+    f
+}
+
 /// A menu quality that asks for HDR ("2160p60 HDR").
 pub(crate) fn wants_hdr(pref: &str) -> bool {
     pref.to_ascii_lowercase().contains("hdr")
@@ -704,11 +723,14 @@ pub(crate) async fn ytdlp_direct(
     if let Some(p) = opts.effective_proxy(url) {
         cmd.arg("--proxy").arg(p);
     }
-    if crate::engine::ignore_cert_errors() {
+    if crate::engine::ignore_cert_errors() || opts.ignore_certs {
         cmd.arg("--no-check-certificates");
     }
     if opts.impersonate {
         cmd.arg("--impersonate").arg("chrome");
+    }
+    if !opts.ytdlp_user_agent.is_empty() {
+        cmd.arg("--user-agent").arg(&opts.ytdlp_user_agent);
     }
     cmd.arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
     // Its own process group / job, like the download itself: stopping the
@@ -861,10 +883,13 @@ pub(crate) async fn download_with_ytdlp(
     } else {
         ytdlp_format_with(&opts.quality_pref, merge_ffmpeg.is_some())
     };
+    let format = with_extras(format, &opts.quality_pref, &opts.extras, merge_ffmpeg.is_some());
+    let x = &opts.extras;
     // yt-dlp fetches a plain video file over one connection. When it only
     // has to find the file (not convert it, not gather a stream's pieces),
     // the app downloads what it found over every connection, with resume.
-    if !wants_audio_only(&opts.quality_pref) && !is_playlist_url(url) && !opts.overwrite_existing && opts.part.is_none() {
+    // (Not for MKV, chapters or subtitles only: yt-dlp's own steps.)
+    if !wants_audio_only(&opts.quality_pref) && !is_playlist_url(url) && !opts.overwrite_existing && opts.part.is_none() && !(x.mkv || x.chapters || x.subs_only) {
         match ytdlp_direct(exe, url, dest, &format, connections, opts, shared, jar.as_ref().map(|j| j.0.as_path()), source_ip).await {
             Ok(()) => return Ok(()),
             Err(e) if e.to_string() == "cancelled" => return Err(e),
@@ -894,7 +919,7 @@ pub(crate) async fn download_with_ytdlp(
         .arg("--concurrent-fragments")
         .arg(connections.clamp(1, 8).to_string())
         .arg("--merge-output-format")
-        .arg(if wants_hdr(&opts.quality_pref) { "mkv" } else { "mp4" })
+        .arg(if wants_hdr(&opts.quality_pref) || x.mkv { "mkv" } else { "mp4" })
         .arg("-f")
         .arg(&format)
         .arg("-o")
@@ -902,6 +927,10 @@ pub(crate) async fn download_with_ytdlp(
             // The audio arrives as m4a/webm and becomes .mp3 afterwards:
             // yt-dlp names each step's extension itself.
             let stem = dest.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "audio".into());
+            format!("{}.%(ext)s", stem.replace('%', "%%"))
+        } else if x.mkv {
+            // MKV: the name without its extension, yt-dlp adds ".mkv".
+            let stem = dest.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "video".into());
             format!("{}.%(ext)s", stem.replace('%', "%%"))
         } else if dest.extension().is_none() {
             // No extension (a page link named after its last path part,
@@ -971,22 +1000,48 @@ pub(crate) async fn download_with_ytdlp(
     if let Some(p) = opts.effective_proxy(url) {
         cmd.arg("--proxy").arg(p);
     }
-    if crate::engine::ignore_cert_errors() {
+    if crate::engine::ignore_cert_errors() || opts.ignore_certs {
         cmd.arg("--no-check-certificates");
     }
     if opts.impersonate {
         cmd.arg("--impersonate").arg("chrome");
+    }
+    if !opts.ytdlp_user_agent.is_empty() {
+        cmd.arg("--user-agent").arg(&opts.ytdlp_user_agent);
     }
     if opts.overwrite_existing {
         cmd.arg("--force-overwrites");
     }
     // Saved videos keep their cover picture, chapters and title (and the
     // channel, date, description) inside the file. Needs ffmpeg.
-    if merge_ffmpeg.is_some() && crate::model::ui_pref_bool("embed_meta", true) {
+    if merge_ffmpeg.is_some() && crate::model::ui_pref_bool("embed_meta", true) && !x.subs_only {
         cmd.arg("--embed-metadata").arg("--embed-chapters").arg("--embed-thumbnail").arg("--convert-thumbnails").arg("jpg");
     }
+    // Subtitles only: no video, the subtitles as .srt (made ones too when
+    // the video has no written ones), in the sound's language or the
+    // Settings languages.
+    if x.subs_only {
+        // Exact codes: "en.*" also matches YouTube's machine translations
+        // ("en-de", "en-fr", … dozens), which ends in HTTP 429.
+        let l = if x.lang.is_empty() { "en".to_string() } else { x.lang.clone() };
+        let langs = format!("{l},{l}-orig,{l}-US,{l}-GB");
+        cmd.arg("--skip-download").arg("--write-subs").arg("--write-auto-subs");
+        cmd.arg("--sub-langs").arg(langs);
+        if merge_ffmpeg.is_some() {
+            cmd.arg("--convert-subs").arg("srt");
+        }
+    }
+    // One file per chapter, named "<name> - 01 - <chapter>", beside the
+    // whole video.
+    if x.chapters && merge_ffmpeg.is_some() && !x.subs_only {
+        let stem = dest.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "video".into());
+        cmd.arg("--split-chapters").arg("-o").arg(format!(
+            "chapter:{} - %(section_number)02d - %(section_title)s.%(ext)s",
+            stem.replace('%', "%%")
+        ));
+    }
     // Settings -> Plugins -> YouTube: subtitles saved next to the video.
-    if crate::model::ui_pref_bool("subtitles", false) {
+    if crate::model::ui_pref_bool("subtitles", false) && !x.subs_only {
         let langs = crate::model::ui_pref_str("subtitle_langs", "en.*");
         let langs: String = langs.chars().filter(|c| c.is_ascii_alphanumeric() || ",.*-_".contains(*c)).collect();
         cmd.arg("--write-subs").arg("--sub-langs").arg(if langs.is_empty() { "en.*".to_string() } else { langs });
@@ -1174,6 +1229,33 @@ pub(crate) async fn download_with_ytdlp(
         }
         return Err(anyhow!(msg));
     }
+    // Subtitles only: the row becomes the subtitle file yt-dlp wrote.
+    if opts.extras.subs_only {
+        let stem = dest.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let dir = dest.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let mut subs: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .map(|r| r.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        subs.retain(|p| {
+            let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            name.starts_with(&stem) && matches!(ext.as_str(), "srt" | "vtt" | "ass" | "ttml" | "srv3" | "json3")
+        });
+        subs.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+        let Some(sub) = subs.pop() else {
+            return Err(anyhow!("this video has no subtitles in the language asked for"));
+        };
+        if let Some(name) = sub.file_name().map(|s| s.to_string_lossy().to_string()) {
+            mutex_guard(&shared.resolved_name).replace(name);
+        }
+        let len = std::fs::metadata(&sub).map(|m| m.len()).unwrap_or(0);
+        shared.downloaded.store(len, Ordering::SeqCst);
+        shared.total.store(len, Ordering::SeqCst);
+        shared.has_total.store(true, Ordering::SeqCst);
+        tidy_parts_dir(dest);
+        job_log(&opts.log_key, format!("subtitles saved: {}", sub.display()));
+        return Ok(());
+    }
     // Postprocessing can change the extension. Only the exact file reported
     // by this run, with the expected stem and directory, may be promoted.
     let mut kept = dest.clone();
@@ -1185,6 +1267,19 @@ pub(crate) async fn download_with_ytdlp(
                     mutex_guard(&shared.resolved_name).replace(name);
                 }
                 kept = path;
+            } else if opts.extras.mkv
+                && opts.allow_rename
+                && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mkv"))
+                && !dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("mkv"))
+            {
+                // MKV asked for: the file keeps its .mkv name (an MKV named
+                // .mp4 confuses players and Windows).
+                let to = dest.with_extension("mkv");
+                tokio::fs::rename(&path, &to).await?;
+                if let Some(name) = to.file_name().map(|s| s.to_string_lossy().to_string()) {
+                    mutex_guard(&shared.resolved_name).replace(name);
+                }
+                kept = to;
             } else {
                 tokio::fs::rename(path,dest).await?;
             }

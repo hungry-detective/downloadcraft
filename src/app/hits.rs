@@ -409,12 +409,21 @@ impl CraftApp {
 
     pub(crate) fn render_drop_menu(&mut self, ctx: &egui::Context, menu: u8) {
         // Position below the menubar button (recorded this frame).
-        let pos = self
-            .hits
-            .iter()
-            .find(|(k, _)| matches!(k, HitKind::MenuBtn(m) if *m == menu))
-            .map(|(_, r)| egui::pos2(r.min.x, r.max.y + 4.0))
-            .unwrap_or(egui::pos2(100.0, 100.0));
+        // Placed once when it opens, then kept: a Theme-menu preview of
+        // another layout moves (or hides) the button it hangs from.
+        let pos = match self.drop_anchor {
+            Some((m, p)) if m == menu => p,
+            _ => {
+                let p = self
+                    .hits
+                    .iter()
+                    .find(|(k, _)| matches!(k, HitKind::MenuBtn(m) if *m == menu))
+                    .map(|(_, r)| egui::pos2(r.min.x, r.max.y + 4.0))
+                    .unwrap_or(egui::pos2(100.0, 100.0));
+                self.drop_anchor = Some((menu, p));
+                p
+            }
+        };
         let rows = self.drop_rows(menu);
         // As wide as its longest entry needs (a theme file's name such as
         // "Gruvbox dark, medium" was cut off at a fixed width).
@@ -449,6 +458,10 @@ impl CraftApp {
             v.push(item("Show download window", MI_SPEED, "", ShowProgress));
             v.push(CtxEntry::Sep);
         }
+        // A video or song not finished yet: play what has arrived.
+        if !matches!(d.status, Status::Completed) && crate::preview::can_preview(&d.filename) && !crate::torrent::is_torrent(&d.url) {
+            v.push(item("Preview (play while downloading)", MI_PLAY, "", Preview));
+        }
         v.extend([
             item("Open", MI_OPEN, "Enter", OpenFile),
             item("Open folder", MI_FOLDER_OPEN, "", OpenFolder),
@@ -465,6 +478,9 @@ impl CraftApp {
         }
         if crate::torrent::is_torrent(&d.url) {
             v.push(item("Choose torrent files…", MI_PLAYLIST_ADD, "", TorrentFiles));
+            if crate::torrent_pick::meta_path(&d.id.to_string()).is_some_and(|p| p.is_file()) {
+                v.push(item("Save .torrent as…", MI_FOLDER_OPEN, "", SaveTorrent));
+            }
             // A finished torrent whose files were deleted (or some of them):
             // started again, it checks what is on disk and fetches the rest.
             if !self.tasks.contains_key(&d.id) && crate::torrent_pick::missing_count(&d.id.to_string()) > 0 {
@@ -501,6 +517,12 @@ impl CraftApp {
             }
             v.push(CtxEntry::Sub { label: t("Move to queue"), icon: MI_PLAYLIST_ADD, key: 1, items: sub });
         }
+        // Paired computers (Settings → Send to another computer).
+        let pcs = crate::sendto::computers();
+        if !pcs.is_empty() && !crate::torrent::is_torrent(&d.url) {
+            let sub: Vec<_> = pcs.iter().enumerate().take(20).map(|(i, c)| (c.name.clone(), "", SendTo(i as u8))).collect();
+            v.push(CtxEntry::Sub { label: t("Send to"), icon: MI_LINK, key: 2, items: sub });
+        }
         v.push(CtxEntry::Sep);
         v.push(item("Copy URL", MI_LINK, "", CopyUrl));
         v.push(item("Refresh download address", MI_REFRESH, "", RefreshAddress));
@@ -508,7 +530,16 @@ impl CraftApp {
         v.push(CtxEntry::Sep);
         let _ = shift;
         v.push(CtxEntry::Item { label: t("Remove"), icon: MI_DELETE, hint: "Del", act: Remove, danger: true });
-        v.push(CtxEntry::Item { label: t("Remove + delete file"), icon: MI_DELETE_FOREVER, hint: "", act: RemoveFile, danger: true });
+        // Where the file goes follows Settings → Storage ("Delete files for
+        // good, without the Recycle Bin").
+        let del = if crate::model::ui_pref_bool("delete_for_good", false) {
+            "Remove + delete file for good"
+        } else if cfg!(windows) {
+            "Remove + file to Recycle Bin"
+        } else {
+            "Remove + file to Trash"
+        };
+        v.push(CtxEntry::Item { label: t(del), icon: MI_DELETE_FOREVER, hint: "", act: RemoveFile, danger: true });
         v
     }
 
@@ -721,6 +752,7 @@ impl CraftApp {
                     HitKind::Field(f) => format!("field:{f}"),
                     HitKind::ComboAnchor => "combo".to_string(),
                     HitKind::QMove(id, d) => format!("qmove:#{id}:{d}"),
+                    HitKind::Pel(c) => format!("pel:{c}"),
                 };
             }
             if clk || sec {
@@ -844,6 +876,12 @@ impl CraftApp {
                         self.drop_menu = None;
                         self.hdr_menu = None;
                         self.do_menu_act(ctx, a);
+                    }
+                }
+                HitKind::Pel(c) => {
+                    if clk {
+                        self.diag_acts += 1;
+                        self.pelican_act(ctx, c);
                     }
                 }
                 HitKind::SideRow(key) => {

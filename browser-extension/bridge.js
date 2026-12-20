@@ -463,10 +463,24 @@ var DCBridge = (() => {
     }
   }
 
+  // The browser's cookies for a file the app was refused (a bot shield's
+  // clearance cookie), with the browser's user agent: the clearance only
+  // holds for that agent. Only for the app's own request, one URL.
+  async function cookiesFor(m, id, fail) {
+    let list = [];
+    try { list = await api.cookies.getAll({ url: m.url }); } catch (e) { return fail("no cookies"); }
+    const cookie = (list || []).map((c) => c.name + "=" + c.value).join("; ");
+    const body = new TextEncoder().encode(JSON.stringify({ cookie, ua: navigator.userAgent }));
+    let bin = "";
+    for (let j = 0; j < body.length; j += 0x8000) bin += String.fromCharCode.apply(null, body.subarray(j, j + 0x8000));
+    await send({ type: "pageFetchChunk", fetchId: id, chunk: btoa(bin), done: true });
+  }
+
   async function pageFetch(m) {
     const id = String(m.id || "");
     const fail = (error, status) => send({ type: "pageFetchChunk", fetchId: id, error: error || "failed", status: status || null }).catch(() => {});
     if (!/^[A-Za-z0-9-]{1,64}$/.test(id) || !/^https?:\/\//i.test(m.url || "") || !/^https?:\/\//i.test(m.page || "")) return fail("bad request");
+    if (m.mode === "cookies") return cookiesFor(m, id, fail);
     let tab = null;
     try {
       const tabs = await api.tabs.query({});

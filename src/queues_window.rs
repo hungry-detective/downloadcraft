@@ -341,13 +341,14 @@ impl QueuesWin {
                 "shutdown" => "Shut down",
                 "sleep" => "Sleep",
                 "hibernate" => "Hibernate",
+                "exit" => "Exit Download Craft",
                 _ => "Do nothing",
             };
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(at(cx + 8.0, ctl_y, cw - 16.0, 22.0)));
             child.spacing_mut().interact_size.y = 22.0;
             child.spacing_mut().button_padding = egui::vec2(6.0, 1.0);
             egui::ComboBox::from_id_salt("qw-finish").width(cw - 16.0).height(200.0).selected_text(cur).show_ui(&mut child, |ui| {
-                for (k, l) in [("nothing", "Do nothing"), ("shutdown", "Shut down"), ("sleep", "Sleep"), ("hibernate", "Hibernate")] {
+                for (k, l) in [("nothing", "Do nothing"), ("exit", "Exit Download Craft"), ("shutdown", "Shut down"), ("sleep", "Sleep"), ("hibernate", "Hibernate")] {
                     if ui.selectable_label(self.state.finish == k, l).clicked() {
                         send(serde_json::json!({ "action": "finish", "value": k }));
                         self.state.finish = k.to_string();

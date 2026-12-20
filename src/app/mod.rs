@@ -16,11 +16,15 @@ mod tools;
 mod updates;
 mod queue;
 mod petal;
+mod pelican;
 mod tasks;
 mod add_dialog;
 mod hits;
+mod preview_pane;
+mod phone;
 pub(crate) use theme::*;
 pub(crate) use widgets::*;
+pub(crate) use phone::phone_mode;
 
 #[cfg(windows)]
 type PlatformTray = tray_icon::TrayIcon;
@@ -107,6 +111,10 @@ struct ActiveTask {
     handle: tokio::task::JoinHandle<()>,
     last_sample: Instant,
     last_bytes: u64,
+    /// When this run started and the bytes already there (a resume), for
+    /// Statistics' speed.
+    began: Instant,
+    began_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -117,9 +125,37 @@ pub(crate) enum SortCol {
     Speed,
     Eta,
     Date,
+    /// The folder it is saved in.
+    Folder,
+    /// The finished run's average speed.
+    AvgSpeed,
+    /// How long the finished run took.
+    Took,
+}
+
+/// Columns off in the list (`hidden_cols` in ui.json; the newer ones start
+/// off, so the list looks as it did).
+pub(crate) fn hidden_cols() -> Vec<SortCol> {
+    crate::model::ui_pref_str("hidden_cols", "folder,avg_speed,took")
+        .split(',')
+        .filter_map(|k| SortCol::from_key(k.trim()))
+        .filter(|c| *c != SortCol::Name)
+        .collect()
 }
 
 impl SortCol {
+    /// Every column, in their first order.
+    pub(crate) const ALL: [SortCol; 9] = [
+        SortCol::Name,
+        SortCol::Size,
+        SortCol::Status,
+        SortCol::Speed,
+        SortCol::Eta,
+        SortCol::Date,
+        SortCol::Folder,
+        SortCol::AvgSpeed,
+        SortCol::Took,
+    ];
     fn key(&self) -> &'static str {
         match self {
             SortCol::Name => "name",
@@ -128,6 +164,9 @@ impl SortCol {
             SortCol::Speed => "speed",
             SortCol::Eta => "eta",
             SortCol::Date => "date",
+            SortCol::Folder => "folder",
+            SortCol::AvgSpeed => "avg_speed",
+            SortCol::Took => "took",
         }
     }
     fn from_key(s: &str) -> Option<SortCol> {
@@ -138,6 +177,9 @@ impl SortCol {
             "speed" => Some(SortCol::Speed),
             "eta" => Some(SortCol::Eta),
             "date" => Some(SortCol::Date),
+            "folder" => Some(SortCol::Folder),
+            "avg_speed" => Some(SortCol::AvgSpeed),
+            "took" => Some(SortCol::Took),
             _ => None,
         }
     }
@@ -150,6 +192,9 @@ impl SortCol {
             SortCol::Eta => Some("\u{e8b5}"),    // schedule
             SortCol::Date => Some("\u{e935}"),   // calendar_today
             SortCol::Name => Some("\u{e24d}"),   // insert_drive_file
+            SortCol::Folder => Some("\u{e2c7}"), // folder
+            SortCol::AvgSpeed => Some("\u{e9e4}"), // speed
+            SortCol::Took => Some("\u{e425}"),   // timer
         }
     }
     fn title(&self) -> &'static str {
@@ -166,6 +211,9 @@ impl SortCol {
                 SortCol::Speed => "Transfer rate",
                 SortCol::Eta => "Time left",
                 SortCol::Date => "Last Try Date",
+                SortCol::Folder => "Save To",
+                SortCol::AvgSpeed => "Average speed",
+                SortCol::Took => "Time taken",
             };
         }
         match self {
@@ -175,6 +223,9 @@ impl SortCol {
             SortCol::Speed => "Speed",
             SortCol::Eta => "Time Left",
             SortCol::Date => "Date",
+            SortCol::Folder => "Save To",
+            SortCol::AvgSpeed => "Avg Speed",
+            SortCol::Took => "Took",
         }
     }
 }
@@ -211,8 +262,10 @@ pub(crate) enum ToolId {
 #[derive(Clone)]
 pub(crate) enum HitKind {
     Tool(ToolId),
-    MenuBtn(u8), // 0 File, 1 Tasks, 2 Tools, 3 View, 4 Help
-    MenuItem(u8), // action code (1..14, 20..22, 30..33)
+    MenuBtn(u8), // 0 File, 1 Tasks, 2 Tools, 3 View, 4 Help, 5 Pelican's Menu
+    /// Pelican layout controls (`app/pelican.rs`, `pelican_act`).
+    Pel(u16),
+    MenuItem(u8), // action code (1..14, 20..22, 30..34)
     SideRow(String),
     /// Sidebar section header fold/unfold: 0 = Categories, 1 = Status.
     SideToggle(u8),
@@ -303,6 +356,12 @@ pub(crate) enum RowAct {
     /// A torrent's "Choose files" window.
     TorrentFiles,
     TorrentMissing,
+    /// Save the torrent's .torrent file somewhere.
+    SaveTorrent,
+    /// Send it to a paired computer (its place in `sendto::computers()`).
+    SendTo(u8),
+    /// Play it from its start while it downloads (src/preview.rs).
+    Preview,
     /// A finished file that was moved: point the row at its new place.
     LocateFile,
 }
@@ -385,6 +444,8 @@ pub struct CraftApp {
     /// deletions (drop) when another process changed the file meanwhile.
     known_ids: std::collections::HashSet<u64>,
     col_order: Vec<SortCol>,
+    /// Columns turned off in the header's right-click menu.
+    col_hidden: Vec<SortCol>,
     col_w: std::collections::HashMap<SortCol, f32>,
     /// Column widths as drawn last frame (a drag starts from these) and the
     /// list's sideways scroll, which the header follows.
@@ -411,6 +472,10 @@ pub struct CraftApp {
     /// ffmpeg conversions report here (one line each when they end).
     conv_tx: std::sync::mpsc::Sender<String>,
     conv_rx: std::sync::mpsc::Receiver<String>,
+    /// Finished archives whose test failed: (file, reason). Their rows turn
+    /// Failed (see `extract_archive`).
+    bad_archive_tx: std::sync::mpsc::Sender<(std::path::PathBuf, String)>,
+    bad_archive_rx: std::sync::mpsc::Receiver<(std::path::PathBuf, String)>,
     /// "Today / this month" line for the sidebar footer, refreshed now and then.
     stats_line: String,
     stats_at: Instant,
@@ -490,6 +555,10 @@ pub struct CraftApp {
     remote_checked: Option<Instant>,
     /// Petal shows the table instead of cards (its view switch).
     petal_table: bool,
+    /// Pelican: the side list shows icons only.
+    pel_narrow: bool,
+    /// Pelican: the address typed in the box under the list.
+    pel_entry: String,
     /// The main window is moved into the middle of the work area once, on the
     /// first frame where egui knows the screen geometry.
     placement_done: bool,
@@ -604,6 +673,8 @@ pub struct CraftApp {
     diag_hits_n: usize,
     // ---- manual pointer routing (bypasses egui hit-testing) ----
     man: ManState,
+    /// The phone layout's own state (Android; `phone.rs`).
+    phone: phone::Phone,
     /// Pointer routing of the Add download window (its own input).
     add_man: ManState,
     hits: Vec<(HitKind, egui::Rect)>,
@@ -615,6 +686,10 @@ pub struct CraftApp {
     /// where the press started).
     qdrag: Option<(u64, egui::Pos2)>,
     drop_menu: Option<u8>,
+    /// Where the open dropdown was placed: it stays there while it is open,
+    /// even when the Theme menu's preview swaps in a layout whose menu
+    /// button sits elsewhere (or has none).
+    drop_anchor: Option<(u8, egui::Pos2)>,
     finish_open: bool,
     resize_cap: Option<ResizeCap>,
     /// The press that is down (or just released) began on a column divider:
@@ -675,6 +750,7 @@ impl CraftApp {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || clipboard_watch(tx));
         let (conv_tx_init, conv_rx_init) = std::sync::mpsc::channel();
+        let (bad_archive_tx, bad_archive_rx) = std::sync::mpsc::channel();
         let (maintenance_tx, startup_maintenance_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             rt,
@@ -716,14 +792,8 @@ impl CraftApp {
             last_inbox_check: Instant::now(),
             last_prog_write: Instant::now(),
             known_ids: std::collections::HashSet::new(),
-            col_order: vec![
-                SortCol::Name,
-                SortCol::Size,
-                SortCol::Status,
-                SortCol::Speed,
-                SortCol::Eta,
-                SortCol::Date,
-            ],
+            col_order: SortCol::ALL.to_vec(),
+            col_hidden: hidden_cols(),
             col_w: Default::default(),
             col_shown: Vec::new(),
             list_hoff: 0.0,
@@ -747,6 +817,8 @@ impl CraftApp {
             zip_rx: None,
             conv_tx: conv_tx_init,
             conv_rx: conv_rx_init,
+            bad_archive_tx,
+            bad_archive_rx,
             stats_at: Instant::now().checked_sub(std::time::Duration::from_secs(60)).unwrap_or_else(Instant::now),
             quota_mb: 0,
             quota_hours: 1,
@@ -789,6 +861,8 @@ impl CraftApp {
             net_line: String::new(),
             remote_checked: None,
             petal_table: crate::model::ui_pref_bool("petal_table", false),
+            pel_narrow: crate::model::ui_pref_bool("pelican_narrow", false),
+            pel_entry: String::new(),
             placement_done: false,
             tb_press: None,
             tray: None,
@@ -865,11 +939,13 @@ impl CraftApp {
             diag_std_click: 0,
             diag_hits_n: 0,
             man: ManState::default(),
+            phone: Default::default(),
             add_man: ManState::default(),
             hits: Vec::new(),
             man_hover_dbg: "-".to_string(),
             ctx_menu: None,
             drop_menu: None,
+            drop_anchor: None,
             finish_open: false,
             resize_cap: None,
             col_drag_used: false,
@@ -1480,7 +1556,11 @@ fn notify_update_now(version: &str) {
 /// Best-effort desktop toast (ignored when unsupported).
 fn notify(title: &str, body: &str) {
     let (title, body) = (title.to_string(), body.to_string());
-    off_ui(move || notify_now(&title, &body));
+    off_ui(move || {
+        // Held while the user plays or presents; shown when they are back.
+        crate::platform::wait_while_busy();
+        notify_now(&title, &body)
+    });
 }
 
 /// Desktop notifications are shown from their own thread: on some Windows 10
@@ -1492,7 +1572,9 @@ fn off_ui(f: impl FnOnce() + Send + 'static) {
 }
 
 fn notify_now(title: &str, body: &str) {
-    crate::platform::notify_ready();
+    if !crate::platform::notify_ready() {
+        return;
+    }
     let _ = notify_rust::Notification::new()
         .summary(title)
         .body(body)
@@ -1518,6 +1600,16 @@ pub(crate) fn remember_archive_passwords(new: &[String]) {
     all.extend(archive_passwords().into_iter().filter(|p| !new.contains(p)));
     all.truncate(200);
     crate::model::ui_pref_set_str("archive_passwords", &all.join("\n"));
+}
+
+/// The saved password that opened an archive moves to the top of the list.
+pub(crate) fn remember_archive_password(passwords: &[String], used: Option<String>) {
+    if let Some(pw) = used {
+        let mut list = passwords.to_vec();
+        list.retain(|p| p.trim() != pw);
+        list.insert(0, pw);
+        crate::model::ui_pref_set_str("archive_passwords", &list.join("\n"));
+    }
 }
 
 pub(crate) fn archive_passwords() -> Vec<String> {
@@ -1766,7 +1858,7 @@ fn clipboard_watch(tx: std::sync::mpsc::Sender<String>) {
         let t = text.trim().to_string();
         if t != last && is_download_url(&t) {
             last = t.clone();
-            let _ = tx.send(t);
+            let _ = tx.send(crate::model::plain_link(&t));
         }
     }
 }
@@ -1818,6 +1910,9 @@ impl eframe::App for CraftApp {
             if let Ok(handle) = frame.window_handle() {
                 if let raw_window_handle::RawWindowHandle::Win32(w) = handle.as_raw() {
                     crate::tray::set_hwnd(w.hwnd.get());
+                    // The global show/hide key, once the window is known.
+                    static KEY: std::sync::Once = std::sync::Once::new();
+                    KEY.call_once(crate::hotkey::start);
                 }
             }
         }
@@ -2139,6 +2234,16 @@ impl eframe::App for CraftApp {
         // Another launch (Start menu, pinned shortcut) asked us to come
         // forward. Only this thread can win the foreground lock, so the
         // request sat in a flag until now instead of raising from the listener.
+        // The show/hide key with the window in front: off to the tray.
+        for line in crate::sendto::take_news() {
+            self.push_log(line);
+        }
+        if crate::hotkey::take_hide_request() && !crate::tray::quitting() {
+            if self.tray.is_none() {
+                self.tray = build_tray();
+            }
+            self.park_to_tray();
+        }
         if crate::tray::take_show_request() && !crate::tray::quitting() {
             crate::tray::show();
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -2179,6 +2284,13 @@ impl eframe::App for CraftApp {
         // through the OS move loop, the resize strips through
         // `handle_window_edges`.
 
+        // Android (or DOWNLOAD_CRAFT_PHONE=1): the phone layout instead of
+        // the desktop's title bar, side list and table (`phone.rs`).
+        if phone::phone_mode() {
+            self.phone_ui(ctx);
+            return;
+        }
+
         // ---- per-frame counts, shared by the sidebar and the status bar ----
         let n_all = self.downloads.iter().filter(|d| !d.prefetch).count();
         let mut n_done = 0usize;
@@ -2212,6 +2324,10 @@ impl eframe::App for CraftApp {
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         // Petal's title bar continues into its toolbar strip: one colour.
         let title_fill = if crate::skins::active() == "petal" { pl().header_bg } else { pl().bg };
+        let pelican = crate::skins::active() == "pelican";
+        if pelican {
+            self.pelican_titlebar(ctx, maximized);
+        } else {
         egui::TopBottomPanel::top("titlebar")
             .exact_height(TB_H)
             .frame(egui::Frame::new().fill(title_fill).inner_margin(egui::Margin {
@@ -2564,10 +2680,13 @@ impl eframe::App for CraftApp {
                     }
                 }
             });
+        }
         // Menu/dropdown actions run from process_hits (see do_menu_act).
 
 
         // ================= bottom status bar =================
+        // (Pelican has none: its address box ends the window.)
+        if !pelican {
         // The concept's `.status-bar`: session totals on the left, state on the
         // right — a full-width strip under both cards. Declared before the
         // side panel so it spans the whole window instead of only the
@@ -2606,8 +2725,12 @@ impl eframe::App for CraftApp {
         // The concept draws the sidebar as its own bordered card inset from the
         // window edge (`.sidebar`): scrolling nav rows on top, a ruled footer
         // pinned to the bottom.
+        }
         let petal = crate::skins::active() == "petal";
-        if petal {
+        if pelican {
+            self.pelican_sidebar(ctx, &cat_n);
+            self.pelican_details(ctx);
+        } else if petal {
             self.petal_toolbar(ctx);
             self.petal_sidebar(ctx, n_all, n_active, n_incomplete, n_done, n_failed, &cat_n);
         } else if crate::skins::active() == "classic" {
@@ -2786,6 +2909,10 @@ impl eframe::App for CraftApp {
         // ================= main area (toolbar + list, beside the sidebar) =================
         // The workspace is its own bordered card (`.content-area`), inset by the
         // same 12px gutter as the sidebar card.
+        if pelican {
+            self.pelican_main(ctx);
+        } else {
+        self.preview_pane(ctx);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(pl().bg).inner_margin(if petal {
                 egui::Margin::ZERO
@@ -3069,7 +3196,7 @@ impl eframe::App for CraftApp {
                     let classic_list = crate::skins::active() == "classic";
                     let row_h: f32 = if ledger { 26.0 } else { 34.0 };
                     let hdr_h: f32 = if ledger { 26.0 } else { 30.0 };
-                    let cols = self.col_order.clone();
+                    let cols: Vec<SortCol> = self.col_order.iter().copied().filter(|c| !self.col_hidden.contains(c)).collect();
                     // The always-visible vertical bar keeps its own strip.
                     let avail_w = ui.available_width() - SB_SPACE;
                     // Every column keeps its own width (IDM): widening one moves
@@ -3459,6 +3586,18 @@ impl eframe::App for CraftApp {
                                         SortCol::Date => {
                                             cell_text_center(&p, crect, &date, 10.0, pl().dim);
                                         }
+                                        SortCol::Folder => {
+                                            let dir = self.downloads.iter().find(|d| d.id == id).map(|d| d.save_dir.clone()).unwrap_or_default();
+                                            cell_text_center(&p, crect, &elide_left(&dir, ((crect.width() - 12.0) / 6.0).max(6.0) as usize), 10.0, pl().dim);
+                                        }
+                                        SortCol::AvgSpeed => {
+                                            let v = self.downloads.iter().find(|d| d.id == id).map(|d| d.avg_bps).unwrap_or(0.0);
+                                            cell_text_center(&p, crect, &format_speed(v), 10.0, pl().dim);
+                                        }
+                                        SortCol::Took => {
+                                            let v = self.downloads.iter().find(|d| d.id == id).map(|d| d.took_secs).unwrap_or(0);
+                                            cell_text_center(&p, crect, &took_text(v), 10.0, pl().dim);
+                                        }
                                     }
                                     x += w;
                                 }
@@ -3467,6 +3606,7 @@ impl eframe::App for CraftApp {
                     });
                 }
             });
+        }
 
         // ================= browser install result =================
         // (row/menu actions dispatch from process_hits at the end of update)
@@ -3508,6 +3648,8 @@ impl eframe::App for CraftApp {
         }
         self.enforce_quota();
         self.tick_queues();
+        self.watch_torrent_folder();
+        self.take_bad_archives();
         while let Ok(line) = self.conv_rx.try_recv() {
             self.push_log(line);
         }
@@ -4179,6 +4321,7 @@ impl eframe::App for CraftApp {
                             "shutdown" => "Shut down",
                             "sleep" => "Sleep",
                             "hibernate" => "Hibernate",
+                            "exit" => "Exit Download Craft",
                             _ => "Do nothing",
                         };
                         let g = ui.painter().layout_no_wrap(
@@ -5302,10 +5445,18 @@ impl eframe::App for CraftApp {
         // rects are recorded last (processed first = topmost wins).
         if let Some(m) = self.drop_menu {
             self.render_drop_menu(ctx, m);
+        } else {
+            self.drop_anchor = None;
         }
         if let Some(pos) = self.hdr_menu {
             let label = if self.hide_col_icons { "Show column icons" } else { "Hide column icons" };
-            self.render_popup(ctx, "hdr_menu", pos, 190.0, vec![(crate::i18n::t(label).to_string(), Some(HitKind::MenuItem(61)))]);
+            let mut items = vec![(crate::i18n::t(label).to_string(), Some(HitKind::MenuItem(61)))];
+            // Every column but Name, ticked when shown (62 + its place in ALL).
+            for (i, c) in SortCol::ALL.iter().enumerate().skip(1) {
+                let tick = if self.col_hidden.contains(c) { "\u{2003}  " } else { "\u{2713}  " };
+                items.push((format!("{tick}{}", c.title()), Some(HitKind::MenuItem(62 + i as u8))));
+            }
+            self.render_popup(ctx, "hdr_menu", pos, 210.0, items);
         }
         if let Some((id, pos)) = self.ctx_menu {
             self.render_ctx_menu(ctx, id, pos);

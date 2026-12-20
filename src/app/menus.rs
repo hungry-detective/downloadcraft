@@ -84,8 +84,25 @@ impl CraftApp {
     pub(crate) fn do_menu_act(&mut self, ctx: &egui::Context, act: u8) {
         self.diag_acts += 1;
         match act {
+            71 => {
+                let on = crate::model::ui_pref_bool("preview_pane", false);
+                crate::model::ui_pref_set_bool("preview_pane", !on);
+            }
             // Column titles: icons on / off (the same switch as Settings →
             // Appearance → Download list).
+            // The header menu's column ticks: show or hide that column.
+            62..=70 => {
+                if let Some(c) = SortCol::ALL.get((act - 62) as usize).copied() {
+                    if let Some(i) = self.col_hidden.iter().position(|h| *h == c) {
+                        self.col_hidden.remove(i);
+                    } else {
+                        self.col_hidden.push(c);
+                    }
+                    let keys: Vec<&str> = self.col_hidden.iter().map(|c| c.key()).collect();
+                    crate::model::ui_pref_set_str("hidden_cols", &keys.join(","));
+                }
+                self.hdr_menu = None;
+            }
             61 => {
                 self.hide_col_icons = !self.hide_col_icons;
                 crate::model::ui_pref_set_bool("hide_col_icons", self.hide_col_icons);
@@ -134,6 +151,7 @@ impl CraftApp {
             9 => Self::open_settings_window(),
             10 => crate::about::spawn(),
             30 => crate::history::spawn(),
+            34 => crate::stats_window::spawn(),
             31 => crate::subs::spawn(),
             32 => crate::hf::spawn(""),
             33 => crate::basket::spawn_basket(),
@@ -181,6 +199,7 @@ impl CraftApp {
             21 => crate::skins::join(look, "black"),
             22 => crate::skins::join(look, "light"),
             26 => crate::skins::join("craft", mode),
+            27 => crate::skins::join("pelican", mode),
             28 => crate::skins::join("petal", mode),
             29 => crate::skins::join("classic", mode),
             40..=59 => crate::theme_files::list()
@@ -217,6 +236,7 @@ impl CraftApp {
             2 => vec![
                 ("Open Queues".into(), 8),
                 ("Download history".into(), 30),
+                ("Statistics".into(), 34),
                 ("YouTube subscriptions".into(), 31),
                 ("Hugging Face model…".into(), 32),
                 ("Drop Basket".into(), 33),
@@ -233,6 +253,7 @@ impl CraftApp {
                 ("Craft".into(), 26),
                 ("Classic".into(), 29),
                 ("Petal".into(), 28),
+                ("Pelican".into(), 27),
             ]
             .into_iter()
             .chain({
@@ -247,11 +268,40 @@ impl CraftApp {
                     }
                 }
                 v.push((String::new(), 0));
+                v.push((if crate::model::ui_pref_bool("preview_pane", false) { "Hide preview pane" } else { "Show preview pane" }.into(), 71));
+                v.push((String::new(), 0));
                 v.push(("Add a theme file…".into(), 38));
                 v.push(("Open themes folder".into(), 39));
                 v
             })
             .collect(),
+            // Pelican's title bar has one "Menu": File, Tasks and Tools
+            // under headings (queues, Settings and the layouts are in the
+            // side list, More and Settings, so it fits a small window).
+            5 => {
+                let keep: [(&str, &[u8]); 3] = [("File", &[1, 2, 11, 12, 14]), ("Tasks", &[4, 5, 13, 7]), ("Tools", &[30, 31, 32, 33])];
+                let mut v: Vec<(String, u8)> = Vec::new();
+                for (m, (head, acts)) in keep.iter().enumerate() {
+                    if m > 0 {
+                        v.push((String::new(), 0));
+                    }
+                    v.push((head.to_string(), 0));
+                    v.extend(Self::menu_items(m as u8).into_iter().filter(|(l, a)| !l.is_empty() && acts.contains(a)));
+                }
+                v
+            }
+            // Pelican's "More" tool.
+            6 => vec![
+                ("Start queue".into(), 23),
+                ("Stop queue".into(), 24),
+                ("Retry all failed".into(), 13),
+                (String::new(), 0),
+                ("Open download folder".into(), 2),
+                ("Download history".into(), 30),
+                ("Statistics".into(), 34),
+                ("Import URL list (.txt)…".into(), 11),
+                ("Export list (.txt)…".into(), 12),
+            ],
             _ => vec![("Get ready…".into(), 25), ("About".into(), 10)],
         }
     }
@@ -311,6 +361,26 @@ impl CraftApp {
                 }
             }
             RowAct::TorrentFiles => crate::torrent_pick::spawn(id),
+            RowAct::SendTo(i) => self.send_row_to(id, i as usize),
+            RowAct::Preview => {
+                // The list's numbers must be on disk for the preview server.
+                self.save_queue();
+                if let Err(e) = crate::preview::open(id) {
+                    self.push_log(format!("Preview: {e}"));
+                }
+            }
+            RowAct::SaveTorrent => {
+                if let Some(src) = crate::torrent_pick::meta_path(&id.to_string()).filter(|p| p.is_file()) {
+                    let name = self.downloads.iter().find(|d| d.id == id).map(|d| d.filename.clone()).unwrap_or_else(|| "download".into());
+                    let stem = std::path::Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or(name);
+                    if let Some(to) = rfd::FileDialog::new().add_filter("Torrent", &["torrent"]).set_file_name(format!("{stem}.torrent")).save_file() {
+                        match std::fs::copy(&src, &to) {
+                            Ok(_) => self.push_log(format!("Saved {}", to.display())),
+                            Err(e) => self.push_log(format!("Could not save the .torrent: {e}")),
+                        }
+                    }
+                }
+            }
             RowAct::LocateFile => {
                 let (start, name) = match self.downloads.iter().find(|d| d.id == id) {
                     Some(d) => (d.save_dir.clone(), d.filename.clone()),

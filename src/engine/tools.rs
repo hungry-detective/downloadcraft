@@ -283,7 +283,12 @@ pub(crate) fn proxy_choice(field: &str) -> ProxyChoice {
 
 /// yt-dlp release asset, fetched only when a YouTube download needs one and
 /// no copy is on PATH.
-pub(crate) const YTDLP_URL: &str = if cfg!(windows) {
+pub(crate) const YTDLP_URL: &str = if cfg!(all(windows, target_arch = "x86")) {
+    // 32-bit Windows cannot run the x64 build.
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_x86.exe"
+} else if cfg!(all(windows, target_arch = "aarch64")) {
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_arm64.exe"
+} else if cfg!(windows) {
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
 } else if cfg!(target_os="macos") {
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
@@ -603,7 +608,7 @@ pub async fn playlist_entries(url: &str, opts: &EngineOpts) -> Result<(String, V
     if let Some(p) = opts.effective_proxy(url) {
         cmd.arg("--proxy").arg(p);
     }
-    if crate::engine::ignore_cert_errors() {
+    if crate::engine::ignore_cert_errors() || opts.ignore_certs {
         cmd.arg("--no-check-certificates");
     }
     cmd.arg(url).stdin(std::process::Stdio::null());
@@ -653,6 +658,7 @@ pub async fn playlist_entries(url: &str, opts: &EngineOpts) -> Result<(String, V
 pub(crate) fn youtube_own_reader_allowed(opts: &EngineOpts) -> bool {
     // HDR is yt-dlp's (it picks the HDR stream and keeps it in an MKV).
     !wants_hdr(&opts.quality_pref)
+        && opts.extras.is_empty()
         && crate::model::ui_pref_str("youtube_engine", "auto") != "ytdlp"
         && std::env::var("DOWNLOAD_CRAFT_NO_OWN_YOUTUBE").is_err()
 }
@@ -963,7 +969,8 @@ pub(crate) fn ffmpeg_version(exe: &std::path::Path) -> Option<String> {
 // installed keeps winning when they choose PATH or pick one themselves.
 
 /// Static builds the app fetches. They are single-file executables (gzip
-/// compressed), so no archive extraction and no DLLs next to them.
+/// compressed), so no archive extraction and no DLLs next to them. Windows
+/// on ARM runs the x64 one; there is none for 32-bit Windows.
 pub(crate) const FFMPEG_GZ_URL: &str = if cfg!(windows) {
     "https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-win32-x64.gz"
 } else if cfg!(target_os = "macos") {
@@ -1075,6 +1082,11 @@ pub async fn ensure_ffmpeg(client: &reqwest::Client) -> Result<std::path::PathBu
 /// Fetch (or refresh) the app's own ffmpeg.
 pub(crate) async fn fetch_ffmpeg(client: &reqwest::Client, force: bool) -> Result<std::path::PathBuf> {
     let dst = ffmpeg_local_path().ok_or_else(|| anyhow!("no LOCALAPPDATA to keep ffmpeg in"))?;
+    if cfg!(target_arch = "x86") {
+        return Err(anyhow!(
+            "the app has no 32-bit FFmpeg to fetch: put a 32-bit ffmpeg.exe on this PC and pick it in Settings → Download Engine"
+        ));
+    }
     fetch_gz_binary(client, FFMPEG_GZ_URL, &dst, "ffmpeg").await.map_err(|e| {
         anyhow!("{e:#} — check the connection, or pick a copy in Settings → Download Engine")
     })?;

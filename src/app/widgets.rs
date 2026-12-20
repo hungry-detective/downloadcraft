@@ -1348,6 +1348,9 @@ pub(crate) fn col_default(c: SortCol) -> f32 {
         SortCol::Speed => SPEED_W,
         SortCol::Eta => ETA_W,
         SortCol::Date => DATE_W,
+        SortCol::Folder => 180.0,
+        SortCol::AvgSpeed => 84.0,
+        SortCol::Took => 74.0,
     }
 }
 
@@ -1359,6 +1362,18 @@ pub(crate) fn col_min(c: SortCol) -> f32 {
         SortCol::Speed => 56.0,
         SortCol::Eta => 56.0,
         SortCol::Date => 80.0,
+        SortCol::Folder => 80.0,
+        SortCol::AvgSpeed => 60.0,
+        SortCol::Took => 56.0,
+    }
+}
+
+/// "1:02:03" / "4:05" / "-": how long a finished download took.
+pub(crate) fn took_text(secs: u64) -> String {
+    match secs {
+        0 => "-".into(),
+        s if s >= 3600 => format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60),
+        s => format!("{}:{:02}", s / 60, s % 60),
     }
 }
 

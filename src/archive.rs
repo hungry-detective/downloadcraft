@@ -214,6 +214,9 @@ impl Outcome {
 struct Budget {
     out: Outcome,
     entries: usize,
+    /// Testing only: every entry is read through (its checksum checked) and
+    /// nothing is written.
+    test: bool,
     /// Files this attempt wrote, removed again when its password was wrong.
     written: Vec<PathBuf>,
 }
@@ -242,6 +245,9 @@ impl Budget {
             self.out.refused += 1;
             return Ok(None);
         };
+        if self.test {
+            return Ok(Some(path));
+        }
         if path.exists() {
             self.out.skipped += 1;
             return Ok(None);
@@ -255,6 +261,13 @@ impl Budget {
     /// Copy one entry's bytes, never past the total limit. A partly written
     /// file is removed on failure.
     fn write(&mut self, path: &Path, reader: &mut dyn Read) -> Result<(), Error> {
+        if self.test {
+            // Read to the end: the formats check each file's checksum there.
+            let n = std::io::copy(reader, &mut std::io::sink()).map_err(|e| Error::Broken(e.to_string()))?;
+            self.out.bytes += n;
+            self.out.files += 1;
+            return Ok(());
+        }
         let res = (|| -> Result<u64, Error> {
             let mut file = std::fs::File::create(path)?;
             let mut buf = vec![0u8; 256 * 1024];
@@ -296,18 +309,33 @@ pub fn extract(archive: &Path, dest: &Path) -> Result<Outcome, Error> {
 /// `passwords` in order. Returns what came out and the password that fitted
 /// (`None`: none was needed).
 pub fn extract_with(archive: &Path, dest: &Path, passwords: &[String]) -> Result<(Outcome, Option<String>), Error> {
+    run(archive, dest, passwords, false)
+}
+
+/// Test `archive` without writing anything: every file inside is read
+/// through, so a damaged download shows (a wrong checksum, a cut-off end, a
+/// missing part of a set). Passwords as in [`extract_with`]. `Outcome`
+/// counts the files and bytes read.
+pub fn test_with(archive: &Path, passwords: &[String]) -> Result<(Outcome, Option<String>), Error> {
+    let at = archive.parent().unwrap_or(Path::new("."));
+    run(archive, at, passwords, true)
+}
+
+fn run(archive: &Path, dest: &Path, passwords: &[String], test: bool) -> Result<(Outcome, Option<String>), Error> {
     let name = archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let vol = volume_of(&name).ok_or_else(|| Error::Broken("not a ZIP, RAR, 7z or tar file".into()))?;
     let start = archive.with_file_name(&vol.first);
     if !start.is_file() {
         return Err(Error::Io(format!("{} is missing", vol.first)));
     }
-    std::fs::create_dir_all(dest)?;
+    if !test {
+        std::fs::create_dir_all(dest)?;
+    }
     let tries = std::iter::once(None).chain(
         passwords.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).map(Some),
     );
     for pw in tries {
-        let mut b = Budget { out: Outcome { dest: dest.to_path_buf(), ..Outcome::default() }, entries: 0, written: Vec::new() };
+        let mut b = Budget { out: Outcome { dest: dest.to_path_buf(), ..Outcome::default() }, entries: 0, test, written: Vec::new() };
         let res = match vol.kind {
             Kind::Zip => zip_extract(&start, &mut b, pw),
             Kind::SevenZ => sevenz_extract(&start, &mut b, pw),
@@ -354,7 +382,9 @@ fn zip_extract(path: &Path, b: &mut Budget, pw: Option<&str>) -> Result<(), Erro
         if entry.is_dir() {
             b.entry()?;
             if let Some(dir) = safe_join(&b.out.dest, &name) {
-                std::fs::create_dir_all(dir)?;
+                if !b.test {
+                    std::fs::create_dir_all(dir)?;
+                }
             } else {
                 b.out.refused += 1;
             }
@@ -387,7 +417,8 @@ fn sevenz_extract(path: &Path, b: &mut Budget, pw: Option<&str>) -> Result<(), E
             if entry.is_directory {
                 b.entry()?;
                 match safe_join(&b.out.dest, &entry.name) {
-                    Some(dir) => std::fs::create_dir_all(dir)?,
+                    Some(dir) if !b.test => std::fs::create_dir_all(dir)?,
+                    Some(_) => {}
                     None => b.out.refused += 1,
                 }
                 return Ok(());
@@ -413,6 +444,14 @@ fn sevenz_extract(path: &Path, b: &mut Budget, pw: Option<&str>) -> Result<(), E
     res.map_err(map)
 }
 
+/// Android: the UnRAR library does not build for it yet (its build script
+/// picks the build computer's Windows files when made on Windows).
+#[cfg(target_os = "android")]
+fn rar_extract(_path: &Path, _b: &mut Budget, _pw: Option<&str>) -> Result<(), Error> {
+    Err(Error::Broken("RAR archives cannot be opened on Android yet".into()))
+}
+
+#[cfg(not(target_os = "android"))]
 fn rar_extract(path: &Path, b: &mut Budget, pw: Option<&str>) -> Result<(), Error> {
     let broken = |e: unrar::error::UnrarError| {
         if matches!(e.code, unrar::error::Code::MissingPassword | unrar::error::Code::BadPassword) {
@@ -438,7 +477,8 @@ fn rar_extract(path: &Path, b: &mut Budget, pw: Option<&str>) -> Result<(), Erro
         arc = if entry.is_directory() {
             b.entry()?;
             match safe_join(&b.out.dest, &name) {
-                Some(dir) => std::fs::create_dir_all(dir)?,
+                Some(dir) if !b.test => std::fs::create_dir_all(dir)?,
+                Some(_) => {}
                 None => b.out.refused += 1,
             }
             header.skip().map_err(broken)?
@@ -446,6 +486,12 @@ fn rar_extract(path: &Path, b: &mut Budget, pw: Option<&str>) -> Result<(), Erro
             let size = entry.unpacked_size;
             b.declared(size)?;
             match b.target(&name)? {
+                Some(_) if b.test => {
+                    let next = header.test().map_err(broken)?;
+                    b.out.bytes += size;
+                    b.out.files += 1;
+                    next
+                }
                 Some(target) => {
                     let next = header.extract_to(&target).map_err(|e| {
                         let _ = std::fs::remove_file(&target);
@@ -472,7 +518,11 @@ fn tar_extract(path: &Path, kind: Kind, b: &mut Budget) -> Result<(), Error> {
     let reader: Box<dyn Read> = match kind {
         Kind::TarGz => Box::new(flate2::read::GzDecoder::new(file)),
         Kind::TarXz => {
-            let tmp = b.out.dest.join(".download_craft_untar.tmp");
+            let tmp = if b.test {
+                std::env::temp_dir().join(format!("download_craft_untar_{}.tmp", std::process::id()))
+            } else {
+                b.out.dest.join(".download_craft_untar.tmp")
+            };
             let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
             let mut input = file;
             lzma_rs::xz_decompress(&mut input, &mut out).map_err(|e| Error::Broken(e.to_string()))?;
@@ -492,7 +542,8 @@ fn tar_extract(path: &Path, kind: Kind, b: &mut Budget) -> Result<(), Error> {
                 tar::EntryType::Directory => {
                     b.entry()?;
                     match safe_join(&b.out.dest, &name) {
-                        Some(dir) => std::fs::create_dir_all(dir)?,
+                        Some(dir) if !b.test => std::fs::create_dir_all(dir)?,
+                        Some(_) => {}
                         None => b.out.refused += 1,
                     }
                 }
@@ -520,6 +571,41 @@ fn tar_extract(path: &Path, kind: Kind, b: &mut Budget) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_damaged_zip_fails_its_test_and_nothing_is_written() {
+        let dir = std::env::temp_dir().join(format!("dc-arctest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.zip");
+        {
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&good).unwrap());
+            // Stored (not compressed), so one changed byte is a checksum error.
+            let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            z.add_directory("inner/", o).unwrap();
+            z.start_file("inner/a.txt", o).unwrap();
+            z.write_all(&vec![b'a'; 5000]).unwrap();
+            z.start_file("b.bin", o).unwrap();
+            z.write_all(&[7u8; 3000]).unwrap();
+            z.finish().unwrap();
+        }
+        let (out, pw) = test_with(&good, &[]).unwrap();
+        assert_eq!((out.files, out.bytes, pw), (2, 8000, None));
+        assert!(!dir.join("inner").exists() && !dir.join("b.bin").exists(), "a test writes nothing");
+
+        let mut bytes = std::fs::read(&good).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"aaaa").unwrap() + 100;
+        bytes[at] = b'X';
+        let bad = dir.join("bad.zip");
+        std::fs::write(&bad, &bytes).unwrap();
+        assert!(matches!(test_with(&bad, &[]), Err(Error::Broken(_))));
+
+        // Cut short (a download that ended early).
+        let cut = dir.join("cut.zip");
+        std::fs::write(&cut, &std::fs::read(&good).unwrap()[..4000]).unwrap();
+        assert!(test_with(&cut, &[]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn archive_names() {

@@ -47,12 +47,17 @@ def main():
     p.add_argument('--output',type=Path,default=Path('dist'))
     p.add_argument('--rpmbuild',default='rpmbuild')
     p.add_argument('--mksquashfs',default='mksquashfs')
+    # aarch64 files get names that sort after the x86_64 ones: GitHub lists a
+    # release's files by name, and copies before 0.12 update to the first
+    # .AppImage/.rpm in that list.
+    p.add_argument('--arch',choices=['x86_64','aarch64'],default='x86_64')
     a=p.parse_args();a.output=a.output.resolve();a.output.mkdir(parents=True,exist_ok=True)
+    arm=a.arch=='aarch64';debarch='arm64' if arm else 'amd64'
     binary=a.binary.resolve()
     symbols=subprocess.run(['objdump','-T',str(binary)],capture_output=True,text=True,check=True).stdout
     versions={tuple(map(int,v.split('.'))) for v in re.findall(r'GLIBC_([0-9.]+)',symbols)}
     maximum=max(versions)
-    if maximum>(2,28):raise SystemExit(f'Binary needs glibc {maximum}; build with cargo zigbuild --target x86_64-unknown-linux-gnu.2.28')
+    if maximum>(2,28):raise SystemExit(f'Binary needs glibc {maximum}; build with cargo zigbuild --target {a.arch}-unknown-linux-gnu.2.28')
     with tempfile.TemporaryDirectory(prefix='downloadcraft-linux-') as temp:
         temp=Path(temp);root=temp/'root';install_tree(root,binary)
         control=root/'DEBIAN';control.mkdir()
@@ -60,7 +65,7 @@ def main():
 Version: {VERSION}
 Section: net
 Priority: optional
-Architecture: amd64
+Architecture: {debarch}
 Maintainer: Download Craft contributors <noreply@downloadcraft.local>
 Homepage: https://github.com/hungry-detective/downloadcraft
 Depends: libc6 (>= 2.28), libgcc-s1, libx11-6, libxcb1, libxkbcommon0, libgl1, libwayland-client0, xdg-utils
@@ -69,7 +74,7 @@ Description: Download Craft desktop download manager
  Download manager with Chrome, Brave and Firefox integration, media download
  support, resumable transfers and per-user helper installation.
 ''')
-        deb=a.output/f'downloadcraft_{VERSION}_amd64.deb'
+        deb=a.output/f'downloadcraft_{VERSION}_{debarch}.deb'
         subprocess.run(['dpkg-deb','--root-owner-group','--build',str(root),str(deb)],check=True)
         shutil.rmtree(control)
         top=temp/'rpm';(top/'SPECS').mkdir(parents=True)
@@ -80,7 +85,7 @@ Release: 1
 Summary: Desktop download manager with browser capture
 License: MIT AND OFL-1.1
 URL: https://github.com/hungry-detective/downloadcraft
-BuildArch: x86_64
+BuildArch: {a.arch}
 AutoReqProv: no
 Requires: glibc >= 2.28, xdg-utils
 # Library names, not package names: "wayland-libs" exists on no Fedora, so dnf
@@ -103,7 +108,7 @@ cp -a "{root}/usr" %{{buildroot}}/
 %doc /usr/share/doc/downloadcraft
 ''')
         subprocess.run([a.rpmbuild,'--define',f'_topdir {top}','--define','_binary_payload w9.gzdio','-bb',str(spec)],check=True)
-        rpm=next((top/'RPMS').rglob('*.rpm'));shutil.copy2(rpm,a.output/rpm.name)
+        rpm=next((top/'RPMS').rglob('*.rpm'));rpm_out=a.output/(rpm.name.replace('downloadcraft-','downloadcraft-arm64-',1) if arm else rpm.name);shutil.copy2(rpm,rpm_out)
         appdir=temp/'DownloadCraft.AppDir';shutil.copytree(root,appdir,symlinks=True)
         (appdir/'com.downloadcraft.app.desktop').write_text(DESKTOP)
         shutil.copy2(REPO/'assets/icon.png',appdir/'com.downloadcraft.app.png')
@@ -115,11 +120,11 @@ exec "$APPDIR/usr/lib/downloadcraft/download_craft" "$@"
 ''');run.chmod(0o755)
         squash=temp/'payload.squashfs'
         subprocess.run([a.mksquashfs,str(appdir),str(squash),'-noappend','-all-root','-no-xattrs','-comp','zstd','-processors','2'],check=True)
-        image=a.output/f'DownloadCraft-{VERSION}-x86_64.AppImage'
+        image=a.output/(f'DownloadCraft-arm64-{VERSION}.AppImage' if arm else f'DownloadCraft-{VERSION}-x86_64.AppImage')
         with image.open('wb') as out:
             out.write(a.runtime.read_bytes())
             with squash.open('rb') as source:shutil.copyfileobj(source,out)
         image.chmod(0o755)
-        print('Built:',deb,a.output/rpm.name,image,sep='\n')
+        print('Built:',deb,rpm_out,image,sep='\n')
 
 if __name__=='__main__':main()

@@ -322,6 +322,19 @@ pub struct DownloadItem {
     /// Named queue this row belongs to; empty = the Main queue.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub queue: String,
+    /// How long its last run took to finish, in seconds (0 = not known).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub took_secs: u64,
+    /// That run's average speed, bytes per second (0 = not known).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub avg_bps: f64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
 }
 
 /// A named queue besides Main (IDM: several queues, each with its own
@@ -543,6 +556,8 @@ impl DownloadItem {
             browser: None,
             mirrors: Vec::new(),
             queue: String::new(),
+            took_secs: 0,
+            avg_bps: 0.0,
         }
     }
 
@@ -632,6 +647,114 @@ pub fn conn_exception(url: &str) -> Option<usize> {
         .map(|(_, n)| n.clamp(1, 32))
 }
 
+// ---- site rules: one site's own way of downloading ------------------------
+
+/// Settings → Site rules: how downloads from one site (and its subdomains)
+/// are made. Empty fields keep the normal settings.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SiteRule {
+    /// "example.com" (also matches "cdn.example.com").
+    pub host: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_agent: String,
+    /// Sent when the download has no referer of its own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub referer: String,
+    /// Extra request headers, one "Name: value" per line.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub headers: String,
+    /// Connections (0 = the normal number).
+    #[serde(default)]
+    pub connections: usize,
+    /// Speed limit in KB/s (0 = none of its own).
+    #[serde(default)]
+    pub limit_kbps: u64,
+    /// "" = the normal proxy, "direct" = none, else a proxy URL.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proxy: String,
+    /// Accept bad certificates from this site only.
+    #[serde(default)]
+    pub ignore_certs: bool,
+    /// Save its files in this folder ("" = where they would go).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder: String,
+}
+
+impl SiteRule {
+    /// "Name: value" lines that make sense as headers.
+    pub fn header_pairs(&self) -> Vec<(String, String)> {
+        self.headers
+            .lines()
+            .filter_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                let (k, v) = (k.trim(), v.trim());
+                let ok = !k.is_empty() && !v.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+                let banned = ["host", "content-length", "range", "connection", "transfer-encoding"];
+                (ok && !banned.contains(&k.to_ascii_lowercase().as_str())).then(|| (k.to_string(), v.to_string()))
+            })
+            .collect()
+    }
+}
+
+fn site_rules_path() -> Option<std::path::PathBuf> {
+    config_dir().map(|d| d.join("my_site_rules.json"))
+}
+
+pub fn site_rules() -> Vec<SiteRule> {
+    site_rules_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_site_rules(v: &[SiteRule]) {
+    if let (Some(p), Ok(json)) = (site_rules_path(), serde_json::to_string_pretty(v)) {
+        let _ = atomic_write(&p, json.as_bytes());
+    }
+}
+
+/// The host as typed: "https://www.Example.com/x" -> "www.example.com".
+pub fn rule_host(s: &str) -> String {
+    let s = s.trim().trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("*.");
+    s.split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase()
+}
+
+/// The rule for this URL's site: the longest host that matches.
+pub fn site_rule_in(rules: &[SiteRule], url: &str) -> Option<SiteRule> {
+    let host = reqwest::Url::parse(url).ok()?.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    rules
+        .iter()
+        .filter(|r| {
+            let h = rule_host(&r.host);
+            !h.is_empty() && (host == h || host.ends_with(&format!(".{h}")))
+        })
+        .max_by_key(|r| r.host.len())
+        .cloned()
+}
+
+pub fn site_rule(url: &str) -> Option<SiteRule> {
+    site_rule_in(&site_rules(), url)
+}
+
+#[cfg(test)]
+mod site_rule_tests {
+    use super::*;
+
+    #[test]
+    fn the_closest_rule_wins() {
+        let rules = vec![
+            SiteRule { host: "example.com".into(), connections: 2, ..Default::default() },
+            SiteRule { host: "https://cdn.Example.com/".into(), connections: 4, ..Default::default() },
+        ];
+        assert_eq!(site_rule_in(&rules, "https://example.com/a").map(|r| r.connections), Some(2));
+        assert_eq!(site_rule_in(&rules, "https://x.cdn.example.com/a").map(|r| r.connections), Some(4));
+        assert_eq!(site_rule_in(&rules, "https://www.example.com/a").map(|r| r.connections), Some(2));
+        assert!(site_rule_in(&rules, "https://notexample.com/a").is_none());
+        let r = SiteRule { headers: "X-Token: abc\nHost: bad\nbroken line\nAccept: */*".into(), ..Default::default() };
+        assert_eq!(r.header_pairs(), vec![("X-Token".to_string(), "abc".to_string()), ("Accept".to_string(), "*/*".to_string())]);
+    }
+}
+
 /// What to do about a failed download, read from its error: one short
 /// sentence naming the next step.
 pub fn failure_next_step(reason: &str) -> &'static str {
@@ -687,7 +810,41 @@ pub fn format_speed(bps: f64) -> String {
     if bps <= 0.0 {
         return "-".to_string();
     }
+    if speed_in_bits() {
+        return format_bits(bps);
+    }
     format!("{}/s", format_bytes(bps as u64))
+}
+
+/// A speed in bits per second, as internet plans are sold ("48.2 Mbps";
+/// 1000s, not 1024s).
+pub fn format_bits(bytes_per_sec: f64) -> String {
+    let b = bytes_per_sec * 8.0;
+    if b >= 1e9 {
+        format!("{:.2} Gbps", b / 1e9)
+    } else if b >= 1e6 {
+        format!("{:.1} Mbps", b / 1e6)
+    } else if b >= 1e3 {
+        format!("{:.0} kbps", b / 1e3)
+    } else {
+        format!("{b:.0} bps")
+    }
+}
+
+/// Settings "Show speeds in bits" (`speed_bits` in ui.json). Read from the
+/// file at most every 2 seconds: speeds are drawn many times a frame.
+pub fn speed_in_bits() -> bool {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    match *c {
+        Some((at, v)) if at.elapsed() < std::time::Duration::from_secs(2) => v,
+        _ => {
+            let v = ui_pref_bool("speed_bits", false);
+            *c = Some((std::time::Instant::now(), v));
+            v
+        }
+    }
 }
 
 pub fn format_eta(item: &DownloadItem) -> String {
@@ -938,8 +1095,39 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&raw).into_owned()
 }
 
-pub fn is_download_url(s: &str) -> bool {
+/// The real link inside a Chinese download manager's link (Thunder /
+/// Xunlei `thunder://`, FlashGet `flashget://`, QQ Xuanfeng `qqdl://`):
+/// base64 of the address, Thunder's wrapped in "AA…ZZ", FlashGet's in
+/// "[FLASHGET]…[FLASHGET]" (plus an "&…" tail). None for any other link.
+pub fn decode_vendor_link(s: &str) -> Option<String> {
     let t = s.trim();
+    let (scheme, rest) = t.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "thunder" | "flashget" | "qqdl") {
+        return None;
+    }
+    let b64 = rest.split('&').next()?.trim_end_matches('/');
+    let raw = base64_decode(b64)?;
+    let text = String::from_utf8_lossy(&raw).trim().to_string();
+    let inner = match scheme.as_str() {
+        "thunder" => text.strip_prefix("AA").and_then(|x| x.strip_suffix("ZZ")).unwrap_or(&text).to_string(),
+        "flashget" => text.trim_start_matches("[FLASHGET]").trim_end_matches("[FLASHGET]").to_string(),
+        _ => text,
+    };
+    let inner = inner.trim().to_string();
+    let lower = inner.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("ftp://") || lower.starts_with("magnet:?")).then_some(inner)
+}
+
+/// A link as the app takes it: a Thunder / FlashGet / QQ link becomes the
+/// address inside it; anything else stays as it is.
+pub fn plain_link(s: &str) -> String {
+    decode_vendor_link(s).unwrap_or_else(|| s.trim().to_string())
+}
+
+pub fn is_download_url(s: &str) -> bool {
+    let decoded = decode_vendor_link(s);
+    let t = decoded.as_deref().unwrap_or(s).trim();
     // Magnet links and .torrent files/links download through BitTorrent.
     if crate::torrent::is_torrent(t) {
         return t.len() < 8192;
@@ -1353,6 +1541,25 @@ pub fn center_pos(ctx: &egui::Context, size: egui::Vec2) -> Option<egui::Pos2> {
     let x = (work.center().x - size.x / 2.0).max(work.min.x);
     let y = (work.center().y - size.y / 2.0).max(work.min.y);
     Some(egui::pos2(x, y))
+}
+
+/// Deletes a finished download's file (or a torrent's own folder) the way
+/// the user chose: to the Recycle Bin (the Trash on macOS/Linux) unless
+/// ui.json's `delete_for_good` is on. When the bin refuses (a network drive,
+/// a removable disk without one), the file is deleted for good. Leftovers
+/// such as part files never go to the bin: use `std::fs` for those.
+pub fn delete_user_file(path: &std::path::Path) -> std::io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    if !ui_pref_bool("delete_for_good", false) && trash::delete(path).is_ok() && !path.exists() {
+        return Ok(());
+    }
+    if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
 }
 
 /// Read a boolean preference out of ui.json (the main app's settings file)
@@ -2000,6 +2207,16 @@ fn dest_free_of_queue(items: &[DownloadItem], dest: &std::path::Path) -> std::pa
 /// place — new URL/meta, progress reset — and its id is returned, so a
 /// re-click never creates a colliding duplicate.
 pub fn append_to_queue(item: &mut DownloadItem) -> AppendResult {
+    if let Some(inner) = decode_vendor_link(&item.url) {
+        if item.filename.trim().is_empty() || item.filename == filename_from_url(&item.url) {
+            item.filename = filename_from_url(&inner);
+        }
+        item.url = inner;
+    }
+    // Settings → Site rules: this site's files have their own folder.
+    if let Some(f) = site_rule(&item.url).map(|r| r.folder).filter(|f| !f.trim().is_empty()) {
+        item.save_dir = f.trim().to_string();
+    }
     item.filename = fit_name_to_folder(&item.save_dir, &item.filename);
     let _guard = fs_lock("queue");
     if !_guard.owned() { return AppendResult::Error("Queue is busy; retry shortly".into()); }
@@ -2208,6 +2425,37 @@ fn append_to_queue_at(path: &std::path::Path, item: &mut DownloadItem) -> Append
     }
 }
 
+/// Adds a backup's downloads to the list at `path` (Settings → Back up and
+/// move). A download already in the list (same link and quality, or same
+/// file) is skipped; the rest get new numbers, and unfinished ones come in
+/// paused (never started by themselves on another computer). The main app
+/// merges new numbers in by itself. Returns how many were added.
+pub fn import_queue_items(path: &std::path::Path, new: Vec<DownloadItem>) -> Result<usize, String> {
+    let _guard = fs_lock("queue");
+    if !_guard.owned() {
+        return Err("The download list is busy; try again in a moment.".into());
+    }
+    let mut items = read_queue_items(path)?;
+    let mut added = 0;
+    for mut it in new {
+        if items.iter().any(|d| (d.url == it.url && same_quality(&d.quality_pref, &it.quality_pref)) || d.dest_path() == it.dest_path()) {
+            continue;
+        }
+        it.id = next_queue_id(path, &items);
+        if !matches!(it.status, Status::Completed | Status::Failed(_)) {
+            it.status = Status::Paused;
+        }
+        it.speed_bps = 0.0;
+        it.selected = false;
+        items.push(it);
+        added += 1;
+    }
+    if added > 0 {
+        write_queue(path, &items)?;
+    }
+    Ok(added)
+}
+
 /// A daily speed window (P3.4): HH:MM–HH:MM at `limit_kbps` (0 = full speed).
 /// Overnight ranges (22:00–06:00) wrap midnight.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2287,13 +2535,52 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
 /// or "linux"; on Linux `linux_kind` is the package wanted first
 /// ("appimage", "deb" or "rpm"). A Mac got the Windows zip before (#41).
 pub fn pick_os_asset(v: &serde_json::Value, os: &str, linux_kind: &str) -> Option<String> {
-    if os == "windows" {
-        return pick_windows_asset(v);
+    pick_os_asset_for(v, os, linux_kind, std::env::consts::ARCH)
+}
+
+/// The processor a release file is for, from its name: "arm64", "x64",
+/// "x86", or "" when the name does not say (older releases: x64).
+pub fn asset_cpu(name: &str) -> &'static str {
+    let l = name.to_ascii_lowercase();
+    if l.contains("arm64") || l.contains("aarch64") {
+        "arm64"
+    } else if l.contains("x86_64") || l.contains("x64") || l.contains("amd64") {
+        "x64"
+    } else if l.contains("x86") || l.contains("i686") || l.contains("win32") {
+        "x86"
+    } else {
+        ""
     }
+}
+
+/// Rust's name of a processor (`std::env::consts::ARCH`) as release files
+/// spell it.
+pub fn release_cpu(arch: &str) -> &'static str {
+    match arch {
+        "aarch64" => "arm64",
+        "x86" => "x86",
+        _ => "x64",
+    }
+}
+
+/// [`pick_os_asset`] for a given processor (`std::env::consts::ARCH`).
+/// Only files for that processor are taken (a file whose name says none
+/// counts as x64). Windows on ARM falls back to the x64 build, which it
+/// runs emulated; 32-bit Windows has no fallback.
+pub fn pick_os_asset_for(v: &serde_json::Value, os: &str, linux_kind: &str, arch: &str) -> Option<String> {
+    if os == "windows" {
+        return pick_windows_asset_for(v, arch);
+    }
+    let want = release_cpu(arch);
+    let fits = |n: &str| {
+        let cpu = asset_cpu(n);
+        cpu == want || (cpu.is_empty() && want == "x64") || os == "macos"
+    };
     let assets = v.get("assets")?.as_array()?;
     let names: Vec<(String, &str)> = assets
         .iter()
         .filter_map(|a| Some((a.get("name")?.as_str()?.to_ascii_lowercase(), a.get("browser_download_url")?.as_str()?)))
+        .filter(|(n, _)| fits(n))
         .collect();
     let find = |f: &dyn Fn(&str) -> bool| names.iter().find(|(n, _)| f(n)).map(|(_, u)| u.to_string());
     match os {
@@ -2317,6 +2604,20 @@ pub fn pick_os_asset(v: &serde_json::Value, os: &str, linux_kind: &str) -> Optio
 /// (P5): a `.zip` whose name mentions windows (+64-bit when several).
 /// Pure helper, fixture-tested below.
 pub fn pick_windows_asset(v: &serde_json::Value) -> Option<String> {
+    pick_windows_asset_for(v, std::env::consts::ARCH)
+}
+
+/// [`pick_windows_asset`] for a given processor (`std::env::consts::ARCH`).
+pub fn pick_windows_asset_for(v: &serde_json::Value, arch: &str) -> Option<String> {
+    let want = release_cpu(arch);
+    let own = pick_windows_cpu(v, want);
+    if own.is_none() && want == "arm64" {
+        return pick_windows_cpu(v, "x64");
+    }
+    own
+}
+
+fn pick_windows_cpu(v: &serde_json::Value, want: &str) -> Option<String> {
     let assets = v.get("assets")?.as_array()?;
     let names: Vec<(&str, &str)> = assets
         .iter()
@@ -2324,6 +2625,10 @@ pub fn pick_windows_asset(v: &serde_json::Value) -> Option<String> {
             let name = a.get("name")?.as_str()?;
             let url = a.get("browser_download_url")?.as_str()?;
             Some((name, url))
+        })
+        .filter(|(n, _)| {
+            let cpu = asset_cpu(n);
+            cpu == want || (cpu.is_empty() && want == "x64")
         })
         .collect();
     let is_zip = |n: &str| n.to_ascii_lowercase().ends_with(".zip");
@@ -2361,6 +2666,53 @@ mod mime_ext_tests {
         assert_eq!(with_mime_ext("v1.2 release notes", "application/pdf"), "v1.2 release notes.pdf");
         assert_eq!(with_mime_ext("blob", "application/octet-stream"), "blob");
         assert_eq!(with_mime_ext("", "image/png"), "");
+    }
+}
+
+#[cfg(test)]
+mod vendor_link_tests {
+    use super::*;
+
+    #[test]
+    fn thunder_flashget_and_qqdl_links_open() {
+        // thunder:// = base64("AA" + link + "ZZ")
+        assert_eq!(
+            decode_vendor_link("thunder://QUFodHRwOi8vZXhhbXBsZS5jb20vYS56aXBaWg==").as_deref(),
+            Some("http://example.com/a.zip")
+        );
+        // flashget:// = base64("[FLASHGET]" + link + "[FLASHGET]") + "&tail"
+        assert_eq!(
+            decode_vendor_link("Flashget://W0ZMQVNIR0VUXWh0dHA6Ly9leGFtcGxlLmNvbS9hLnppcFtGTEFTSEdFVF0=&123").as_deref(),
+            Some("http://example.com/a.zip")
+        );
+        assert_eq!(decode_vendor_link("qqdl://aHR0cDovL2V4YW1wbGUuY29tL2EuemlwL2I=").as_deref(), Some("http://example.com/a.zip/b"));
+        assert!(decode_vendor_link("https://example.com/a.zip").is_none());
+        assert!(decode_vendor_link("thunder://bm90IGEgbGluaw==").is_none(), "not a link inside");
+        assert!(is_download_url("thunder://QUFodHRwOi8vZXhhbXBsZS5jb20vYS56aXBaWg=="));
+        assert_eq!(plain_link(" https://x.y/z "), "https://x.y/z");
+    }
+}
+
+#[cfg(test)]
+mod recycle_bin_tests {
+    /// Ignored by default: it really puts a tiny file in the Recycle Bin.
+    /// `cargo test --release deleted_file_goes_to_the_bin -- --ignored`
+    #[test]
+    #[ignore]
+    fn deleted_file_goes_to_the_bin() {
+        let dir = std::env::temp_dir().join(format!("dc-bin-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("Download Craft bin test.txt");
+        std::fs::write(&f, b"test").unwrap();
+        super::delete_user_file(&f).unwrap();
+        assert!(!f.exists());
+        // A torrent's own folder goes the same way.
+        let sub = dir.join("Torrent folder");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.bin"), b"x").unwrap();
+        super::delete_user_file(&sub).unwrap();
+        assert!(!sub.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -2947,6 +3299,53 @@ mod tests {
         assert_eq!(pick_os_asset(&v, "linux", "rpm").as_deref(), Some("https://h/r.rpm"));
         assert_eq!(pick_os_asset(&v, "freebsd", ""), None);
     }
+
+    #[test]
+    fn update_asset_for_each_processor() {
+        // GitHub lists files by name, so the ARM and 32-bit ones come
+        // first or last; each copy must still take its own.
+        let v = serde_json::json!({ "assets": [
+            {"name": "downloadcraft-0.12.0-1.x86_64.rpm", "browser_download_url": "https://h/r64.rpm"},
+            {"name": "DownloadCraft-0.12.0-macos-Universal.zip", "browser_download_url": "https://h/m.zip"},
+            {"name": "DownloadCraft-0.12.0-windows-arm64.zip", "browser_download_url": "https://h/warm.zip"},
+            {"name": "DownloadCraft-0.12.0-windows-arm64-setup.exe", "browser_download_url": "https://h/warm.exe"},
+            {"name": "DownloadCraft-0.12.0-windows-x64-portable.zip", "browser_download_url": "https://h/w64.zip"},
+            {"name": "DownloadCraft-0.12.0-windows-x86.zip", "browser_download_url": "https://h/w32.zip"},
+            {"name": "DownloadCraft-0.12.0-x86_64.AppImage", "browser_download_url": "https://h/a64.AppImage"},
+            {"name": "DownloadCraft-arm64-0.12.0.AppImage", "browser_download_url": "https://h/aarm.AppImage"},
+            {"name": "downloadcraft-arm64-0.12.0-1.aarch64.rpm", "browser_download_url": "https://h/rarm.rpm"},
+            {"name": "downloadcraft_0.12.0_amd64.deb", "browser_download_url": "https://h/d64.deb"},
+            {"name": "downloadcraft_0.12.0_arm64.deb", "browser_download_url": "https://h/darm.deb"}
+        ]});
+        let w = |arch| pick_os_asset_for(&v, "windows", "", arch);
+        assert_eq!(w("x86_64").as_deref(), Some("https://h/w64.zip"));
+        assert_eq!(w("aarch64").as_deref(), Some("https://h/warm.zip"));
+        assert_eq!(w("x86").as_deref(), Some("https://h/w32.zip"));
+        let l = |kind, arch| pick_os_asset_for(&v, "linux", kind, arch);
+        assert_eq!(l("appimage", "x86_64").as_deref(), Some("https://h/a64.AppImage"));
+        assert_eq!(l("appimage", "aarch64").as_deref(), Some("https://h/aarm.AppImage"));
+        assert_eq!(l("deb", "aarch64").as_deref(), Some("https://h/darm.deb"));
+        assert_eq!(l("rpm", "x86_64").as_deref(), Some("https://h/r64.rpm"));
+        assert_eq!(l("rpm", "aarch64").as_deref(), Some("https://h/rarm.rpm"));
+        assert_eq!(pick_os_asset_for(&v, "macos", "", "aarch64").as_deref(), Some("https://h/m.zip"));
+        // A release without ARM files: Windows on ARM runs the x64 build,
+        // 32-bit Windows and ARM Linux get nothing.
+        let old = serde_json::json!({ "assets": [
+            {"name": "DownloadCraft-0.11.30-windows-x64-portable.zip", "browser_download_url": "https://h/w64.zip"},
+            {"name": "DownloadCraft-0.11.30-x86_64.AppImage", "browser_download_url": "https://h/a64.AppImage"}
+        ]});
+        assert_eq!(pick_os_asset_for(&old, "windows", "", "aarch64").as_deref(), Some("https://h/w64.zip"));
+        assert_eq!(pick_os_asset_for(&old, "windows", "", "x86"), None);
+        assert_eq!(pick_os_asset_for(&old, "linux", "appimage", "aarch64"), None);
+        // The old pickers (first match by name) still take the x64 files.
+        let first = |f: &dyn Fn(&str) -> bool| {
+            v["assets"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().to_ascii_lowercase()).find(|n| f(n))
+        };
+        assert_eq!(first(&|n| n.ends_with(".appimage")).unwrap(), "downloadcraft-0.12.0-x86_64.appimage");
+        assert_eq!(first(&|n| n.ends_with(".rpm")).unwrap(), "downloadcraft-0.12.0-1.x86_64.rpm");
+        assert_eq!(first(&|n| n.ends_with(".deb")).unwrap(), "downloadcraft_0.12.0_amd64.deb");
+        assert_eq!(first(&|n| n.ends_with(".zip") && n.contains("windows") && n.contains("portable")).unwrap(), "downloadcraft-0.12.0-windows-x64-portable.zip");
+    }
 }
 
 /// Overlay only fields owned by this writer, preserving plugin preferences.
@@ -3120,8 +3519,9 @@ pub fn parse_url_list(text: &str) -> Vec<ImportedLink> {
 
 // ---- statistics -------------------------------------------------------------
 
-/// Bytes and files finished today, this month and ever.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Bytes and files finished today, this month and ever, plus what the
+/// Statistics window shows: speed, sites, failures and the last 31 days.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Stats {
     pub day: String,
     pub day_bytes: u64,
@@ -3129,6 +3529,37 @@ pub struct Stats {
     pub month_bytes: u64,
     pub total_bytes: u64,
     pub files: u64,
+    /// The first day recorded (since the last Reset).
+    #[serde(default)]
+    pub since: String,
+    /// Downloads that failed (a retry that then succeeds still counts once).
+    #[serde(default)]
+    pub failed: u64,
+    /// Bytes and seconds of finished runs, for the average speed.
+    #[serde(default)]
+    pub timed_bytes: u64,
+    #[serde(default)]
+    pub secs: f64,
+    /// The fastest finished download's average speed (bytes/s; only runs of
+    /// 2 s or more count, so a cached file does not win).
+    #[serde(default)]
+    pub best_bps: f64,
+    /// Bytes per day ("YYYY-MM-DD"), the last 31 days.
+    #[serde(default)]
+    pub days: std::collections::BTreeMap<String, u64>,
+    /// Per site (host without "www."): files, bytes, failures.
+    #[serde(default)]
+    pub sites: std::collections::BTreeMap<String, SiteStat>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SiteStat {
+    #[serde(default)]
+    pub files: u64,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub failed: u64,
 }
 
 fn stats_path() -> Option<std::path::PathBuf> {
@@ -3137,36 +3568,129 @@ fn stats_path() -> Option<std::path::PathBuf> {
 
 /// The statistics, rolled over to today's day and month.
 pub fn stats() -> Stats {
-    let mut s: Stats = stats_path()
+    let s: Stats = stats_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
-    let now = Local::now();
+    roll_stats(s, &Local::now())
+}
+
+fn roll_stats(mut s: Stats, now: &DateTime<Local>) -> Stats {
     let (day, month) = (now.format("%Y-%m-%d").to_string(), now.format("%Y-%m").to_string());
     if s.day != day {
-        s.day = day;
+        s.day = day.clone();
         s.day_bytes = 0;
     }
     if s.month != month {
         s.month = month;
         s.month_bytes = 0;
     }
+    // A fresh record starts today; one from before this field existed keeps
+    // no date (the window says "since an earlier version").
+    if s.since.is_empty() && s.total_bytes == 0 && s.files == 0 {
+        s.since = day;
+    }
+    let oldest = (*now - chrono::Duration::days(30)).format("%Y-%m-%d").to_string();
+    s.days.retain(|d, _| *d >= oldest);
     s
 }
 
-/// Count one finished download.
-pub fn record_finished_bytes(bytes: u64) {
+/// Statistics are kept unless Statistics' "Keep a record" is off.
+pub fn stats_on() -> bool {
+    !ui_pref_bool("stats_off", false)
+}
+
+fn change_stats(f: impl FnOnce(&mut Stats)) {
+    if !stats_on() {
+        return;
+    }
     let _guard = fs_lock("stats");
     if !_guard.owned() {
         return;
     }
     let mut s = stats();
-    s.day_bytes += bytes;
-    s.month_bytes += bytes;
-    s.total_bytes += bytes;
-    s.files += 1;
+    f(&mut s);
     if let (Some(p), Ok(j)) = (stats_path(), serde_json::to_string(&s)) {
         let _ = atomic_write(&p, j.as_bytes());
+    }
+}
+
+/// Count one finished download (its size on disk).
+pub fn record_finished_bytes(bytes: u64) {
+    change_stats(|s| {
+        s.day_bytes += bytes;
+        s.month_bytes += bytes;
+        s.total_bytes += bytes;
+        s.files += 1;
+        let day = s.day.clone();
+        *s.days.entry(day).or_default() += bytes;
+    });
+}
+
+fn stat_site(url: &str) -> String {
+    let h = crate::engine::host_of(url);
+    if h.is_empty() {
+        // Magnets and other links without a host.
+        url.split(':').next().unwrap_or("other").to_ascii_lowercase()
+    } else {
+        h
+    }
+}
+
+/// A finished download's site, and this run's bytes and seconds (speed).
+pub fn record_stat_done(url: &str, bytes: u64, secs: f64) {
+    let site = stat_site(url);
+    change_stats(|s| {
+        let e = s.sites.entry(site).or_default();
+        e.files += 1;
+        e.bytes += bytes;
+        if secs > 0.0 && bytes > 0 {
+            s.timed_bytes += bytes;
+            s.secs += secs;
+            if secs >= 2.0 {
+                s.best_bps = s.best_bps.max(bytes as f64 / secs);
+            }
+        }
+    });
+}
+
+/// A failed download, by site.
+pub fn record_stat_failed(url: &str) {
+    let site = stat_site(url);
+    change_stats(|s| {
+        s.failed += 1;
+        s.sites.entry(site).or_default().failed += 1;
+    });
+}
+
+/// Statistics → Reset: everything back to nothing, counted from today.
+pub fn reset_stats() {
+    let _guard = fs_lock("stats");
+    if let Some(p) = stats_path() {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[cfg(test)]
+mod stats_roll_tests {
+    use super::*;
+
+    #[test]
+    fn days_roll_over_and_old_days_go() {
+        let now = Local::now();
+        let mut s = Stats { day: "2000-01-01".into(), day_bytes: 5, month: "2000-01".into(), month_bytes: 9, ..Default::default() };
+        s.days.insert("2000-01-01".into(), 5);
+        let today = now.format("%Y-%m-%d").to_string();
+        s.days.insert(today.clone(), 7);
+        let r = roll_stats(s, &now);
+        assert_eq!((r.day_bytes, r.month_bytes), (0, 0));
+        assert_eq!(r.day, today);
+        assert_eq!(r.since, today);
+        assert_eq!(r.days.len(), 1, "days older than 30 are dropped");
+        // An old stats.json (no new fields) still reads.
+        let old: Stats = serde_json::from_str(r#"{"day":"2026-12-18","day_bytes":1,"month":"2026-12","month_bytes":2,"total_bytes":3,"files":4}"#).unwrap();
+        assert_eq!(old.files, 4);
+        assert!(old.sites.is_empty());
     }
 }
 

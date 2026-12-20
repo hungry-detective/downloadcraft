@@ -749,8 +749,31 @@ async fn monitor(run: Arc<Run>) -> Result<Outcome, Error> {
     let mut last_bytes: Vec<u64> = Vec::new();
     let mut growth = Growth::default();
     let mut last_grow = Instant::now();
+    // The most connections: the job's, or what was asked while running.
+    let mut configured = cfg.connections.clamp(1, 32).min(host_limit(&run.job.url).unwrap_or(32));
     loop {
         while set.try_join_next().is_some() {}
+        if let Some(n) = run.control.take_connections() {
+            // Asked by the user: held there, no more growth steps. Fewer
+            // connections end as each finishes its current read (over_cap).
+            configured = n;
+            growth.done = true;
+            run.grow_to.store(n, Ordering::SeqCst);
+            run.cap.store(n, Ordering::SeqCst);
+            // Fewer: the extra connections end their piece now (what they
+            // hold goes back to the pool), not when it is done.
+            let live = run.live.load(Ordering::SeqCst);
+            if live > n {
+                let stats = lock(&run.stats).clone();
+                for s in stats.iter().filter(|s| s.active.load(Ordering::SeqCst)).take(live - n) {
+                    s.restart.store(true, Ordering::SeqCst);
+                }
+                run.emit(Event::ConnectionsReduced { to: n, reason: "asked".into() });
+            } else {
+                run.emit(Event::ConnectionsAdded { to: n });
+            }
+            run.wake.notify_one();
+        }
         if run.stopping() {
             break;
         }
@@ -783,7 +806,7 @@ async fn monitor(run: Arc<Run>) -> Result<Outcome, Error> {
             break;
         }
         run.snapshot();
-        run.probe_cap(cfg.connections.clamp(1, 32).min(host_limit(&run.job.url).unwrap_or(32)));
+        run.probe_cap(configured);
         // A pause stops every connection at once: no speed while paused, or
         // just after, says anything about a slow connection.
         if run.control.is_paused() {
@@ -795,7 +818,7 @@ async fn monitor(run: Arc<Run>) -> Result<Outcome, Error> {
             last_speed = Instant::now();
         }
         if last_grow.elapsed() >= Duration::from_millis(250) {
-            grow(&run, cfg.connections.clamp(1, 32).min(host_limit(&run.job.url).unwrap_or(32)), &mut growth);
+            grow(&run, configured, &mut growth);
             last_grow = Instant::now();
         }
         // The save (a disk flush, then the journal) runs beside the loop:

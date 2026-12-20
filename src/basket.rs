@@ -579,7 +579,7 @@ impl eframe::App for MiniApp {
                 self.active, self.queued
             );
             p.stext(o + egui::vec2(DM_X, 62.0), egui::Align2::LEFT_CENTER, line, semi(14.0), pl().dm_txt);
-            let speed = if self.speed > 0.0 { format!("{}/s", crate::model::format_bytes(self.speed as u64)) } else { "idle".to_string() };
+            let speed = if self.speed > 0.0 { crate::model::format_speed(self.speed) } else { "idle".to_string() };
             p.stext(o + egui::vec2(DM_X + wi, 62.0), egui::Align2::RIGHT_CENTER, speed, semi(13.0), DM_ACC());
             // ---- everything running, as one bar ----
             let bar = egui::Rect::from_min_size(o + egui::vec2(DM_X, 84.0), egui::vec2(wi, 10.0));

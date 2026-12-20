@@ -1,0 +1,6 @@
+[package]
+name = "notify-rust"
+version = "4.99.0"
+edition = "2021"
+description = "Android stand-in for notify-rust: notices are shown by the app's Kotlin side."
+license = "MIT"
