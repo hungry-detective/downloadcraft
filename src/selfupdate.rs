@@ -489,7 +489,12 @@ pub fn pick_asset(v: &serde_json::Value) -> Option<Asset> {
 
 /// [`pick_asset`] for a given system ("windows", "macos", "linux").
 pub fn pick_asset_for(v: &serde_json::Value, os: &str, kind: &str) -> Option<Asset> {
-    let url = crate::model::pick_os_asset(v, os, kind)?;
+    pick_asset_for_cpu(v, os, kind, std::env::consts::ARCH)
+}
+
+/// [`pick_asset_for`] for a given processor (`std::env::consts::ARCH` names).
+pub fn pick_asset_for_cpu(v: &serde_json::Value, os: &str, kind: &str, arch: &str) -> Option<Asset> {
+    let url = crate::model::pick_os_asset_for(v, os, kind, arch)?;
     let a = v.get("assets")?.as_array()?.iter().find(|a| a.get("browser_download_url").and_then(|u| u.as_str()) == Some(url.as_str()))?;
     let sha256 = a
         .get("digest")
@@ -609,7 +614,7 @@ mod tests {
             { "name": "DownloadCraft-1.0-x86_64.AppImage", "browser_download_url": "https://x/a", "size": 1 },
             { "name": "DownloadCraft-1.0-windows-x64-portable.zip", "browser_download_url": "https://x/p.zip", "size": 42, "digest": format!("sha256:{h}") },
         ]});
-        let a = pick_asset_for(&v, "windows", "").unwrap();
+        let a = pick_asset_for_cpu(&v, "windows", "", "x86_64").unwrap();
         assert_eq!((a.url.as_str(), a.size, a.sha256.as_deref()), ("https://x/p.zip", 42, Some(h.as_str())));
     }
 

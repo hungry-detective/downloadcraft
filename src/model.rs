@@ -3269,17 +3269,17 @@ mod tests {
                 {"name": "notes.txt", "browser_download_url": "https://h/n.txt"}
             ]
         });
-        assert_eq!(pick_windows_asset(&v).as_deref(), Some("https://h/port.zip"));
+        assert_eq!(pick_windows_asset_for(&v, "x86_64").as_deref(), Some("https://h/port.zip"));
         let v2: serde_json::Value = serde_json::json!({
             "assets": [
                 {"name": "app-windows-x64.zip", "browser_download_url": "https://h/a.zip"},
                 {"name": "app-linux.zip", "browser_download_url": "https://h/b.zip"}
             ]
         });
-        assert_eq!(pick_windows_asset(&v2).as_deref(), Some("https://h/a.zip"));
+        assert_eq!(pick_windows_asset_for(&v2, "x86_64").as_deref(), Some("https://h/a.zip"));
         let v3: serde_json::Value = serde_json::json!({"assets": []});
-        assert_eq!(pick_windows_asset(&v3), None);
-        assert_eq!(pick_windows_asset(&serde_json::json!({})), None);
+        assert_eq!(pick_windows_asset_for(&v3, "x86_64"), None);
+        assert_eq!(pick_windows_asset_for(&serde_json::json!({}), "x86_64"), None);
     }
 
     #[test]
