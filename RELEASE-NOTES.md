@@ -5,7 +5,9 @@
 - **Windows 7 and 8.1 (64-bit).** A build for older Windows:
   `DownloadCraft-0.12.1-windows-x64-win7.zip`. It draws with OpenGL and
   shows no desktop notifications. It has not been tried on a real Windows 7
-  PC yet, so please tell us how it works for you.
+  PC yet, so please tell us how it works for you. If it says
+  `vcruntime140.dll` is missing, install Microsoft's "Visual C++
+  Redistributable" (x64) and start it again.
 - **Arch Linux package** (also Manjaro, EndeavourOS):
   `sudo pacman -U ./downloadcraft-0.12.1-1-x86_64.pkg.tar.zst`. Updates
   pick it on Arch.

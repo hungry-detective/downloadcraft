@@ -139,7 +139,11 @@ jobs:
       # SignPath (free signing for open source, CODE-SIGNING.md): for
       # release tags, or a manual run with "test_sign" (test certificate),
       # and only once the secret and variable are set.
-      SIGNPATH: ${{ (startsWith(github.ref, 'refs/tags/v') || inputs.test_sign == true) && secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+      # Release tags are signed only once the repository variable
+      # SIGNPATH_RELEASE is "true" (set it when SignPath's production
+      # certificate is in place; until then the "release-signing" policy
+      # refuses every request and tag builds would fail).
+      SIGNPATH: ${{ ((startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_RELEASE == 'true') || inputs.test_sign == true) && secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
       SIGNPATH_POLICY: ${{ inputs.test_sign == true && 'test-signing' || vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
       EXE: target/${{ matrix.target }}/release/download_craft.exe
       # Function names for freeze reports: the shipped program stays
