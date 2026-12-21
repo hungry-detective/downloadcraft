@@ -41,6 +41,25 @@ NEW_FUNCTIONS = {
 
 
 def imports(exe):
+    # pefile reads the import table itself (no objdump needed; objdump
+    # builds print it in different layouts). Delay-loaded DLLs are in a
+    # table of their own, so they are left out here too.
+    try:
+        import pefile
+    except ImportError:
+        return imports_objdump(exe)
+    pe = pefile.PE(exe, fast_load=True)
+    pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_IMPORT']])
+    found = []
+    for entry in getattr(pe, 'DIRECTORY_ENTRY_IMPORT', []):
+        dll = entry.dll.decode(errors='replace')
+        for imp in entry.imports:
+            name = imp.name.decode(errors='replace') if imp.name else f'#{imp.ordinal}'
+            found.append((dll, name))
+    return found
+
+
+def imports_objdump(exe):
     out = subprocess.run(['objdump', '-p', exe], capture_output=True, text=True, check=True).stdout
     dll = None
     found = []
