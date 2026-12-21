@@ -339,7 +339,8 @@ jobs:
           # but adds its folder only on x86_64-pc-windows-msvc, not on the
           # win7 target: point the linker at it.
           cargo fetch --locked
-          $lib = Get-ChildItem "$env:USERPROFILE\.cargo\registry\src" -Directory -Filter "windows_x86_64_msvc-0.48.5" | Select-Object -First 1
+          $home_ = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+          $lib = Get-ChildItem "$home_\registry\src\*\windows_x86_64_msvc-0.48.5" -Directory | Select-Object -First 1
           if (-not $lib) { throw "windows_x86_64_msvc 0.48.5 not found" }
           $env:RUSTFLAGS = '--cfg getrandom_backend="windows_legacy" -C link-arg=/DELAYLOAD:api-ms-win-core-winrt-l1-1-0.dll -C link-arg=/DELAYLOAD:d3dcompiler_47.dll -C link-arg=delayimp.lib -L native=' + (Join-Path $lib.FullName 'lib')
           cargo +nightly build --locked --release -Z build-std=std,panic_abort --target x86_64-win7-windows-msvc

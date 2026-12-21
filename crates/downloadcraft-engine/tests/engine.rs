@@ -222,7 +222,9 @@ impl Server {
             let cut_here = b.cut_after > 0 && take_one(&b.cut);
             let freeze_here = start == 0 && b.freeze_first_after > 0 && !self.frozen.swap(true, Ordering::SeqCst);
             let rate = if *slow_conn { b.slow_first } else { b.rate };
-            let data = body(size, version);
+            // Each piece is made as it is sent: a whole copy of the file per
+            // connection ran 32-bit test runs out of memory (14 x 192 MB).
+            let mut chunk = Vec::with_capacity(16 * 1024);
             let t0 = Instant::now();
             let mut sent = 0usize;
             while sent < len {
@@ -237,7 +239,9 @@ impl Server {
                     let _ = tokio::time::timeout(Duration::from_secs(120), sock.read(&mut sink)).await;
                     return Ok(false);
                 }
-                sock.write_all(&data[start + sent..start + sent + n]).await?;
+                chunk.clear();
+                chunk.extend((start + sent..start + sent + n).map(|i| byte_at(i, version)));
+                sock.write_all(&chunk).await?;
                 sent += n;
                 self.served.fetch_add(n as u64, Ordering::SeqCst);
                 if path.starts_with("/signed/") {
