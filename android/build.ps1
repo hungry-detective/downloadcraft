@@ -1,6 +1,6 @@
 # Builds the Download Craft APK: the Rust library for phones (arm64) and
 # emulators (x86_64), then the Android package.
-#   .\build.ps1            release APK (signed with the debug key for now)
+#   .\build.ps1            release APK (release key from DC_KEYSTORE..., else the debug key)
 #   .\build.ps1 -Debug     debug APK
 param([switch]$Debug)
 $ErrorActionPreference = "Stop"
@@ -18,8 +18,9 @@ Push-Location "$PSScriptRoot\rust"
 try {
     # Same dependency versions as the desktop build.
     Copy-Item ..\..\Cargo.lock . -Force
-    $profile = if ($Debug) { @() } else { @("--release") }
-    cargo ndk -t arm64-v8a -t x86_64 --platform 26 -o ..\app\src\main\jniLibs build @profile
+    # Not $profile: that is PowerShell's own $PROFILE (case-insensitive).
+    $buildArgs = if ($Debug) { @() } else { @("--release") }
+    cargo ndk -t arm64-v8a -t x86_64 --platform 26 -o ..\app\src\main\jniLibs build @buildArgs
     if ($LASTEXITCODE) { throw "cargo ndk failed" }
     # cargo ndk also copies sevenz-rust2's own .so; the app has it built in.
     Get-ChildItem ..\app\src\main\jniLibs -Recurse -Filter "libsevenz_rust2*.so" | Remove-Item

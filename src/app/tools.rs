@@ -34,6 +34,7 @@ impl CraftApp {
         let stem = std::path::Path::new(&d.filename).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "zip".into());
         let out_dir = std::path::PathBuf::from(&d.save_dir).join(stem);
         self.zip_pick = Some(ZipPick {
+            row_id: id,
             name: d.filename.clone(),
             url: url.clone(),
             out_dir,
@@ -55,7 +56,11 @@ impl CraftApp {
         });
     }
 
-    /// Fetch the ticked entries one after another into the ZIP's folder.
+    /// Queue the ticked entries, each as its own row that fetches only that
+    /// file out of the ZIP (quality "@zip=<name inside>", see
+    /// `engine::download_zip_entry`): real progress, Pause/Resume, retries
+    /// and the log, like any download. They go into a folder named after
+    /// the ZIP, keeping the ZIP's own folders.
     pub(crate) fn zip_fetch_selected(&mut self) {
         let Some(p) = self.zip_pick.as_mut() else { return };
         let picked: Vec<downloadcraft_engine::zip::ZipEntry> =
@@ -64,38 +69,44 @@ impl CraftApp {
             p.status = "Tick at least one file.".into();
             return;
         }
-        p.busy = true;
-        let (url, out_dir, opts) = (p.url.clone(), p.out_dir.clone(), p.opts.clone());
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.zip_rx = Some(rx);
-        self.rt.spawn(async move {
-            let client = match opts.build_client() {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = tx.send(ZipMsg::Done(format!("ZIP: {e:#}")));
-                    return;
-                }
-            };
-            let request: downloadcraft_engine::RequestFn = Arc::new(move |u: &str| opts.get(&client, u));
-            let (mut ok, n) = (0, picked.len());
-            for (i, e) in picked.iter().enumerate() {
-                let _ = tx.send(ZipMsg::Status(format!("{}/{n}: {}", i + 1, e.name)));
-                // Keep the archive's folders, never let a name climb out.
-                let rel: std::path::PathBuf = e
-                    .name
-                    .split(['/', '\\'])
-                    .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-                    .map(crate::engine::sanitize_filename)
-                    .collect();
-                match downloadcraft_engine::zip::extract_remote(&request, &url, e, &out_dir.join(rel)).await {
-                    Ok(_) => ok += 1,
-                    Err(err) => {
-                        let _ = tx.send(ZipMsg::Status(format!("{}: {err}", e.name)));
-                    }
-                }
+        let (row_id, url, out_dir) = (p.row_id, p.url.clone(), p.out_dir.clone());
+        let source = self.downloads.iter().find(|d| d.id == row_id).cloned();
+        let (mut added, n) = (0usize, picked.len());
+        for e in &picked {
+            // Keep the archive's folders, never let a name climb out.
+            let parts: Vec<String> = e
+                .name
+                .split(['/', '\\'])
+                .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                .map(crate::engine::sanitize_filename)
+                .collect();
+            let Some((file, dirs)) = parts.split_last() else { continue };
+            let dir: std::path::PathBuf = dirs.iter().fold(out_dir.clone(), |d, s| d.join(s));
+            let mut item = DownloadItem::new(0, url.clone(), file.clone(), dir.to_string_lossy().to_string(), 1);
+            item.quality_pref = format!("{}{}", crate::engine::ZIP_ENTRY, e.name);
+            item.total_bytes = Some(e.size).filter(|s| *s > 0);
+            item.description = format!("From the ZIP {}", self.zip_pick.as_ref().map(|p| p.name.as_str()).unwrap_or(""));
+            if let Some(src) = &source {
+                item.referer = src.referer.clone();
+                item.cookie = src.cookie.clone();
+                item.username = src.username.clone();
+                item.password = src.password.clone();
+                item.queue = src.queue.clone();
             }
-            let _ = tx.send(ZipMsg::Done(format!("ZIP: {ok} of {n} file(s) saved to {}", out_dir.display())));
-        });
+            if self.persist_new_item(&mut item) {
+                let id = item.id;
+                self.downloads.retain(|d| d.id != id);
+                self.downloads.push(item);
+                self.start(id);
+                added += 1;
+            }
+        }
+        self.save_queue();
+        let msg = format!("ZIP: {added} of {n} file(s) queued into {}", out_dir.display());
+        self.push_log(msg.clone());
+        if let Some(p) = self.zip_pick.as_mut() {
+            p.status = msg;
+        }
     }
 
     pub(crate) fn poll_zip(&mut self) {
@@ -267,7 +278,23 @@ impl CraftApp {
                     folder = Some(dest.clone());
                 }
             } else if dest.exists() {
-                let _ = crate::model::delete_user_file(&dest);
+                if let Err(e) = crate::model::delete_user_file(&dest) {
+                    // Held by another program (a player still showing it):
+                    // try again for 10 s, and say so instead of silently
+                    // leaving the file behind.
+                    let name = d.filename.clone();
+                    self.push_log(format!("Could not remove {name} yet ({e}); trying again for 10 s. Close any program using it."));
+                    let p = dest.clone();
+                    std::thread::spawn(move || {
+                        for _ in 0..40 {
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            if crate::model::delete_user_file(&p).is_ok() || !p.exists() {
+                                return;
+                            }
+                        }
+                        super::notify_now("Download Craft", &format!("Could not delete {name}: another program has it open."));
+                    });
+                }
             }
             for p in Self::part_files(&dest) {
                 let _ = std::fs::remove_file(p);

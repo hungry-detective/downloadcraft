@@ -24,6 +24,7 @@ mod subs;
 mod hosts;
 mod cli;
 mod crash;
+mod hang;
 mod complete;
 mod complete_scene;
 mod confirm;

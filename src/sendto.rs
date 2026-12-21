@@ -10,6 +10,11 @@
 //! `/api/upload/{stage}/data|journal` (held there), then `/api/take` (the
 //! row, which places the data and starts). Once the other computer has it all, the row leaves this list
 //! (a move, not a copy).
+//!
+//! Streams (HLS pieces), yt-dlp's part files, merge work folders and
+//! unfinished torrents have no `.dcdata`: their pieces travel as one tar
+//! (`/api/upload/{stage}/pack`, see [`pack_paths`]), unpacked beside the
+//! file there, so those go on where they stopped too.
 
 use crate::model::{config_dir, DownloadItem};
 use anyhow::{anyhow, Context, Result};
@@ -131,6 +136,91 @@ pub fn partial_files(dest: &std::path::Path) -> Option<(std::path::PathBuf, std:
     })
 }
 
+/// The pieces to pack for an unfinished download with no `.dcdata`: a
+/// torrent's file or folder as it is so far (BitTorrent checks what is
+/// there and fetches the rest), else the stream / yt-dlp / merge pieces
+/// (`engine::work_paths`).
+pub fn pack_paths(item: &DownloadItem) -> Vec<std::path::PathBuf> {
+    let dest = item.dest_path();
+    if crate::torrent::is_torrent(&item.url) {
+        return if dest.exists() { vec![dest] } else { Vec::new() };
+    }
+    crate::engine::work_paths(&dest)
+}
+
+/// The `.torrent` file on this computer that `url` names (not a magnet or
+/// web link): it has to travel with the row.
+pub fn local_torrent_file(url: &str) -> Option<std::path::PathBuf> {
+    if !crate::torrent::is_torrent(url) || url.starts_with("magnet:") || url.starts_with("http://") || url.starts_with("https://") {
+        return None;
+    }
+    let p = std::path::PathBuf::from(url.strip_prefix("file:///").unwrap_or(url));
+    p.is_file().then_some(p)
+}
+
+/// Write `paths` (files and whole folders) into a tar at `out`, each named
+/// relative to `base` with "/" between folders.
+fn write_pack(base: &std::path::Path, paths: &[std::path::PathBuf], out: &std::path::Path) -> Result<u64> {
+    let f = std::fs::File::create(out)?;
+    let mut tar = tar::Builder::new(std::io::BufWriter::new(f));
+    tar.follow_symlinks(false);
+    for p in paths {
+        let rel = p.strip_prefix(base).map_err(|_| anyhow!("{} is not beside the file", p.display()))?;
+        if p.is_dir() {
+            tar.append_dir_all(rel, p)?;
+        } else if p.is_file() {
+            tar.append_path_with_name(p, rel)?;
+        }
+    }
+    tar.into_inner()?.into_inner().map_err(|e| anyhow!("{e}"))?.sync_all()?;
+    Ok(std::fs::metadata(out)?.len())
+}
+
+/// Unpack a pack sent by [`send`] beside `dest`: names that began with the
+/// sender's file name (`old_stem`) take this one's (it may have become
+/// "name (1)"). Names that climb out of the folder are refused. Returns
+/// the files written.
+pub fn unpack(pack: &std::path::Path, dest: &std::path::Path, old_stem: &str) -> Result<usize> {
+    let base = dest.parent().ok_or_else(|| anyhow!("no folder"))?;
+    let new_stem = dest.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let rename = |c: &str| -> String {
+        if !old_stem.is_empty() && old_stem != new_stem {
+            if let Some(rest) = c.strip_prefix(old_stem) {
+                if rest.is_empty() || rest.starts_with('.') {
+                    return format!("{new_stem}{rest}");
+                }
+            }
+        }
+        c.to_string()
+    };
+    let mut ar = tar::Archive::new(std::fs::File::open(pack)?);
+    let mut n = 0;
+    for e in ar.entries()? {
+        let mut e = e?;
+        let path = e.path()?.into_owned();
+        let mut to = base.to_path_buf();
+        for c in path.components() {
+            match c {
+                std::path::Component::Normal(s) => to.push(rename(&s.to_string_lossy())),
+                std::path::Component::CurDir => {}
+                _ => return Err(anyhow!("refused a name that leaves the folder: {}", path.display())),
+            }
+        }
+        match e.header().entry_type() {
+            tar::EntryType::Directory => std::fs::create_dir_all(&to)?,
+            tar::EntryType::Regular | tar::EntryType::Continuous => {
+                if let Some(p) = to.parent() {
+                    std::fs::create_dir_all(p)?;
+                }
+                e.unpack(&to)?;
+                n += 1;
+            }
+            _ => {} // links and the rest: never written
+        }
+    }
+    Ok(n)
+}
+
 /// Send `item` (stopped already) on a thread of its own; on success the row
 /// leaves this list and its unfinished data here is deleted.
 pub fn send_in_background(item: DownloadItem, to: Computer) {
@@ -142,6 +232,12 @@ pub fn send_in_background(item: DownloadItem, to: Computer) {
                 let _ = crate::native_host::app_control(Some(item.id), "remove");
                 if partial {
                     crate::engine::remove_partial(&item.dest_path());
+                    crate::engine::remove_ytdlp_partials(&item.dest_path());
+                    // A torrent's unfinished file or folder went along.
+                    if crate::torrent::is_torrent(&item.url) {
+                        let d = item.dest_path();
+                        let _ = if d.is_dir() { std::fs::remove_dir_all(&d) } else { std::fs::remove_file(&d) };
+                    }
                 }
             }
             Err(e) => news(format!("Could not send {name} to {}: {e:#}", to.name)),
@@ -151,45 +247,90 @@ pub fn send_in_background(item: DownloadItem, to: Computer) {
 
 /// The row, then its data; returns whether data went along.
 pub fn send(item: &DownloadItem, to: &Computer) -> Result<bool> {
-    let partial = if matches!(item.status, crate::model::Status::Completed) { None } else { partial_files(&item.dest_path()) };
+    let done = matches!(item.status, crate::model::Status::Completed);
+    let partial = if done { None } else { partial_files(&item.dest_path()) };
+    // No `.dcdata`: a stream's, yt-dlp's or a torrent's pieces, packed.
+    let dest = item.dest_path();
+    let packed: Option<(std::path::PathBuf, u64)> = if done || partial.is_some() {
+        None
+    } else {
+        let paths = pack_paths(item);
+        match (paths.is_empty(), dest.parent()) {
+            (false, Some(base)) => {
+                let out = std::env::temp_dir().join(format!("dc-send-{}-{}.tar", item.id, std::process::id()));
+                Some((out.clone(), write_pack(base, &paths, &out).context("could not pack what was downloaded so far")?))
+            }
+            _ => None,
+        }
+    };
+    let old_stem = dest.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let r = send_parts(item, to, partial.as_ref(), packed.as_ref(), &old_stem);
+    if let Some((tar, _)) = &packed {
+        let _ = std::fs::remove_file(tar);
+    }
+    r
+}
+
+/// Upload one file to `/api/upload/{stage}/{kind}`; checks that all of it
+/// arrived.
+async fn upload_file(c: &reqwest::Client, to: &Computer, auth: &str, stage: &str, kind: &str, file: &std::path::Path) -> Result<()> {
+    let len = std::fs::metadata(file)?.len();
+    let f = tokio::fs::File::open(file).await?;
+    let stream = futures_util::stream::unfold(f, |mut f| async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 256 * 1024];
+        match f.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<Vec<u8>, std::io::Error>(buf), f))
+            }
+            Err(e) => Some((Err(e), f)),
+        }
+    });
+    let r = c
+        .put(format!("{}/api/upload/{stage}/{kind}", to.address))
+        .header("Authorization", auth)
+        .header("Content-Length", len)
+        .body(reqwest::Body::wrap_stream(stream))
+        .send()
+        .await
+        .with_context(|| format!("could not reach {}", to.name))?;
+    let status = r.status();
+    let v: serde_json::Value = r.json().await.unwrap_or_default();
+    if status.as_u16() == 401 {
+        return Err(anyhow!("{} no longer knows this computer: pair it again", to.name));
+    }
+    if !status.is_success() || v["bytes"].as_u64() != Some(len) {
+        return Err(anyhow!("its {kind} did not arrive whole ({})", v["error"].as_str().unwrap_or("size differs")));
+    }
+    Ok(())
+}
+
+fn send_parts(
+    item: &DownloadItem,
+    to: &Computer,
+    partial: Option<&(std::path::PathBuf, std::path::PathBuf)>,
+    packed: Option<&(std::path::PathBuf, u64)>,
+    old_stem: &str,
+) -> Result<bool> {
+    let carried = partial.is_some() || packed.is_some();
+    // A torrent from a .torrent file on this computer: the file goes along.
+    let torrent_file = local_torrent_file(&item.url);
     block(async {
         let c = client()?;
         let auth = format!("Bearer {}", to.token);
         // Its data first (held there until the row comes), then the row.
         let stage: String = (0..16).map(|_| format!("{:02x}", rand::random::<u8>())).collect();
-        if let Some((data, journal)) = &partial {
-            for (kind, file) in [("data", data), ("journal", journal)] {
-                let len = std::fs::metadata(file)?.len();
-                let f = tokio::fs::File::open(file).await?;
-                let stream = futures_util::stream::unfold(f, |mut f| async move {
-                    use tokio::io::AsyncReadExt;
-                    let mut buf = vec![0u8; 256 * 1024];
-                    match f.read(&mut buf).await {
-                        Ok(0) => None,
-                        Ok(n) => {
-                            buf.truncate(n);
-                            Some((Ok::<Vec<u8>, std::io::Error>(buf), f))
-                        }
-                        Err(e) => Some((Err(e), f)),
-                    }
-                });
-                let r = c
-                    .put(format!("{}/api/upload/{stage}/{kind}", to.address))
-                    .header("Authorization", &auth)
-                    .header("Content-Length", len)
-                    .body(reqwest::Body::wrap_stream(stream))
-                    .send()
-                    .await
-                    .with_context(|| format!("could not reach {}", to.name))?;
-                let status = r.status();
-                let v: serde_json::Value = r.json().await.unwrap_or_default();
-                if status.as_u16() == 401 {
-                    return Err(anyhow!("{} no longer knows this computer: pair it again", to.name));
-                }
-                if !status.is_success() || v["bytes"].as_u64() != Some(len) {
-                    return Err(anyhow!("its {kind} did not arrive whole ({})", v["error"].as_str().unwrap_or("size differs")));
-                }
-            }
+        if let Some((data, journal)) = partial {
+            upload_file(&c, to, &auth, &stage, "data", data).await?;
+            upload_file(&c, to, &auth, &stage, "journal", journal).await?;
+        }
+        if let Some((tar, _)) = packed {
+            upload_file(&c, to, &auth, &stage, "pack", tar).await?;
+        }
+        if let Some(t) = &torrent_file {
+            upload_file(&c, to, &auth, &stage, "torrent", t).await?;
         }
         let r = c
             .post(format!("{}/api/take", to.address))
@@ -204,8 +345,11 @@ pub fn send(item: &DownloadItem, to: &Computer) -> Result<bool> {
                 "quality_pref": item.quality_pref,
                 "description": item.description,
                 "total": item.total_bytes,
-                "downloaded": if partial.is_some() { item.downloaded_bytes } else { 0 },
-                "stage": if partial.is_some() { stage.as_str() } else { "" },
+                "downloaded": if carried { item.downloaded_bytes } else { 0 },
+                "stage": if carried || torrent_file.is_some() { stage.as_str() } else { "" },
+                "torrent_file": torrent_file.is_some(),
+                "pack": packed.is_some(),
+                "stem": old_stem,
                 "from": this_computer(),
             }))
             .send()
@@ -219,10 +363,10 @@ pub fn send(item: &DownloadItem, to: &Computer) -> Result<bool> {
         if !status.is_success() {
             return Err(anyhow!("{}", v["error"].as_str().unwrap_or("refused")));
         }
-        if partial.is_some() && v["resumed"].as_bool() != Some(true) {
+        if carried && v["resumed"].as_bool() != Some(true) {
             return Err(anyhow!("{} took the link but could not use what was downloaded so far", to.name));
         }
-        Ok(partial.is_some())
+        Ok(carried)
     })
 }
 
@@ -235,5 +379,55 @@ mod tests {
         assert_eq!(normalize("192.168.1.20"), "http://192.168.1.20:8765");
         assert_eq!(normalize("pc:9000/"), "http://pc:9000");
         assert_eq!(normalize("https://pc:8765/x"), "https://pc:8765");
+    }
+
+    /// A stream's pieces and yt-dlp's part files travel in one tar and land
+    /// beside the other computer's file, renamed when its name differs.
+    #[test]
+    fn packed_pieces_land_beside_the_new_name() {
+        let here = std::env::temp_dir().join(format!("dc-pack-src-{}", std::process::id()));
+        let there = std::env::temp_dir().join(format!("dc-pack-dst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&here);
+        let _ = std::fs::remove_dir_all(&there);
+        std::fs::create_dir_all(here.join("Movie.parts")).unwrap();
+        std::fs::create_dir_all(here.join(".download_craft_parts")).unwrap();
+        std::fs::write(here.join("Movie.parts").join("00001.seg"), b"seg one").unwrap();
+        std::fs::write(here.join(".download_craft_parts").join("Movie.f137.mp4.part"), b"video so far").unwrap();
+        std::fs::write(here.join("Other.mp4.part"), b"not ours").unwrap();
+        let dest = here.join("Movie.mp4");
+        let paths = crate::engine::work_paths(&dest);
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        let tar = here.join("pack.tar");
+        write_pack(&here, &paths, &tar).unwrap();
+        let n = unpack(&tar, &there.join("Movie (1).mp4"), "Movie").unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(std::fs::read(there.join("Movie (1).parts").join("00001.seg")).unwrap(), b"seg one");
+        assert_eq!(std::fs::read(there.join(".download_craft_parts").join("Movie (1).f137.mp4.part")).unwrap(), b"video so far");
+        assert!(!there.join("Other.mp4.part").exists());
+        let _ = std::fs::remove_dir_all(&here);
+        let _ = std::fs::remove_dir_all(&there);
+    }
+
+    #[test]
+    fn a_pack_cannot_write_outside_the_folder() {
+        let dir = std::env::temp_dir().join(format!("dc-pack-evil-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tar_path = dir.join("evil.tar");
+        {
+            let mut b = tar::Builder::new(std::fs::File::create(&tar_path).unwrap());
+            let mut h = tar::Header::new_gnu();
+            let data = b"x";
+            h.set_size(1);
+            h.set_entry_type(tar::EntryType::Regular);
+            // Written by hand: the tar crate refuses ".." in set_path.
+            h.as_old_mut().name[..12].copy_from_slice(b"../escape.tx");
+            h.set_cksum();
+            b.append(&h, &data[..]).unwrap();
+            b.finish().unwrap();
+        }
+        assert!(unpack(&tar_path, &dir.join("in").join("Movie.mp4"), "Movie").is_err());
+        assert!(!dir.join("escape.tx").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,24 @@
+# Arch Linux package for Download Craft, built in CI ("arch" job in
+# .github/workflows/portable.yml) from the release's own .deb: the same
+# program, files and icons, installed the pacman way.
+# CI replaces @VERSION@ with the release's version.
+pkgname=downloadcraft
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc="Download manager with browser capture, video downloads and torrents"
+arch=('x86_64')
+url="https://github.com/hungry-detective/downloadcraft"
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'libx11' 'libxcb' 'libxcursor' 'libxi' 'libxrandr'
+         'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'libglvnd' 'xdg-utils')
+optdepends=('ffmpeg: merging video and sound, MP3'
+            'yt-dlp: downloads from more video sites')
+source=("downloadcraft_${pkgver}_amd64.deb")
+sha256sums=('SKIP')
+options=('!debug' '!strip')
+noextract=("downloadcraft_${pkgver}_amd64.deb")
+
+package() {
+  # A .deb is an ar archive; its data.tar.* holds the installed files.
+  bsdtar -xOf "$srcdir/downloadcraft_${pkgver}_amd64.deb" 'data.tar.*' | bsdtar -xf - -C "$pkgdir"
+}

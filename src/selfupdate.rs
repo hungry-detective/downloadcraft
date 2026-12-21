@@ -34,7 +34,26 @@ const OLD_SUFFIX: &str = ".dcold";
 /// The app's folder when it can update itself there: a portable copy in a
 /// folder this user can write to. A build run from a source checkout
 /// (`…\target\…`) is never overwritten by a release.
+///
+/// Found once per run (see [`warm_portable_dir`]): the check writes a test
+/// file beside the program, and the main window asked every 2 seconds, on
+/// its UI thread, even in the tray. A new file beside an .exe is scanned by
+/// antivirus, and on a sleeping USB or external drive the write waits for
+/// the drive: the window stopped answering for 17-29 s (#57-#59).
 pub fn portable_dir() -> Option<PathBuf> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(find_portable_dir).clone()
+}
+
+/// Find [`portable_dir`] on a worker thread at start, so the UI thread never
+/// waits for the test write.
+pub fn warm_portable_dir() {
+    let _ = std::thread::Builder::new().name("portable dir".into()).spawn(|| {
+        let _ = portable_dir();
+    });
+}
+
+fn find_portable_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?.to_path_buf();
     if dir.components().any(|c| c.as_os_str().eq_ignore_ascii_case("target")) {
@@ -470,6 +489,9 @@ pub fn wait_for_previous(args: &[String]) {
 fn linux_kind() -> &'static str {
     if std::env::var_os("APPIMAGE").is_some() {
         "appimage"
+    } else if std::path::Path::new("/usr/bin/pacman").exists() {
+        // Arch, Manjaro, EndeavourOS: the .pkg.tar.zst.
+        "pacman"
     } else if std::path::Path::new("/usr/bin/dpkg").exists() {
         "deb"
     } else if std::path::Path::new("/usr/bin/rpm").exists() {

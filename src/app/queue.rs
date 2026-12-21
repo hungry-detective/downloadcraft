@@ -820,9 +820,7 @@ impl CraftApp {
             // reopening is cheap and a live one is left alone by its slot.
             // Only when per-download windows are on, though: with them off,
             // Resume must not pop a window the user never asked for.
-            if self.progress_windows {
-                let _ = Self::spawn_progress(id);
-            }
+            self.show_progress(id);
             self.push_log(format!("Resumed #{id}"));
             self.save_queue();
         } else if let Some(d) = self.downloads.iter().find(|d| d.id == id) {

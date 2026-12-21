@@ -4,6 +4,9 @@ What is known to be unfinished, in no particular order. Remove an entry when it 
 
 ## Layouts
 
+Skipped for now (the owner's choice, 2026-12-21: Classic is close enough
+to IDM as it is).
+
 - **Classic: an IDM-style Options window.** Classic has the main window's layout
   (toolbar order, Categories tree, list columns), but Settings is still Download
   Craft's own window with its side rail. Classic should get a tabbed Options
@@ -22,30 +25,23 @@ Shipped in 0.12.0. What is still open from those items (MDM is GPL:
 reimplement the idea, never copy its code):
 
 - **Not yet tried for real:** quiet mode with a real full-screen game or
-  video; export/import clicked through in the app; statistics counting a
-  real download; chapters and sound language on a real video; torrent
-  trackers/peers on a real swarm; site rules' proxy and certificate
-  options; aria2 RPC inside AriaNg or a browser add-on; Google Drive
-  folders live; debrid with a real account; a real Cloudflare challenge.
-- **Archives:** test them in server mode too (`--server` has its own
-  finish code); "pick files from a ZIP" as one row per file (written and
-  set aside: scratchpad `zip-pick-v2`).
+  video; export/import clicked through Windows' file dialog (the parts
+  behind it are tested); AriaNg's page itself (its calls were replayed over WebSocket against a
+  test copy: all answer, the file arrives); Google Drive folders live
+  (no public folder link found to test with);
+  debrid with a real account; a real Cloudflare challenge.
 - **Torrents:** priorities, protocol encryption, web seeds, banning peers,
-  renaming files inside: not possible with librqbit 9.1.
-- **aria2 RPC:** WebSocket (`ws://`) and its notifications.
-- **Send to another computer:** HLS / yt-dlp / torrent progress does not
-  travel (they go as links); the menu is not shown for torrents.
-- **Preview:** the engine fills parts evenly, not the start first, so a
-  player may pause; HLS / yt-dlp downloads preview only when finished.
-- **Shielded sites:** a file behind a shield downloads on one connection
-  (yt-dlp's).
-- **Windows 7 build:** the `windows7` CI job (artifact `Windows7-untested`)
-  needs a try on real Windows 7 and a software OpenGL (Mesa) for PCs
-  without GL 2.
-- **Signed Windows builds** (SignPath for open source). Ready, waiting on
-  the owner: apply at signpath.org/apply, set up the project, save the
-  secret `SIGNPATH_API_TOKEN` and variable `SIGNPATH_ORGANIZATION_ID`; then
-  one release to try it (`CODE-SIGNING.md`).
+  renaming files inside: not possible with librqbit 9.1 (still the newest,
+  checked 2026-12-21).
+- **Shielded sites:** several connections work against a local server
+  (files: up to 6 yt-dlp copies; streams: yt-dlp fetches up to 8 pieces
+  at once); not yet tried on a real Cloudflare-protected file.
+- **Windows 7 build:** in releases from 0.12.1
+  (`-windows-x64-win7.zip`), but never tried on a real Windows 7 PC yet;
+  PCs without OpenGL 2 would need a software OpenGL (Mesa).
+- **Signed Windows builds:** set up and test-signed (2026-12-21); waiting
+  for SignPath's production certificate. Then each release tag needs its
+  six approvals in SignPath within an hour.
 
 ## Later
 
@@ -70,7 +66,9 @@ reimplement the idea, never copy its code):
     service), clipboard, file pickers, Open file;
   - yt-dlp and FFmpeg on the phone; RAR (UnRAR does not cross-build);
   - other windows (progress, Download complete...) as screens;
-  - a release signing key, then the APK in releases (and CI).
+  - the release key: CI builds the APK for every release (`android`
+    job), signed with a throwaway debug key until the owner runs
+    `android/make-release-key.ps1` (newer APKs then install over older).
 
 ## Issues still open from reports
 
@@ -80,20 +78,4 @@ reimplement the idea, never copy its code):
 
 ## Browser stores
 
-- **Chrome Web Store** (one-time USD 5 registration) if wanted.
-
-## Speed
-
-- **Benchmark against MDM** on the same files and servers, and record the numbers.
-- Keep a connection's TCP/TLS session when its part is split, instead of
-  opening a new one for the next piece. (Connections now grow 8 → 12 → 16
-  within about 4 s: `tools/bench/grow.py` measures it.)
-- `app/mod.rs` still holds `update()`, one 3,400-line function that draws
-  the whole main window: split it into parts (toolbar, list, side bar,
-  dialogs) one at a time, checking the window after each.
-
-## Smaller items
-
-- **Not yet checked in the running app:** the four layout thumbnails in
-  Settings → Appearance at small widths, the torrent peer table's Client column,
-  the restore icon of a maximized window, and the search box when focused.
+- **Chrome Web Store:** skipped (the owner's choice: it costs money).

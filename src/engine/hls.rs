@@ -451,6 +451,11 @@ pub(crate) async fn download_hls(
     // the merge into "segment missing").
     let seg_dir = hls_dir(dest);
     std::fs::create_dir_all(&seg_dir).map_err(|e| anyhow!(io_message(&e)))?;
+    // The init section on disk too: preview plays the pieces while they
+    // arrive (`preview::live_read`), init first.
+    if let Some(b) = &init_bytes {
+        let _ = std::fs::write(seg_dir.join("init.seg"), b);
+    }
     let map_path = seg_dir.join("map.json");
     // Segments an older version left beside the file move into the folder.
     let old_map = dest.with_extension("hlsmap");

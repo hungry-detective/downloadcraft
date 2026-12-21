@@ -15,6 +15,7 @@ mod ytdlp;
 mod adaptive;
 mod dash;
 mod single;
+mod shielded;
 pub(crate) use urls::*;
 pub(crate) use probe::*;
 pub(crate) use resolve::*;
@@ -25,6 +26,7 @@ pub(crate) use ytdlp::*;
 pub(crate) use adaptive::*;
 pub(crate) use dash::*;
 pub(crate) use single::*;
+pub(crate) use shielded::*;
 
 /// Shared state between the UI thread and the download task.
 pub struct SharedState {
@@ -316,6 +318,9 @@ pub fn split_extras(pref: &str) -> (String, VideoExtras) {
 
 /// The quality as people read it: "720p · part 2:10–5:40".
 pub fn quality_label(pref: &str) -> String {
+    if zip_entry_of(pref).is_some() {
+        return "from the ZIP".into();
+    }
     let (pref, extras) = split_extras(pref);
     if !extras.is_empty() {
         let q = quality_label(&pref);
@@ -727,6 +732,28 @@ pub fn has_partial(dest: &std::path::Path) -> bool {
 }
 
 /// Drop the engine's unfinished data for `dest` wherever it is.
+/// Where a preview player reads each download now (row id → byte, when):
+/// set by `preview.rs`, read by the running download, whose free
+/// connections then fill from there first.
+static PLAYERS: std::sync::Mutex<Option<std::collections::HashMap<u64, (u64, std::time::Instant)>>> = std::sync::Mutex::new(None);
+
+/// A preview player of download `id` reads (or waits) at byte `pos`.
+pub fn set_player_at(id: u64, pos: u64) {
+    if let Ok(mut g) = PLAYERS.lock() {
+        g.get_or_insert_with(Default::default).insert(id, (pos, std::time::Instant::now()));
+    }
+}
+
+/// Where a preview player of download `key` (its row id) read in the last
+/// 15 seconds.
+pub fn player_at(key: &str) -> Option<u64> {
+    let id: u64 = key.parse().ok()?;
+    let mut g = PLAYERS.lock().ok()?;
+    let map = g.as_mut()?;
+    map.retain(|_, (_, t)| t.elapsed() < std::time::Duration::from_secs(15));
+    map.get(&id).map(|(p, _)| *p)
+}
+
 pub fn remove_partial(dest: &std::path::Path) {
     downloadcraft_engine::remove_partial(dest);
     remove_hls_parts(dest);
@@ -1191,6 +1218,33 @@ fn ytdlp_partial_paths(dest: &std::path::Path) -> Vec<PathBuf> {
     found
 }
 
+/// Every unfinished piece a stream, yt-dlp or merge download keeps for
+/// `dest` (folders whole): HLS's "<name>.parts" and older loose segments,
+/// the "<name>.dcwork…" folders (video+audio merge, MP3), yt-dlp's part
+/// files. "Send to another computer" packs these, so the other computer
+/// goes on where this one stopped.
+pub fn work_paths(dest: &std::path::Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
+    for p in [hls_dir(dest), adaptive_work_dir(dest), mp3_work_dir(dest)] {
+        if p.exists() {
+            v.push(p);
+        }
+    }
+    v.extend(hls_loose_parts(dest).into_iter().map(|(_, p)| p));
+    if let (Some(parent), Some(stem)) = (dest.parent(), dest.file_stem().map(|s| s.to_string_lossy().to_string())) {
+        let prefix = format!("{stem}.dcwork-");
+        for e in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with(&prefix) {
+                v.push(e.path());
+            }
+        }
+    }
+    v.extend(ytdlp_partial_paths(dest));
+    v.sort();
+    v.dedup();
+    v
+}
+
 pub fn has_ytdlp_partials(dest: &std::path::Path) -> bool {
     !ytdlp_partial_paths(dest).is_empty()
 }
@@ -1205,6 +1259,23 @@ pub fn remove_ytdlp_partials(dest: &std::path::Path) {
         // Only removes an empty folder.
         let _ = std::fs::remove_dir(dir.join(PARTS_DIR));
     }
+}
+
+/// The picture leg of an adaptive (picture + sound) download: the engine
+/// writes it like any file (`.dcdata` + journal), so preview can play it.
+pub fn adaptive_video_leg(dest: &std::path::Path) -> PathBuf {
+    adaptive_work_dir(dest).join("v")
+}
+
+/// yt-dlp's unfinished file for `dest` that preview can play: the largest
+/// `.part` (the picture when picture and sound come apart).
+pub fn ytdlp_live_part(dest: &std::path::Path) -> Option<PathBuf> {
+    ytdlp_partial_paths(dest)
+        .into_iter()
+        .filter(|p| p.is_file() && p.to_string_lossy().ends_with(".part"))
+        .filter_map(|p| std::fs::metadata(&p).ok().map(|m| (m.len(), p)))
+        .max_by_key(|(n, _)| *n)
+        .map(|(_, p)| p)
 }
 
 /// Whether a download still has a work folder on disk (see `remove_work_dirs`).
@@ -1420,6 +1491,49 @@ pub(crate) fn dbg_step(what: &str) {
     }
 }
 
+/// A row's quality naming one file inside a ZIP on the server
+/// ("@zip=docs/a.pdf"): "Download only some files…" makes such rows.
+pub const ZIP_ENTRY: &str = "@zip=";
+
+/// The file inside a ZIP a row asks for, if it does.
+pub fn zip_entry_of(quality: &str) -> Option<&str> {
+    quality.strip_prefix(ZIP_ENTRY).filter(|n| !n.is_empty())
+}
+
+/// One file out of a ZIP still on the server: its table of contents is read
+/// again (a few KB at the end of the archive), then only that file's bytes
+/// are fetched and unpacked on the way. Progress counts the compressed
+/// bytes; when done, the row shows the unpacked size.
+async fn download_zip_entry(url: &str, inner: &str, dest: &std::path::Path, opts: &EngineOpts, shared: &Arc<SharedState>, log: &str) -> Result<()> {
+    let client = opts.build_client()?;
+    let (o, c) = (opts.clone(), client.clone());
+    let request: downloadcraft_engine::RequestFn = Arc::new(move |u: &str| o.get(&c, u));
+    shared.set_phase("Reading the ZIP's table of contents");
+    let entries = downloadcraft_engine::zip::list_remote(&request, url).await.map_err(|e| anyhow!("could not read the ZIP: {e}"))?;
+    let entry = entries
+        .into_iter()
+        .find(|e| e.name == inner)
+        .ok_or_else(|| anyhow!("{inner} is no longer inside this ZIP"))?;
+    if !entry.can_extract() {
+        return Err(anyhow!("{inner} is packed in a way this cannot unpack (method {})", entry.method));
+    }
+    shared.set_phase("");
+    shared.total.store(entry.compressed_size, Ordering::SeqCst);
+    shared.has_total.store(true, Ordering::SeqCst);
+    shared.downloaded.store(0, Ordering::SeqCst);
+    let sh = shared.clone();
+    let written = downloadcraft_engine::zip::extract_remote_with(&request, url, &entry, dest, move |n| {
+        sh.downloaded.store(n, Ordering::SeqCst);
+        !sh.cancelled.load(Ordering::SeqCst)
+    })
+    .await
+    .map_err(|e| anyhow!("{e}"))?;
+    shared.total.store(written, Ordering::SeqCst);
+    shared.downloaded.store(written, Ordering::SeqCst);
+    job_log(log, format!("done: {inner} ({} unpacked) from the ZIP", crate::model::format_bytes(written)));
+    Ok(())
+}
+
 pub async fn download(
     mut url: String, dest: PathBuf, connections: usize, mut opts: EngineOpts, shared: Arc<SharedState>,
 ) -> Result<()> {
@@ -1486,6 +1600,15 @@ pub async fn download(
         job_log(&log, format!("start: {url} (gallery)"));
         let client = opts.build_client()?;
         return crate::gallery::download(&url, &dest, client, shared, &log).await;
+    }
+    // One file out of a ZIP on the server ("Download only some files…").
+    if let Some(inner) = zip_entry_of(&opts.quality_pref).map(str::to_string) {
+        job_log(&log, format!("start: {} (only {inner} from the ZIP)", short_link(&url)));
+        let r = download_zip_entry(&url, &inner, &dest, &opts, &shared, &log).await;
+        if r.is_err() && shared.cancelled.load(Ordering::SeqCst) {
+            return Err(anyhow!("cancelled"));
+        }
+        return r;
     }
     // MKV / most compatible / chapters / subtitles only / sound language:
     // taken off the quality here; yt-dlp does them (the app's own readers
@@ -1721,6 +1844,20 @@ async fn fallback_chain(
                 let mut o2 = opts.clone();
                 o2.impersonate = true;
                 reset_counters(shared);
+                // A plain file (not a stream's playlist): several browser
+                // connections at once (src/engine/shielded.rs).
+                let low_path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+                if connections > 1 && !low_path.ends_with(".m3u8") && !low_path.ends_with(".mpd") {
+                    match download_shielded(&exe, url, &actual, connections, &o2, shared).await {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => reset_counters(shared),
+                        Err(e) if shared.cancelled.load(Ordering::SeqCst) || e.to_string() == "cancelled" => return Err(e),
+                        Err(e) => {
+                            job_log(&opts.log_key, format!("shielded on several connections: {e:#}; trying on one"));
+                            reset_counters(shared);
+                        }
+                    }
+                }
                 match download_with_ytdlp(&exe, url, &actual, connections, &o2, shared).await {
                     Ok(()) => return Ok(()),
                     Err(e) if shared.cancelled.load(Ordering::SeqCst) || e.to_string() == "cancelled" => return Err(e),

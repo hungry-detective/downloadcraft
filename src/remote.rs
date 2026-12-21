@@ -300,15 +300,60 @@ struct TakeReq {
     /// Its unfinished data, uploaded first (`/api/upload/{stage}/…`).
     #[serde(default)]
     stage: String,
+    /// The pieces came as one tar (streams, yt-dlp, torrents), not as
+    /// `.dcdata` + journal.
+    #[serde(default)]
+    pack: bool,
+    /// The sender's file name without extension: packed names start with it.
+    #[serde(default)]
+    stem: String,
     #[serde(default)]
     from: String,
+    /// Its `.torrent` file was uploaded too (`/api/upload/{stage}/torrent`):
+    /// the sender's address is a path on that computer.
+    #[serde(default)]
+    torrent_file: bool,
+}
+
+/// Keep an uploaded `.torrent` file in `<config>/torrents/` and return its
+/// path here (the row's new address).
+fn keep_torrent_file(stage: &str, filename: &str) -> Option<String> {
+    if !stage_ok(stage) {
+        return None;
+    }
+    let from = incoming_dir()?.join(format!("{stage}.torrent"));
+    if !from.is_file() {
+        return None;
+    }
+    let dir = config_dir()?.join("torrents");
+    std::fs::create_dir_all(&dir).ok()?;
+    let base = crate::engine::sanitize_filename(filename);
+    let base = if base.is_empty() { stage.to_string() } else { base };
+    let mut to = dir.join(format!("{base}.torrent"));
+    let mut n = 1;
+    while to.exists() {
+        to = dir.join(format!("{base} ({n}).torrent"));
+        n += 1;
+    }
+    if std::fs::rename(&from, &to).is_err() {
+        std::fs::copy(&from, &to).ok()?;
+        let _ = std::fs::remove_file(&from);
+    }
+    Some(to.to_string_lossy().to_string())
 }
 
 async fn take(headers: HeaderMap, Json(req): Json<TakeReq>) -> Response {
     if !authorized(&headers) {
         return deny();
     }
-    if !crate::model::is_download_url(&req.url) {
+    let mut req = req;
+    if req.torrent_file {
+        match keep_torrent_file(&req.stage, &req.filename) {
+            Some(path) => req.url = path,
+            None => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "its .torrent file did not arrive" }))).into_response(),
+        }
+    }
+    if !crate::model::is_download_url(&req.url) && !(req.torrent_file && crate::torrent::is_torrent(&req.url)) {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "not a download link" }))).into_response();
     }
     let prefs = crate::confirm::load_prefs();
@@ -321,8 +366,9 @@ async fn take(headers: HeaderMap, Json(req): Json<TakeReq>) -> Response {
     item.quality_pref = req.quality_pref;
     item.total_bytes = req.total;
     item.description = if req.from.is_empty() { req.description } else { format!("From {}{}", req.from, if req.description.is_empty() { String::new() } else { format!(": {}", req.description) }) };
-    let staged = (!req.stage.is_empty()).then(|| staged_files(&req.stage)).flatten();
-    if staged.is_some() {
+    let staged = (!req.stage.is_empty() && !req.pack).then(|| staged_files(&req.stage)).flatten();
+    let pack = (req.pack && stage_ok(&req.stage)).then(|| incoming_dir().map(|d| d.join(format!("{}.dcpack", req.stage)))).flatten().filter(|p| p.is_file());
+    if staged.is_some() || pack.is_some() {
         item.downloaded_bytes = req.downloaded;
         item.resumable = true;
     }
@@ -330,14 +376,24 @@ async fn take(headers: HeaderMap, Json(req): Json<TakeReq>) -> Response {
         crate::model::AppendResult::Added(id) | crate::model::AppendResult::AlreadyQueued(id) => {
             // Its data goes beside the file, as this computer's own.
             let mut took = false;
-            if let Some((data, journal)) = staged {
-                let dest = config_dir()
-                    .and_then(|d| crate::model::read_queue_items(&d.join("queue.json")).ok())
-                    .and_then(|v| v.into_iter().find(|d| d.id == id))
-                    .map(|d| d.dest_path());
-                if let Some(dest) = dest {
-                    took = place_partial(&data, &journal, &dest).is_ok();
+            let dest = config_dir()
+                .and_then(|d| crate::model::read_queue_items(&d.join("queue.json")).ok())
+                .and_then(|v| v.into_iter().find(|d| d.id == id))
+                .map(|d| d.dest_path());
+            if let (Some((data, journal)), Some(dest)) = (staged, &dest) {
+                took = place_partial(&data, &journal, dest).is_ok();
+            }
+            if let Some(pack) = pack {
+                if let Some(dest) = &dest {
+                    let stem = req.stem.clone();
+                    let (p2, d2) = (pack.clone(), dest.clone());
+                    took = tokio::task::spawn_blocking(move || crate::sendto::unpack(&p2, &d2, &stem))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .is_some();
                 }
+                let _ = std::fs::remove_file(&pack);
             }
             crate::confirm::request_start(&[id]);
             Json(serde_json::json!({ "id": id, "resumed": took })).into_response()
@@ -400,6 +456,8 @@ async fn upload(headers: HeaderMap, axum::extract::Path((stage, kind)): axum::ex
     let suffix = match kind.as_str() {
         "data" => ".dcdata",
         "journal" => ".dcjournal",
+        "pack" => ".dcpack",
+        "torrent" => ".torrent",
         _ => return bad("unknown part"),
     };
     if !stage_ok(&stage) {

@@ -3,8 +3,10 @@
 //! scripts) can hand downloads to Download Craft and watch them.
 //!
 //! Written from aria2's public RPC description: requests are JSON-RPC 2.0
-//! over HTTP POST (one call or a list), or GET with `method`, `id` and
-//! base64 `params`. The first parameter of every call is `"token:<secret>"`
+//! over HTTP POST (one call or a list), GET with `method`, `id` and
+//! base64 `params`, or a WebSocket on the same address (`ws://…/jsonrpc`),
+//! which also carries aria2's notifications (`aria2.onDownloadStart`,
+//! `…Pause`, `…Stop`, `…Complete`, `…Error`) as rows change. The first parameter of every call is `"token:<secret>"`
 //! (Settings shows the secret; a call without the right one is refused).
 //! A download's GID is its row id as 16 hex digits.
 //!
@@ -366,7 +368,10 @@ fn call(method: &str, p: &[Value]) -> Result<Value, RpcError> {
         })),
         "aria2.getSessionInfo" => Ok(json!({ "sessionId": format!("{:040x}", std::process::id()) })),
         "system.listMethods" => Ok(json!(METHODS)),
-        "system.listNotifications" => Ok(json!([])),
+        "system.listNotifications" => Ok(json!([
+            "aria2.onDownloadStart", "aria2.onDownloadPause", "aria2.onDownloadStop",
+            "aria2.onDownloadComplete", "aria2.onDownloadError", "aria2.onBtDownloadComplete"
+        ])),
         _ => Err(RpcError(-32601, "Method not found.".into())),
     }
 }
@@ -388,12 +393,13 @@ fn checked(method: &str, params: &[Value], secret: &str) -> Result<Value, RpcErr
         return call(method, params);
     }
     let want = format!("token:{secret}");
-    match params.first().and_then(Value::as_str) {
-        Some(t) if constant_eq(t.as_bytes(), want.as_bytes()) => {}
-        _ => return Err(RpcError(1, "Unauthorized".into())),
-    }
-    let rest = &params[1..];
+    // system.multicall carries no token of its own (as in aria2: AriaNg and
+    // the add-ons put it in each call inside); one in front is skipped.
     if method == "system.multicall" {
+        let rest = match params.first().and_then(Value::as_str) {
+            Some(_) => &params[1..],
+            None => params,
+        };
         let calls = rest.first().and_then(Value::as_array).cloned().unwrap_or_default();
         let out: Vec<Value> = calls
             .iter()
@@ -411,7 +417,11 @@ fn checked(method: &str, params: &[Value], secret: &str) -> Result<Value, RpcErr
             .collect();
         return Ok(json!(out));
     }
-    call(method, rest)
+    match params.first().and_then(Value::as_str) {
+        Some(t) if constant_eq(t.as_bytes(), want.as_bytes()) => {}
+        _ => return Err(RpcError(1, "Unauthorized".into())),
+    }
+    call(method, &params[1..])
 }
 
 fn constant_eq(a: &[u8], b: &[u8]) -> bool {
@@ -458,6 +468,84 @@ fn reply(v: Value, callback: Option<String>) -> axum::response::Response {
         .into_response()
 }
 
+/// The notification aria2 sends when a download's state turns into `word`
+/// (see [`status_word`]); None for "waiting" (aria2 sends none).
+fn notice_for(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "active" => "aria2.onDownloadStart",
+        "paused" => "aria2.onDownloadPause",
+        "complete" => "aria2.onDownloadComplete",
+        "error" => "aria2.onDownloadError",
+        "removed" => "aria2.onDownloadStop",
+        _ => return None,
+    })
+}
+
+/// The notifications owed between two looks at the rows (id → state
+/// word): a row whose state changed, or that left the list ("removed").
+/// Rows seen for the first time are announced only when active.
+fn notices(before: &std::collections::HashMap<u64, &'static str>, now: &std::collections::HashMap<u64, &'static str>) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut ids: Vec<u64> = now.keys().chain(before.keys()).copied().collect();
+    ids.sort_unstable();
+    ids.dedup();
+    for id in ids {
+        let word = match (before.get(&id), now.get(&id)) {
+            (Some(a), Some(b)) if a != b => *b,
+            (None, Some(b)) if *b == "active" => *b,
+            (Some(a), None) if *a != "complete" && *a != "error" => "removed",
+            _ => continue,
+        };
+        if let Some(method) = notice_for(word) {
+            out.push(json!({ "jsonrpc": "2.0", "method": method, "params": [{ "gid": gid(id) }] }));
+        }
+    }
+    out
+}
+
+fn states() -> std::collections::HashMap<u64, &'static str> {
+    rows().iter().map(|d| (d.id, status_word(&d.status))).collect()
+}
+
+/// One WebSocket client: each text message is a request (or a list), each
+/// answer goes back on the socket; every second the rows are looked at and
+/// changes are pushed as notifications.
+async fn websocket(mut socket: axum::extract::ws::WebSocket) {
+    use axum::extract::ws::Message;
+    let mut seen = tokio::task::spawn_blocking(states).await.unwrap_or_default();
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            msg = socket.recv() => {
+                let text = match msg {
+                    Some(Ok(Message::Text(t))) => t.to_string(),
+                    Some(Ok(Message::Binary(b))) => String::from_utf8_lossy(&b).into_owned(),
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    _ => return,
+                };
+                if text.len() > MAX_BODY {
+                    return;
+                }
+                let secret = secret();
+                let v = tokio::task::spawn_blocking(move || handle(text.as_bytes(), &secret)).await.unwrap_or(Value::Null);
+                if socket.send(Message::Text(v.to_string().into())).await.is_err() {
+                    return;
+                }
+            }
+            _ = tick.tick() => {
+                let now = tokio::task::spawn_blocking(states).await.unwrap_or_default();
+                for n in notices(&seen, &now) {
+                    if socket.send(Message::Text(n.to_string().into())).await.is_err() {
+                        return;
+                    }
+                }
+                seen = now;
+            }
+        }
+    }
+}
+
 fn router() -> axum::Router {
     use axum::routing::post;
     let posted = |body: axum::body::Bytes| async move {
@@ -465,8 +553,13 @@ fn router() -> axum::Router {
         let v = tokio::task::spawn_blocking(move || handle(&body, &secret)).await.unwrap_or(Value::Null);
         reply(v, None)
     };
-    // GET /jsonrpc?method=…&id=…&params=<base64 JSON>[&jsoncallback=…]
-    let got = |uri: axum::http::Uri| async move {
+    // GET /jsonrpc?method=…&id=…&params=<base64 JSON>[&jsoncallback=…],
+    // or a WebSocket asked for on the same address.
+    let got = |ws: Result<axum::extract::ws::WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>, uri: axum::http::Uri| async move {
+        if let Ok(ws) = ws {
+            use axum::response::IntoResponse;
+            return ws.max_message_size(MAX_BODY).on_upgrade(websocket).into_response();
+        }
         let q: std::collections::HashMap<String, String> = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()).into_owned().collect();
         let params: Value = q
             .get("params")
@@ -526,10 +619,59 @@ mod tests {
         let out = r["result"].as_array().unwrap();
         assert_eq!(out[0][0]["version"], "1.37.0");
         assert_eq!(out[1]["code"], -32601);
+        // As AriaNg sends it: no token on the multicall, one in each call;
+        // a call inside without it is refused on its own.
+        let r = handle(
+            br#"{"jsonrpc":"2.0","id":2,"method":"system.multicall","params":[[{"methodName":"aria2.getVersion","params":["token:k"]},{"methodName":"aria2.getVersion","params":[]}]]}"#,
+            "k",
+        );
+        let out = r["result"].as_array().unwrap();
+        assert_eq!(out[0][0]["version"], "1.37.0");
+        assert_eq!(out[1]["message"], "Unauthorized");
         let r = handle(br#"[{"id":1,"method":"aria2.getVersion","params":["token:k"]},{"id":2,"method":"aria2.getVersion","params":[]}]"#, "k");
         assert_eq!(r[0]["result"]["version"], "1.37.0");
         assert_eq!(r[1]["error"]["message"], "Unauthorized");
         assert_eq!(handle(b"not json", "k")["error"]["code"], -32700);
+    }
+
+    #[test]
+    fn notifications_follow_state_changes() {
+        let m = |v: &[(u64, &'static str)]| v.iter().copied().collect::<std::collections::HashMap<_, _>>();
+        let before = m(&[(1, "waiting"), (2, "active"), (3, "active"), (4, "complete"), (5, "paused")]);
+        let now = m(&[(1, "active"), (2, "complete"), (3, "active"), (4, "complete"), (6, "active"), (7, "waiting")]);
+        let got: Vec<(String, String)> = notices(&before, &now)
+            .iter()
+            .map(|n| (n["method"].as_str().unwrap().to_string(), n["params"][0]["gid"].as_str().unwrap().to_string()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("aria2.onDownloadStart".into(), gid(1)),
+                ("aria2.onDownloadComplete".into(), gid(2)),
+                ("aria2.onDownloadStop".into(), gid(5)),
+                ("aria2.onDownloadStart".into(), gid(6)),
+            ]
+        );
+    }
+
+    /// A real WebSocket client: calls answer on the socket.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn websocket_answers_calls() {
+        use futures_util::{SinkExt, StreamExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(l, router()).await });
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/jsonrpc")).await.unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(r#"{"jsonrpc":"2.0","id":"w","method":"system.listMethods"}"#.into())).await.unwrap();
+        let reply = loop {
+            if let tokio_tungstenite::tungstenite::Message::Text(t) = ws.next().await.unwrap().unwrap() {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["id"] == "w" {
+                    break v;
+                }
+            }
+        };
+        assert!(reply["result"].as_array().unwrap().iter().any(|m| m == "aria2.addUri"));
     }
 
     #[test]

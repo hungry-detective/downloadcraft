@@ -1,4 +1,91 @@
-# Download Craft 0.12.0
+# Download Craft 0.12.1
+
+## What's new
+
+- **Windows 7 and 8.1 (64-bit).** A build for older Windows:
+  `DownloadCraft-0.12.1-windows-x64-win7.zip`. It draws with OpenGL and
+  shows no desktop notifications. It has not been tried on a real Windows 7
+  PC yet, so please tell us how it works for you.
+- **Arch Linux package** (also Manjaro, EndeavourOS):
+  `sudo pacman -U ./downloadcraft-0.12.1-1-x86_64.pkg.tar.zst`. Updates
+  pick it on Arch.
+- **Android preview** (Android 8+): `DownloadCraft-0.12.1-android.apk`.
+  Early days: downloads run while the app is open, and there is no
+  yt-dlp/FFmpeg on the phone yet. A newer preview may need you to
+  uninstall the old one first.
+- **Faster than MDM** in all four speed tests (1 GB file, speed-capped
+  server, dropped connections, small file), and faster to start: speeds
+  are checked every 0.2 s in the first second and a half, so a slow
+  connection gets help sooner, and finishing a file no longer waits for
+  the disk to flush.
+- **Pick files inside a ZIP:** tick the files you want and each downloads
+  on its own, without the rest of the archive.
+- **Preview while downloading** now also plays stream (HLS) pieces and
+  yt-dlp downloads as they arrive, and the picture of adaptive videos; free
+  connections move to where the player is reading.
+- **Better freeze reports:** a freeze report now shows where the app was
+  stuck (its call stack), how long the step took, slow steps before it,
+  your drives and antivirus. The issue title names the step.
+- **More from the command line and server mode:** site rules apply to
+  `get` and `--server`; server mode checks and unpacks archives; aria2 RPC
+  works over WebSocket with live updates (AriaNg).
+- **Send to another computer** also moves stream, yt-dlp and torrent
+  downloads (with a local .torrent file).
+- Sites behind shields: up to 6 connections when yt-dlp has to do the
+  download.
+
+## Fixes
+
+- Freezes while in the tray on Windows 11 (#57, #58, #59): the app no longer
+  writes a test file beside itself every 2 seconds, and skips reading an
+  unchanged download list.
+- A progress window opened before you pressed Start in Download File Info.
+  Now it opens the moment you press Start.
+- The progress window showed "Open file / Open folder" for a moment before
+  Download complete appeared. Now it stays at 100% until Download complete
+  is up. Progress windows also open sooner.
+- "Remove + delete file to Recycle Bin" left the file when another program
+  had it open. Now it tries again for 10 seconds and tells you if it still
+  can't.
+- `get` with a YouTube page link saved the file as `download_N.bin` and
+  failed "finished without writing a file". Now it is named after the
+  video.
+- Maximized windows on Windows 11 have square corners and no border.
+
+## Install
+
+**Windows 10/11.** Run `DownloadCraft-0.12.1-windows-x64-setup.exe` (installs
+for your user, no administrator rights), or extract
+`DownloadCraft-0.12.1-windows-x64-portable.zip` and run `download_craft.exe`.
+Windows on ARM: `DownloadCraft-0.12.1-windows-arm64-setup.exe`; 32-bit
+Windows: `DownloadCraft-0.12.1-windows-x86-setup.exe`. Windows 7/8.1
+(64-bit): extract `DownloadCraft-0.12.1-windows-x64-win7.zip`. Already
+installed: About → Check again.
+
+**macOS 12+.** Unzip `DownloadCraft-0.12.1-macos-Universal.zip` and move
+`Download Craft.app` into Applications. This build is not notarized: right-click
+→ Open the first time.
+
+**Linux (glibc 2.28+).** x86-64: `downloadcraft_0.12.1_amd64.deb` (Ubuntu,
+Debian, Mint), `downloadcraft-0.12.1-1.x86_64.rpm` (Fedora, openSUSE),
+`downloadcraft-0.12.1-1-x86_64.pkg.tar.zst` (Arch) or
+`DownloadCraft-0.12.1-x86_64.AppImage`. ARM64:
+`downloadcraft_0.12.1_arm64.deb`, `downloadcraft-arm64-0.12.1-1.aarch64.rpm`
+or `DownloadCraft-arm64-0.12.1.AppImage`.
+
+**Android 8+ (preview).** Open `DownloadCraft-0.12.1-android.apk` on your
+phone and allow installing it.
+
+**Browser extensions.** Firefox: install
+[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
+or load `DownloadCraft-Firefox-0.11.49.xpi` from
+`about:debugging#/runtime/this-firefox`. Edge: install
+[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
+Chrome and Brave: extract `DownloadCraft-Chrome-0.11.49.zip` and load the
+extracted folder in `chrome://extensions`. With the app running, the
+extension updates itself.
+
+# Earlier: Download Craft 0.12.0
 
 ## What's new
 
@@ -55,33 +142,6 @@
 
 - A site that answers "412" now gets the browser-like retry at once,
   instead of five slow retries first.
-
-## Install
-
-**Windows 10/11.** Run `DownloadCraft-0.12.0-windows-x64-setup.exe` (installs
-for your user, no administrator rights), or extract
-`DownloadCraft-0.12.0-windows-x64-portable.zip` and run `download_craft.exe`.
-Windows on ARM: `DownloadCraft-0.12.0-windows-arm64-setup.exe`; 32-bit
-Windows: `DownloadCraft-0.12.0-windows-x86-setup.exe`. Already installed:
-About → Check again.
-
-**macOS 12+.** Unzip `DownloadCraft-0.12.0-macos-Universal.zip` and move
-`Download Craft.app` into Applications. This build is not notarized: right-click
-→ Open the first time.
-
-**Linux (glibc 2.28+).** x86-64: `downloadcraft_0.12.0_amd64.deb`,
-`downloadcraft-0.12.0-1.x86_64.rpm` or `DownloadCraft-0.12.0-x86_64.AppImage`.
-ARM64: `downloadcraft_0.12.0_arm64.deb`, `downloadcraft-arm64-0.12.0-1.aarch64.rpm`
-or `DownloadCraft-arm64-0.12.0.AppImage`.
-
-**Browser extensions.** Firefox: install
-[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
-or load `DownloadCraft-Firefox-0.11.49.xpi` from
-`about:debugging#/runtime/this-firefox`. Edge: install
-[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
-Chrome and Brave: extract `DownloadCraft-Chrome-0.11.49.zip` and load the
-extracted folder in `chrome://extensions`. With the app running, the
-extension updates itself.
 
 # Earlier: Download Craft 0.11.30
 

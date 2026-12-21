@@ -182,8 +182,15 @@ fn compose(kind: &str, message: &str, at: &str, extra_head: &str, extra: &str) -
 }
 
 /// What the window is doing, set as it goes, so a freeze's report can say
-/// which part of a frame it was stuck in.
-static STEP: std::sync::Mutex<&'static str> = std::sync::Mutex::new("starting");
+/// which part of a frame it was stuck in, and since when.
+static STEP: std::sync::Mutex<(&'static str, Option<std::time::Instant>)> = std::sync::Mutex::new(("starting", None));
+
+/// Steps that took long (at least [`SLOW_STEP`]) before a freeze: (step,
+/// how long, when it ended). The newest last; at most [`SLOW_KEPT`].
+static SLOW: std::sync::Mutex<std::collections::VecDeque<(&'static str, Duration, std::time::SystemTime)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+const SLOW_STEP: Duration = Duration::from_millis(250);
+const SLOW_KEPT: usize = 12;
 
 /// How many downloads run (for a freeze's report).
 pub static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -199,10 +206,42 @@ pub fn window_state(what: &'static str) {
 }
 
 /// Name the part of the window's work that runs next (cheap: one lock).
+/// The step it ends is remembered when it took long, for a later freeze's
+/// report ("slow steps before it").
 pub fn step(what: &'static str) {
-    if let Ok(mut s) = STEP.lock() {
-        *s = what;
+    let now = std::time::Instant::now();
+    let ended = match STEP.lock() {
+        Ok(mut s) => {
+            let old = *s;
+            *s = (what, Some(now));
+            old
+        }
+        Err(_) => return,
+    };
+    // Waiting for the next message is not work, however long it lasts.
+    if let (name, Some(since)) = ended {
+        let took = now - since;
+        if took >= SLOW_STEP && name != "waiting for Windows messages" && name != what {
+            if let Ok(mut slow) = SLOW.lock() {
+                slow.push_back((name, took, std::time::SystemTime::now()));
+                while slow.len() > SLOW_KEPT {
+                    slow.pop_front();
+                }
+            }
+        }
     }
+}
+
+/// The steps that took long, for a report: "12:01:05  saving progress: 3.2 s".
+fn slow_steps() -> String {
+    let Ok(slow) = SLOW.lock() else { return String::new() };
+    slow.iter()
+        .map(|(name, took, at)| {
+            let at = chrono::DateTime::<chrono::Local>::from(*at).format("%H:%M:%S");
+            format!("{at}  {name}: {:.1} s", took.as_secs_f32())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A window that has not answered Windows for this long is a freeze
@@ -224,9 +263,11 @@ pub fn watch_for_freezes() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible};
     static HUNG: AtomicBool = AtomicBool::new(false);
     static FOUND: AtomicBool = AtomicBool::new(false);
+    /// The frozen window's thread (for the call-stack snapshot).
+    static HUNG_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     unsafe extern "system" fn each(hwnd: HWND, _: LPARAM) -> i32 {
         let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, &mut pid);
+        let tid = GetWindowThreadProcessId(hwnd, &mut pid);
         // Only the app's visible windows: hidden helper windows (the
         // graphics device's, the input method's) never handle messages and
         // always look "not responding". A window parked in the tray stays
@@ -237,6 +278,7 @@ pub fn watch_for_freezes() {
         FOUND.store(true, Ordering::Relaxed);
         if IsHungAppWindow(hwnd) != 0 {
             HUNG.store(true, Ordering::Relaxed);
+            HUNG_THREAD.store(tid, Ordering::Relaxed);
             return 0;
         }
         1
@@ -264,7 +306,7 @@ pub fn watch_for_freezes() {
                 // Windows says so after 5 s of silence.
                 let since = *hung_since.get_or_insert_with(|| std::time::Instant::now() - Duration::from_secs(5));
                 if reported.is_none() && since.elapsed() >= FREEZE_AFTER {
-                    reported = record_freeze(since.elapsed());
+                    reported = record_freeze(since.elapsed(), HUNG_THREAD.load(Ordering::Relaxed));
                 }
             } else if let Some(since) = hung_since.take() {
                 if let Some(path) = reported.take() {
@@ -284,12 +326,46 @@ pub fn watch_for_freezes() {
 #[cfg(not(windows))]
 pub fn watch_for_freezes() {}
 
-/// Write a freeze's report (pending, like a crash's).
+/// Write a freeze's report (pending, like a crash's): where the frozen
+/// thread is stuck (its call stack, three snapshots half a second apart),
+/// the step it is in and for how long, the steps that were slow before,
+/// and the PC's facts that make windows stall.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn record_freeze(for_how_long: Duration) -> Option<PathBuf> {
+fn record_freeze(for_how_long: Duration, thread: u32) -> Option<PathBuf> {
     let dir = reports_dir()?;
     let _ = std::fs::create_dir_all(&dir);
-    let step = STEP.lock().map(|s| *s).unwrap_or("unknown");
+    let (step, step_since) = STEP.lock().map(|s| *s).unwrap_or(("unknown", None));
+    // Three snapshots: the same innermost frame in all of them is where it
+    // is stuck; different ones mean it is busy (a loop), not waiting.
+    let mut shots: Vec<Vec<String>> = Vec::new();
+    for i in 0..3 {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let frames = crate::hang::describe(&crate::hang::stack_of_thread(thread));
+        if !frames.is_empty() {
+            shots.push(frames);
+        }
+    }
+    let stuck_at = shots.first().map(|f| crate::hang::headline(f)).unwrap_or_default();
+    let steady = shots.len() > 1 && shots.iter().all(|f| f.first() == shots[0].first());
+    let stack = match shots.first() {
+        None => "(not available on this computer)".to_string(),
+        Some(frames) => {
+            let mut text = frames.iter().take(32).map(|f| format!("  {f}")).collect::<Vec<_>>().join("\n");
+            if shots.len() > 1 {
+                text.push_str(if steady {
+                    "\n  (the same in 3 snapshots: waiting there)"
+                } else {
+                    "\n  (changing between snapshots: busy, not waiting)"
+                });
+            }
+            text
+        }
+    };
+    let in_step = step_since.map(|t| format!(" for {:.1} s", t.elapsed().as_secs_f32())).unwrap_or_default();
+    let slow = slow_steps();
+    let facts = crate::hang::pc_facts();
     let window = WINDOW_STATE.lock().map(|s| *s).unwrap_or("unknown");
     // Stuck drawing or handing the frame to an OpenGL driver (issues #33,
     // #35-37: idle, OpenGL, often while the window sat in the tray, parked
@@ -311,9 +387,17 @@ The next start draws with Direct3D instead of OpenGL."
     let report = compose(
         "freeze",
         &format!("The window stopped responding for more than {} s", for_how_long.as_secs()),
-        &format!("main window ({window}), while {step}"),
+        &format!("main window ({window}), while {step}{in_step}"),
         "What was running",
-        &format!("{} download(s){switched}", RUNNING.load(std::sync::atomic::Ordering::Relaxed)),
+        &format!(
+            "{} download(s){switched}\n\n\
+             Stuck in: {stuck_at}\n\
+             Call stack of the frozen window (innermost first):\n{stack}\n\n\
+             Slow steps before it:\n{slow}\n\n\
+             This computer:\n{facts}",
+            RUNNING.load(std::sync::atomic::Ordering::Relaxed),
+            slow = if slow.is_empty() { "(none)".to_string() } else { slow },
+        ),
     );
     let name = format!("freeze-{}.txt", chrono::Local::now().format("%Y%m%d-%H%M%S"));
     let path = dir.join(&name);
@@ -402,7 +486,24 @@ pub(crate) fn issue_url(report: &str) -> String {
         "reader" => "Reader",
         _ => "Crash",
     };
-    let title = format!("{what} in {}: {}", crate::model::APP_VERSION, if short.is_empty() { "unexpected error".into() } else { short });
+    // A freeze is named by where it was stuck, so the same cause from
+    // different people groups together: "Freeze in 0.12.1: saving progress
+    // (ntdll.dll!NtCreateFile)".
+    let stuck = field("Stuck in");
+    let step = field("Where")
+        .split_once(", while ")
+        .map(|(_, s)| s.rsplit_once(" for ").map_or(s, |(a, _)| a).to_string())
+        .unwrap_or_default();
+    let title = if what == "Freeze" && !step.is_empty() {
+        let at = stuck.split('+').next().unwrap_or("").to_string();
+        if at.is_empty() {
+            format!("Freeze in {}: {step}", crate::model::APP_VERSION)
+        } else {
+            format!("Freeze in {}: {step} ({at})", crate::model::APP_VERSION)
+        }
+    } else {
+        format!("{what} in {}: {}", crate::model::APP_VERSION, if short.is_empty() { "unexpected error".into() } else { short })
+    };
     let mut details = report.to_string();
     // GitHub refuses very long new-issue links.
     if details.chars().count() > 5200 {
@@ -712,5 +813,32 @@ mod tests {
         assert!(url.starts_with("https://github.com/hungry-detective/downloadcraft/issues/new?title=Crash%20in%20"));
         assert!(url.contains("char%20boundary"));
         assert!(url.contains("labels=crash"));
+    }
+
+    /// A freeze's title names its step and the call it was stuck in, so the
+    /// same cause from different people groups together.
+    #[test]
+    fn a_freezes_title_names_where_it_was_stuck() {
+        let report = "Download Craft 0.12.1\nKind: freeze\nError: The window stopped responding for more than 15 s\n\
+                      Where: main window (in the tray), while saving progress for 18.2 s\n\
+                      Stuck in: ntdll.dll!NtCreateFile+0x14\n";
+        let url = issue_url(report);
+        let title = url.split("title=").nth(1).unwrap().split('&').next().unwrap();
+        assert!(title.contains("Freeze%20in%20"), "{title}");
+        assert!(title.contains("saving%20progress%20%28ntdll.dll%21NtCreateFile%29"), "{title}");
+        assert!(!title.contains("18.2"), "{title}");
+    }
+
+    /// Slow steps are remembered for the report; waiting for messages is not.
+    #[test]
+    fn slow_steps_are_remembered() {
+        step("a slow test step");
+        std::thread::sleep(Duration::from_millis(300));
+        step("waiting for Windows messages");
+        std::thread::sleep(Duration::from_millis(300));
+        step("a quick test step");
+        let slow = slow_steps();
+        assert!(slow.contains("a slow test step: 0.3 s"), "{slow}");
+        assert!(!slow.contains("waiting for Windows messages"), "{slow}");
     }
 }

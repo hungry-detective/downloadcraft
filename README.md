@@ -17,17 +17,21 @@ yt-dlp, and an extension that works with the app — or on its own.
 
 <br>
 
-[![Download for Windows](https://img.shields.io/badge/Download-Windows-0078D4?style=for-the-badge&logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHZpZXdCb3g9JzAgMCAyNCAyNCc+PHBhdGggZmlsbD0nd2hpdGUnIGQ9J00yIDQuMmw4LjUtMS4ydjguNEgyek0xMS42IDIuOUwyMiAxLjV2OS45SDExLjZ6TTIgMTIuNmg4LjVWMjFMMiAxOS44ek0xMS42IDEyLjZIMjJ2OS45bC0xMC40LTEuNHonLz48L3N2Zz4=)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.0/DownloadCraft-0.12.0-windows-x64-setup.exe)
+[![Download for Windows](https://img.shields.io/badge/Download-Windows-0078D4?style=for-the-badge&logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHZpZXdCb3g9JzAgMCAyNCAyNCc+PHBhdGggZmlsbD0nd2hpdGUnIGQ9J00yIDQuMmw4LjUtMS4ydjguNEgyek0xMS42IDIuOUwyMiAxLjV2OS45SDExLjZ6TTIgMTIuNmg4LjVWMjFMMiAxOS44ek0xMS42IDEyLjZIMjJ2OS45bC0xMC40LTEuNHonLz48L3N2Zz4=)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.1/DownloadCraft-0.12.1-windows-x64-setup.exe)
 &nbsp;
-[![Download for macOS](https://img.shields.io/badge/Download-macOS-111111?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.0/DownloadCraft-0.12.0-macos-Universal.zip)
+[![Download for macOS](https://img.shields.io/badge/Download-macOS-111111?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.1/DownloadCraft-0.12.1-macos-Universal.zip)
 &nbsp;
-[![Download for Linux](https://img.shields.io/badge/Download-Linux-E95420?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/tag/v0.12.0)
+[![Download for Linux](https://img.shields.io/badge/Download-Linux-E95420?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/tag/v0.12.1)
 
-[![Chrome / Edge extension](https://img.shields.io/badge/Extension-Chrome%20%2F%20Edge-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.0/DownloadCraft-Chrome-0.11.49.zip)
+[![Chrome / Edge extension](https://img.shields.io/badge/Extension-Chrome%20%2F%20Edge-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.1/DownloadCraft-Chrome-0.11.49.zip)
 &nbsp;
-[![Firefox extension](https://img.shields.io/badge/Extension-Firefox-FF7139?style=for-the-badge&logo=firefoxbrowser&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.0/DownloadCraft-Firefox-0.11.49.xpi)
+[![Firefox extension](https://img.shields.io/badge/Extension-Firefox-FF7139?style=for-the-badge&logo=firefoxbrowser&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.1/DownloadCraft-Firefox-0.11.49.xpi)
 
-<sub>Windows 10/11 · macOS 12+ (Apple Silicon & Intel) · Linux x86-64 (DEB, RPM, AppImage) · <a href="https://github.com/hungry-detective/downloadcraft/releases">all releases</a></sub>
+<br>
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/platforms-dark.svg"><img src="docs/images/platforms-light.svg" alt="Runs on Windows 7, Windows 10, Windows 11, macOS, Ubuntu, Debian, Fedora, Linux Mint, Arch, openSUSE and Android" width="100%"></picture>
+
+<sub><a href="https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.1/DownloadCraft-0.12.1-windows-x64-win7.zip">Windows 7</a> · <a href="https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.1/DownloadCraft-0.12.1-windows-x64-setup.exe">Windows 10/11</a> · <a href="https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.1/DownloadCraft-0.12.1-macos-Universal.zip">macOS</a> · <a href="https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.1/downloadcraft_0.12.1_amd64.deb">Ubuntu / Debian / Mint</a> · <a href="https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.1/downloadcraft-0.12.1-1.x86_64.rpm">Fedora / openSUSE</a> · <a href="https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.1/downloadcraft-0.12.1-1-x86_64.pkg.tar.zst">Arch</a> · <a href="https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.1/DownloadCraft-0.12.1-android.apk">Android (preview)</a> · <a href="#-install">all files</a></sub>
 
 <br><br>
 
@@ -42,6 +46,10 @@ yt-dlp, and an extension that works with the app — or on its own.
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/race-dark.svg"><img src="docs/images/race-light.svg" alt="Speed against IDM 6.43: 2.2 times faster on a 1 GB file, 3.2 times with connections cut, 1.2 times on a capped server, 14.8 times on a 1 MB file" width="100%"></picture><br>
 <sub>Same PC and local test server, 8 connections each. <a href="#speed-measured">How we measured</a></sub></p>
 
+**Faster than MDM too.** Against MDM 0.5.2, the other free download manager written in Rust,
+Download Craft wins all 4 tests: 3.2× faster when connections drop, 2.2× faster on small files,
+and ahead on big and speed-capped files. <a href="#faster-than-mdm">See the numbers</a>
+
 |  | Download Craft | IDM 6.43 |
 |---|---|---|
 | Price | **Free forever** (MIT licence) | Paid licence after a trial |
@@ -50,7 +58,7 @@ yt-dlp, and an extension that works with the app — or on its own.
 | HLS / DASH streams, live recording | **Yes**, with size and time left | Through its browser extension |
 | Browser extension works without the app | **Yes** | No |
 | Languages | **10**, switched live | Many |
-| Windows, macOS and Linux | **All three** | Windows only |
+| Systems | **Windows 7 to 11, macOS, Linux (Ubuntu, Debian, Fedora, Mint, Arch, openSUSE), Android preview** | Windows only |
 | Source code | **Open** | Closed |
 
 ---
@@ -61,30 +69,28 @@ https://github.com/user-attachments/assets/acd6afd0-926c-4e11-a718-3edf42c4f7c6
 
 ---
 
-## ✨ What's new in 0.12.0
+## ✨ What's new in 0.12.1
 
-- **New look: Pelican.** A clean, modern layout (Theme → Pelican) with a
-  side list of types and queues, a details pane and the address box under
-  the list.
-- **Play while downloading:** "Preview" plays a video or song while it is
-  still coming in, and an optional preview pane shows a picture of it.
-- **Folders in one go:** FTP folders, web-server folder listings, Google
-  Drive shared folders and GitHub releases open in the Grabber with their
-  sub-folders kept.
-- **Video extras:** save as MKV, "most compatible" (H.264 + AAC), split
-  into chapters, subtitles only, choose the sound's language.
-- **More control:** site rules (agent, headers, connections, proxy, folder
-  per site), change a running download's connections, a show/hide key
-  (Ctrl+Alt+D), new columns, statistics, back up and move your settings
-  and list, delete to the Recycle Bin, quiet while you game or present.
-- **Torrents:** trackers, peers, share limits, find a file, leave out
-  files by name, a watched folder, Save .torrent as.
-- **Connect more:** aria2 RPC (AriaNg and aria2 add-ons), TorBox and
-  Mega-Debrid, torrents through debrid, send an unfinished download to
-  another computer, sites behind Cloudflare with your browser's cookies.
-- **New builds:** Windows on ARM, 32-bit Windows and Linux ARM64.
+- **Runs on more systems:** Windows 7 and 8.1 (64-bit, new, please tell us
+  how it works), an Arch Linux package, and a first Android preview.
+- **Faster than MDM** in all four speed tests, and quicker to start: a
+  slow connection is helped in the first second, small files finish
+  sooner.
+- **Fewer freezes in the tray** on Windows 11 (#57-#59), and freeze reports
+  now show exactly where the app was stuck.
+- **Pick files inside a ZIP** and download only those.
+- **Preview** plays stream pieces and yt-dlp downloads while they arrive,
+  and moves free connections to where you are watching.
+- **Progress windows** open only after you press Start, open sooner, and
+  hand over to Download complete without flashing "Open file" first.
+- **Remove + delete file** waits and tries again when another program has
+  the file open, and tells you if it still can't.
+- Maximized windows have square corners on Windows 11; aria2 RPC over
+  WebSocket (AriaNg live updates); site rules also for `get` and server
+  mode; "Send to another computer" also moves streams, yt-dlp and torrent
+  downloads.
 
-Full notes: [Release 0.12.0](https://github.com/hungry-detective/downloadcraft/releases/tag/v0.12.0).
+Full notes: [Release 0.12.1](https://github.com/hungry-detective/downloadcraft/releases/tag/v0.12.1).
 
 ---
 
@@ -234,6 +240,23 @@ A local server shows what each program does, not your internet speed. On a real 
 gain depends on the server. The test scripts and these results are in [`tools/bench`](tools/bench),
 so you can run it yourself.
 
+<a id="faster-than-mdm"></a>
+
+### Against MDM
+
+MDM (Mister Download Manager) 0.5.2 is free and written in Rust like Download Craft. Same PC,
+same test server, same files, 8 connections each, both started from their command line. Each test
+ran five times; the table shows the middle run.
+
+| Test | Download Craft | MDM 0.5.2 | |
+|---|---|---|---|
+| 1 GB file | **2.99 s** | 3.09 s | **3% faster** |
+| 300 MB, each connection capped at 4 MB/s | **9.45 s** | 9.52 s | **faster** (the best possible is 9.375 s) |
+| 300 MB, connections cut every 20 MB | **0.32 s** | 1.01 s | **3.2× faster** |
+| 1 MB file | **26 ms** | 56 ms | **2.2× faster** |
+
+Every run and how it was measured: [`tools/bench/BENCHMARK-MDM.md`](tools/bench/BENCHMARK-MDM.md).
+
 ## 🛠️ Built our own way
 
 Download Craft is not a copy of Internet Download Manager and was not reverse-engineered from it.
@@ -246,13 +269,17 @@ way, in Rust. It contains no IDM code.
 
 | Platform | Download | How |
 |---|---|---|
-| **Windows 10/11** | `DownloadCraft-0.12.0-windows-x64-setup.exe` or `DownloadCraft-0.12.0-windows-x64-portable.zip` | Run the installer (no administrator rights), or extract the zip and run `download_craft.exe`. |
-| **macOS 12+** | `DownloadCraft-0.12.0-macos-Universal.zip` | Move *Download Craft.app* to Applications (development build, not notarized — right-click → Open the first time). |
-| **Ubuntu / Debian / Mint** | `downloadcraft_0.12.0_amd64.deb` | `sudo apt install ./downloadcraft_0.12.0_amd64.deb` |
-| **Fedora** | `downloadcraft-0.12.0-1.x86_64.rpm` | `sudo dnf install ./downloadcraft-0.12.0-1.x86_64.rpm` |
-| **Other Linux** | `DownloadCraft-0.12.0-x86_64.AppImage` | Make it executable and open it. |
-| **Windows on ARM / 32-bit** | `DownloadCraft-0.12.0-windows-arm64-setup.exe` / `DownloadCraft-0.12.0-windows-x86-setup.exe` (or the `-windows-arm64.zip` / `-windows-x86.zip`) | Same as Windows 10/11. |
-| **Linux ARM64** | `downloadcraft_0.12.0_arm64.deb`, `downloadcraft-arm64-0.12.0-1.aarch64.rpm` or `DownloadCraft-arm64-0.12.0.AppImage` | Same as the x86-64 files. |
+| **Windows 10/11** | `DownloadCraft-0.12.1-windows-x64-setup.exe` or `DownloadCraft-0.12.1-windows-x64-portable.zip` | Run the installer (no administrator rights), or extract the zip and run `download_craft.exe`. |
+| **macOS 12+** | `DownloadCraft-0.12.1-macos-Universal.zip` | Move *Download Craft.app* to Applications (development build, not notarized — right-click → Open the first time). |
+| **Ubuntu / Debian / Mint** | `downloadcraft_0.12.1_amd64.deb` | `sudo apt install ./downloadcraft_0.12.1_amd64.deb` |
+| **Fedora** | `downloadcraft-0.12.1-1.x86_64.rpm` | `sudo dnf install ./downloadcraft-0.12.1-1.x86_64.rpm` |
+| **Other Linux** | `DownloadCraft-0.12.1-x86_64.AppImage` | Make it executable and open it. |
+| **Windows on ARM / 32-bit** | `DownloadCraft-0.12.1-windows-arm64-setup.exe` / `DownloadCraft-0.12.1-windows-x86-setup.exe` (or the `-windows-arm64.zip` / `-windows-x86.zip`) | Same as Windows 10/11. |
+| **Linux ARM64** | `downloadcraft_0.12.1_arm64.deb`, `downloadcraft-arm64-0.12.1-1.aarch64.rpm` or `DownloadCraft-arm64-0.12.1.AppImage` | Same as the x86-64 files. |
+| **Arch / Manjaro / EndeavourOS** | `downloadcraft-0.12.1-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./downloadcraft-0.12.1-1-x86_64.pkg.tar.zst` |
+| **openSUSE** | `downloadcraft-0.12.1-1.x86_64.rpm` | `sudo zypper install ./downloadcraft-0.12.1-1.x86_64.rpm` (or use the AppImage). |
+| **Windows 7 SP1 / 8.1 (64-bit)** | `DownloadCraft-0.12.1-windows-x64-win7.zip` | Extract and run `download_craft.exe`. Draws with OpenGL, no desktop notifications. New: please tell us how it works for you. |
+| **Android 8+ (preview)** | `DownloadCraft-0.12.1-android.apk` | Open the file on your phone and allow installing it. Early preview: downloads run while the app is open. |
 
 **Browser extension**
 1. **Chrome / Edge / Brave:** extract `DownloadCraft-Chrome-0.11.49.zip`, open `chrome://extensions`, turn on

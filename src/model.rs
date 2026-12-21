@@ -2580,7 +2580,7 @@ pub fn pick_os_asset_for(v: &serde_json::Value, os: &str, linux_kind: &str, arch
     let names: Vec<(String, &str)> = assets
         .iter()
         .filter_map(|a| Some((a.get("name")?.as_str()?.to_ascii_lowercase(), a.get("browser_download_url")?.as_str()?)))
-        .filter(|(n, _)| fits(n))
+        .filter(|(n, _)| fits(n) && !n.contains("symbols"))
         .collect();
     let find = |f: &dyn Fn(&str) -> bool| names.iter().find(|(n, _)| f(n)).map(|(_, u)| u.to_string());
     match os {
@@ -2589,9 +2589,11 @@ pub fn pick_os_asset_for(v: &serde_json::Value, os: &str, linux_kind: &str, arch
             let appimage = |n: &str| n.ends_with(".appimage");
             let deb = |n: &str| n.ends_with(".deb");
             let rpm = |n: &str| n.ends_with(".rpm");
+            let pacman = |n: &str| n.ends_with(".pkg.tar.zst");
             let first: &dyn Fn(&str) -> bool = match linux_kind {
                 "deb" => &deb,
                 "rpm" => &rpm,
+                "pacman" => &pacman,
                 _ => &appimage,
             };
             find(first).or_else(|| find(&appimage)).or_else(|| find(&deb)).or_else(|| find(&rpm))
@@ -2617,6 +2619,9 @@ pub fn pick_windows_asset_for(v: &serde_json::Value, arch: &str) -> Option<Strin
     own
 }
 
+/// This copy is the Windows 7 build (Rust's `x86_64-win7-windows-msvc`).
+const WIN7_BUILD: bool = cfg!(target_vendor = "win7");
+
 fn pick_windows_cpu(v: &serde_json::Value, want: &str) -> Option<String> {
     let assets = v.get("assets")?.as_array()?;
     let names: Vec<(&str, &str)> = assets
@@ -2626,6 +2631,11 @@ fn pick_windows_cpu(v: &serde_json::Value, want: &str) -> Option<String> {
             let url = a.get("browser_download_url")?.as_str()?;
             Some((name, url))
         })
+        // Debugging symbols for freeze reports are never an update.
+        .filter(|(n, _)| !n.to_ascii_lowercase().contains("symbols"))
+        // The Windows 7 build updates only to the Windows 7 build, and the
+        // others never to it (each runs only where it was made for).
+        .filter(|(n, _)| n.to_ascii_lowercase().contains("win7") == WIN7_BUILD)
         .filter(|(n, _)| {
             let cpu = asset_cpu(n);
             cpu == want || (cpu.is_empty() && want == "x64")
@@ -3317,7 +3327,9 @@ mod tests {
             {"name": "DownloadCraft-arm64-0.12.0.AppImage", "browser_download_url": "https://h/aarm.AppImage"},
             {"name": "downloadcraft-arm64-0.12.0-1.aarch64.rpm", "browser_download_url": "https://h/rarm.rpm"},
             {"name": "downloadcraft_0.12.0_amd64.deb", "browser_download_url": "https://h/d64.deb"},
-            {"name": "downloadcraft_0.12.0_arm64.deb", "browser_download_url": "https://h/darm.deb"}
+            {"name": "downloadcraft_0.12.0_arm64.deb", "browser_download_url": "https://h/darm.deb"},
+            {"name": "DownloadCraft-0.12.0-windows-x64-win7.zip", "browser_download_url": "https://h/w7.zip"},
+            {"name": "downloadcraft-0.12.0-1-x86_64.pkg.tar.zst", "browser_download_url": "https://h/arch.pkg.tar.zst"}
         ]});
         let w = |arch| pick_os_asset_for(&v, "windows", "", arch);
         assert_eq!(w("x86_64").as_deref(), Some("https://h/w64.zip"));
@@ -3329,6 +3341,9 @@ mod tests {
         assert_eq!(l("deb", "aarch64").as_deref(), Some("https://h/darm.deb"));
         assert_eq!(l("rpm", "x86_64").as_deref(), Some("https://h/r64.rpm"));
         assert_eq!(l("rpm", "aarch64").as_deref(), Some("https://h/rarm.rpm"));
+        // Arch gets its own package; the Windows 7 zip is never an update
+        // for the other Windows builds (checked above: x86_64 = w64.zip).
+        assert_eq!(l("pacman", "x86_64").as_deref(), Some("https://h/arch.pkg.tar.zst"));
         assert_eq!(pick_os_asset_for(&v, "macos", "", "aarch64").as_deref(), Some("https://h/m.zip"));
         // A release without ARM files: Windows on ARM runs the x64 build,
         // 32-bit Windows and ARM Linux get nothing.

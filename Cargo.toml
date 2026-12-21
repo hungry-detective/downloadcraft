@@ -1,6 +1,6 @@
 [package]
 name = "download_craft"
-version = "0.12.0"
+version = "0.12.1"
 edition = "2021"
 description = "Download Craft — a lightweight, offline-first download manager (egui GUI + CLI)"
 license = "MIT"
@@ -42,7 +42,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 # Torrents and magnet links (Apache-2.0); rustls like the rest of the app.
 librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
 # Remote control: the phone page's small web server.
-axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json"] }
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json", "ws"] }
 rand = "0.9"
 # HTTPS for the remote control page: its own certificate.
 rcgen = "0.13"
@@ -98,7 +98,7 @@ tray-icon = "0.20"
 # The fallback renderer for PCs whose OpenGL driver cannot open the window
 # (old Intel GPUs on Windows 11): Direct3D 12, or Windows' WARP rasterizer.
 eframe = { version = "0.32", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "wgpu"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_Debug", "Win32_Security_Cryptography", "Win32_Networking_WinHttp", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Registry", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_SystemInformation", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_System_Power"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_Debug", "Win32_Security_Cryptography", "Win32_Networking_WinHttp", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Registry", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_SystemInformation", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Kernel"] }
 
 [target.'cfg(unix)'.dependencies]
 shlex = "2"
@@ -110,3 +110,4 @@ cc = "1"
 [dev-dependencies]
 sevenz-rust2 = { version = "0.24", default-features = false, features = ["compress", "util"] }
 rcgen = "0.13"
+tokio-tungstenite = "0.28"

@@ -914,6 +914,8 @@ pub(crate) async fn run_dce(
             let mut last_bytes = shared.downloaded.load(Ordering::SeqCst);
             loop {
                 sync_engine_progress(&progress, &control, &shared, total);
+                // Preview while downloading: fill where the player reads.
+                control.play_from(player_at(&key));
                 if done.load(Ordering::SeqCst) {
                     break;
                 }

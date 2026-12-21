@@ -189,6 +189,7 @@ fn tick(rt: &tokio::runtime::Runtime, tasks: &mut HashMap<u64, Task>, max: usize
     }
     // Progress of the running ones; the finished ones end.
     let mut ended: Vec<u64> = Vec::new();
+    let mut finished_archives: Vec<std::path::PathBuf> = Vec::new();
     for (id, t) in tasks.iter_mut() {
         let Some(d) = items.iter_mut().find(|d| d.id == *id) else {
             t.shared.cancelled.store(true, Ordering::SeqCst);
@@ -223,6 +224,7 @@ fn tick(rt: &tokio::runtime::Runtime, tasks: &mut HashMap<u64, Task>, max: usize
                     None if landed > 0 => {
                         d.downloaded_bytes = landed;
                         d.total_bytes = Some(landed);
+                        finished_archives.push(d.dest_path());
                         Status::Completed
                     }
                     None => Status::Failed("nothing arrived".into()),
@@ -233,6 +235,9 @@ fn tick(rt: &tokio::runtime::Runtime, tasks: &mut HashMap<u64, Task>, max: usize
     }
     for id in ended {
         tasks.remove(&id);
+    }
+    for path in finished_archives {
+        after_archive(&path, &mut items);
     }
     // Start what is queued, oldest first, up to the limit.
     let free = max.saturating_sub(tasks.len());
@@ -246,7 +251,7 @@ fn tick(rt: &tokio::runtime::Runtime, tasks: &mut HashMap<u64, Task>, max: usize
         let shared = Arc::new(SharedState::new());
         let mut opts = crate::cli::opts_for(&item, 0);
         opts.allow_rename = crate::model::is_fallback_filename(&item.filename) || !item.filename.contains('.');
-        let (url, dest, conns, s2) = (item.url.clone(), item.dest_path(), item.connections, shared.clone());
+        let (url, dest, conns, s2) = (item.url.clone(), item.dest_path(), crate::cli::rule_connections(&item.url, item.connections), shared.clone());
         if let Some(dir) = dest.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -264,6 +269,107 @@ fn tick(rt: &tokio::runtime::Runtime, tasks: &mut HashMap<u64, Task>, max: usize
         tasks.insert(item.id, Task { shared, handle, last: (item.downloaded_bytes, std::time::Instant::now()) });
     }
     if serde_json::to_string(&items).unwrap_or_default() != before {
+        let _ = crate::cli::save_queue(&items);
+    }
+}
+
+/// A finished archive, as the window does it (Settings → Archives, read
+/// from ui.json): tested when "Test archives when they finish" is on (the
+/// default), unpacked when "Unpack archives" is on for its kind. A
+/// multi-part archive waits for its last part. A damaged one turns its rows
+/// Failed ("download it again"). Runs on a thread of its own; its result
+/// goes to the console (`docker logs`).
+fn after_archive(path: &std::path::Path, items: &mut [DownloadItem]) {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let Some(vol) = crate::archive::volume_of(&name) else { return };
+    let ui = |k: &str| crate::model::ui_pref_bool(k, false);
+    let test = crate::model::ui_pref_bool("test_archives", true);
+    let wanted = crate::model::ui_pref_str("extract_types", "zip rar 7z tar")
+        .split_whitespace()
+        .any(|k| k.eq_ignore_ascii_case(vol.kind.key()));
+    let unpack = ui("extract_auto") && wanted;
+    if !test && !unpack {
+        return;
+    }
+    let folder = path.parent().map(std::path::Path::to_path_buf);
+    if let Some(set) = &vol.set {
+        let waiting = items.iter().any(|d| {
+            crate::archive::in_set(&d.filename, set) && !matches!(d.status, Status::Completed) && d.dest_path().parent() == folder.as_deref()
+        });
+        if waiting {
+            return;
+        }
+    }
+    let first = path.with_file_name(&vol.first);
+    if !first.is_file() {
+        return;
+    }
+    let dest = crate::archive::destination(&first, crate::model::ui_pref_bool("extract_into_folder", true));
+    let delete = ui("extract_delete");
+    let (shown, set) = (vol.first.clone(), vol.set.clone());
+    let finished = path.to_path_buf();
+    std::thread::spawn(move || {
+        let passwords = crate::app::archive_passwords();
+        if test {
+            match crate::archive::test_with(&first, &passwords) {
+                Ok((out, used)) => {
+                    crate::app::remember_archive_password(&passwords, used);
+                    println!("archive OK: {shown} ({} file(s), {})", out.files, crate::model::format_bytes(out.bytes));
+                }
+                Err(crate::archive::Error::Password) => {
+                    println!("archive {shown} is password-protected; not tested");
+                    return;
+                }
+                Err(crate::archive::Error::Limit(why)) => println!("archive {shown} not tested: {why}"),
+                Err(e) => {
+                    let why = match e {
+                        crate::archive::Error::Broken(s) | crate::archive::Error::Io(s) => s,
+                        other => other.to_string(),
+                    };
+                    println!("archive damaged: {shown}: {why}");
+                    mark_damaged(&finished, set.as_ref(), &why);
+                    return;
+                }
+            }
+        }
+        if !unpack {
+            return;
+        }
+        match crate::archive::extract_with(&first, &dest, &passwords) {
+            Ok((out, used)) => {
+                crate::app::remember_archive_password(&passwords, used);
+                println!("extracted {} file(s) from {shown} to {}", out.files, out.dest.display());
+                if delete && out.complete() {
+                    let parent = first.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+                    let mut gone = vec![first.clone()];
+                    if let (Some(set), Ok(rd)) = (&set, std::fs::read_dir(&parent)) {
+                        gone.extend(rd.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| crate::archive::in_set(&n.to_string_lossy(), set))));
+                    }
+                    gone.sort();
+                    gone.dedup();
+                    for f in gone {
+                        let _ = std::fs::remove_file(f);
+                    }
+                }
+            }
+            Err(e) => println!("could not extract {shown}: {e}"),
+        }
+    });
+}
+
+/// A damaged archive's rows (the file, or every part of its set) turn
+/// Failed, written straight into queue.json (the next tick reads it).
+fn mark_damaged(path: &std::path::Path, set: Option<&String>, why: &str) {
+    let Ok(mut items) = crate::cli::load_queue() else { return };
+    let mut changed = false;
+    for d in items.iter_mut() {
+        let same = d.dest_path() == path || (set.is_some_and(|s| crate::archive::in_set(&d.filename, s)) && d.dest_path().parent() == path.parent());
+        if same && matches!(d.status, Status::Completed) {
+            d.status = Status::Failed(format!("the archive is damaged ({why}); download it again"));
+            changed = true;
+        }
+    }
+    if changed {
         let _ = crate::cli::save_queue(&items);
     }
 }

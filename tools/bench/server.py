@@ -15,6 +15,16 @@ CHUNK = 64 * 1024
 SEEN = set()
 LOCK = threading.Lock()
 LOG = os.path.join(os.path.dirname(os.path.abspath(ROOT)), "requests.log")
+# TRACE=<file>: every request (start, end, method, name, range, bytes sent),
+# to see when each connection of a program opens and ends.
+TRACE = os.environ.get("TRACE")
+
+
+def trace(*fields):
+    if TRACE:
+        with LOCK:
+            with open(TRACE, "a") as f:
+                f.write(" ".join(str(x) for x in fields) + "\n")
 
 
 def stamp(name):
@@ -71,7 +81,17 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()
         if not body:
+            trace(f"{time.time():.4f}", "HEAD", name, rng or "-")
             return
+        sent = 0
+        t0 = time.perf_counter()
+        began = time.time()
+        try:
+            self._send(path, start, length, rate, drop)
+        finally:
+            trace(f"{began:.4f}", f"{time.time():.4f}", "GET", name, rng or "-", length)
+
+    def _send(self, path, start, length, rate, drop):
         sent = 0
         t0 = time.perf_counter()
         with open(path, "rb") as f:
@@ -103,5 +123,9 @@ class H(BaseHTTPRequestHandler):
 
 
 ThreadingHTTPServer.daemon_threads = True
+# A real server's listen queue (nginx: 511). Python's default of 5 dropped
+# connection attempts when a program opened 8 at once, and Windows retries
+# a dropped one only after 0.5 s: a delay no real server causes.
+ThreadingHTTPServer.request_queue_size = 128
 print(f"ready {PORT}", flush=True)
 ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()

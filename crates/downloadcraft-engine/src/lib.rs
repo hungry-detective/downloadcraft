@@ -206,6 +206,9 @@ pub struct Control {
     cancelled: AtomicBool,
     /// Connections asked for while running (0 = no new ask).
     want_conns: AtomicUsize,
+    /// Where a player previewing the file reads now, plus one (0 = no
+    /// player): free connections fill from there first.
+    play_at: std::sync::atomic::AtomicU64,
 }
 
 impl Control {
@@ -230,6 +233,17 @@ impl Control {
     /// count is held there (a server refusal can still lower it).
     pub fn set_connections(&self, n: usize) {
         self.want_conns.store(n.clamp(1, 32), Ordering::SeqCst);
+    }
+    /// A player reads the file from byte `pos` (preview while
+    /// downloading): free connections go there first. `None`: no player.
+    pub fn play_from(&self, pos: Option<u64>) {
+        self.play_at.store(pos.map_or(0, |p| p.saturating_add(1)), Ordering::SeqCst);
+    }
+    pub(crate) fn playing_at(&self) -> Option<u64> {
+        match self.play_at.load(Ordering::SeqCst) {
+            0 => None,
+            p => Some(p - 1),
+        }
     }
     /// The last ask, taken once.
     pub(crate) fn take_connections(&self) -> Option<usize> {

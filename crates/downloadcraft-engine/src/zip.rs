@@ -39,6 +39,20 @@ pub async fn extract_remote(
     entry: &ZipEntry,
     dest: &std::path::Path,
 ) -> Result<u64, Error> {
+    extract_remote_with(request, url, entry, dest, |_| true).await
+}
+
+/// [`extract_remote`] that reports the compressed bytes received so far to
+/// `progress` as they arrive (a queue row's progress); `progress` answering
+/// false stops it (Pause, Cancel): the half-written file is removed and the
+/// error is `Error::Network("cancelled")`.
+pub async fn extract_remote_with(
+    request: &RequestFn,
+    url: &str,
+    entry: &ZipEntry,
+    dest: &std::path::Path,
+    mut progress: impl FnMut(u64) -> bool,
+) -> Result<u64, Error> {
     use futures_util::StreamExt;
     use std::io::Write;
     if !entry.can_extract() {
@@ -73,9 +87,16 @@ pub async fn extract_remote(
             return Err(Error::Http { status: resp.status().as_u16(), url: url.to_string() });
         }
         let mut body = resp.bytes_stream();
+        let mut got = 0u64;
         while let Some(chunk) = body.next().await {
             let chunk = chunk.map_err(|e| Error::Network(e.to_string()))?;
             sink.write_all(&chunk).map_err(|e| bad(&format!("could not unpack: {e}")))?;
+            got += chunk.len() as u64;
+            if !progress(got) {
+                drop(sink);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(Error::Network("cancelled".into()));
+            }
         }
     }
     sink.flush()?;

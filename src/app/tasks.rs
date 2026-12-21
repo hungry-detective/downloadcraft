@@ -964,10 +964,19 @@ impl CraftApp {
             Some(p) => p,
             None => return,
         };
+        // Unchanged since the last merge: nothing new to take (read every
+        // 2 seconds, it was the idle window's main disk work).
+        let stamp = std::fs::metadata(&path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+        if let (Some((t, n)), Some((seen_t, seen_n, at))) = (stamp, self.queue_disk_seen) {
+            if t == seen_t && n == seen_n && at.elapsed() < std::time::Duration::from_secs(30) {
+                return;
+            }
+        }
         let data = match std::fs::read_to_string(&path) {
             Ok(d) => d,
             Err(_) => return,
         };
+        self.queue_disk_seen = stamp.map(|(t, n)| (t, n, Instant::now()));
         let (items, _) = Self::parse_queue_items(&data);
         for mut it in items {
             // A row we hold that another process re-queued (a dialog refreshed
@@ -979,16 +988,19 @@ impl CraftApp {
                 // Only rows another process may refresh: failed, finished with
                 // the file gone, or paused without a task. A row this window
                 // just completed (file present) is never reverted by a disk
-                // copy its own save has not overwritten yet.
-                let refreshable = match &local.status {
+                // copy its own save has not overwritten yet. The file is
+                // looked for only when the disk copy was re-queued: checked
+                // for every finished row, a list on a sleeping or unplugged
+                // drive held the window each time.
+                let refreshable = || match &local.status {
                     Status::Failed(_) => true,
                     Status::Completed => !local.dest_path().exists(),
                     Status::Paused => true,
                     _ => false,
                 };
                 let refreshed_elsewhere = matches!(it.status, Status::Queued)
-                    && refreshable
-                    && !self.tasks.contains_key(&it.id);
+                    && !self.tasks.contains_key(&it.id)
+                    && refreshable();
                 if refreshed_elsewhere {
                     let selected = local.selected;
                     it.speed_bps = 0.0;
@@ -1093,11 +1105,7 @@ impl CraftApp {
                 // windows are enabled. With them off the main list is the
                 // only surface, and a capture must not pop a window the user
                 // switched off in Settings.
-                Some(Status::Downloading) if self.progress_windows => {
-                    if let Err(e) = Self::spawn_progress(id) {
-                        self.push_log(format!("Could not open the progress window for #{id}: {e}"));
-                    }
-                }
+                Some(Status::Downloading) => self.show_progress(id),
                 _ => {}
             }
         }

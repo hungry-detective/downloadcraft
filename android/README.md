@@ -40,7 +40,8 @@ The first build takes 10+ minutes. Install on a phone or emulator with
 
 ## Not done yet
 
-- Phone layout (the desktop layout is drawn as is).
+- Text boxes: `adb shell input text` came out garbled on the emulator
+  (2026-12-22; the keyboard's own typing worked before): check on a phone.
 - Downloads keep going only while the app is open (no background service
   and no notifications yet).
 - File and folder pickers, clipboard, "Open file": stand-ins that do nothing.
@@ -48,4 +49,8 @@ The first build takes 10+ minutes. Install on a phone or emulator with
 - yt-dlp and FFmpeg are not bundled: sites that need them don't work yet.
 - Windows that are their own program on the desktop (Settings, progress,
   Download complete...) don't open.
-- Release signing key; the release APK is signed with the debug key.
+- Release signing key: CI signs with the `ANDROID_KEYSTORE_BASE64`,
+  `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`
+  secrets (locally: `DC_KEYSTORE`, `DC_KEYSTORE_PASSWORD`, `DC_KEY_ALIAS`,
+  `DC_KEY_PASSWORD`). Until they are set, the APK is signed with a debug
+  key, and a newer APK will not install over an older one (uninstall first).

@@ -1546,6 +1546,9 @@ unsafe fn hook_frame_off(hwnd: windows_sys::Win32::Foundation::HWND) {
             if let Ok(mut t) = THEMED.lock() {
                 t.retain(|(w, _)| *w != hwnd as usize);
             }
+            if let Ok(mut q) = SQUARE.lock() {
+                q.retain(|w| *w != hwnd as usize);
+            }
         }
         if old == 0 {
             return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1641,6 +1644,13 @@ unsafe fn hook_frame_off(hwnd: windows_sys::Win32::Foundation::HWND) {
         if main {
             crate::crash::step("waiting for Windows messages");
         }
+        // Maximized: square corners and no border line. Windows 11 rounds
+        // a window without a frame (ours, once stripped) even when it
+        // fills the screen, which left rounded top corners and a thin
+        // border on a maximized window. Restored: Windows' own again.
+        if msg == WM_SIZE && (wp as u32 == SIZE_MAXIMIZED || wp as u32 == SIZE_RESTORED) {
+            square_when_maximized(hwnd, wp as u32 == SIZE_MAXIMIZED);
+        }
         let work_area = msg == WM_SETTINGCHANGE && wp as u32 == SPI_SETWORKAREA;
         // Re-theme after a real setting change (light/dark), never on a
         // work-area change: that redid the theme and redrew the frame
@@ -1674,6 +1684,41 @@ unsafe fn hook_frame_off(hwnd: windows_sys::Win32::Foundation::HWND) {
             h.retain(|(w, _)| *w != hwnd as usize);
         }
     }
+}
+
+/// Windows whose corners are square now (maximized): a restore puts
+/// Windows' rounding back once, not on every resize.
+#[cfg(windows)]
+static SQUARE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+unsafe fn square_when_maximized(hwnd: windows_sys::Win32::Foundation::HWND, maximized: bool) {
+    use windows_sys::Win32::Foundation::HWND;
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(hwnd: HWND, attr: u32, value: *const core::ffi::c_void, size: u32) -> i32;
+    }
+    // Corner preferences and border colours exist from Windows 11 on.
+    if windows_build() < 22000 {
+        return;
+    }
+    let Ok(mut sq) = SQUARE.lock() else { return };
+    let was = sq.contains(&(hwnd as usize));
+    if was == maximized {
+        return;
+    }
+    if maximized {
+        sq.push(hwnd as usize);
+    } else {
+        sq.retain(|w| *w != hwnd as usize);
+    }
+    drop(sq);
+    // DWMWA_WINDOW_CORNER_PREFERENCE (33): DWMWCP_DONOTROUND 1, ROUND 2
+    // (what these windows report before any change).
+    // DWMWA_BORDER_COLOR (34): DWMWA_COLOR_NONE, DWMWA_COLOR_DEFAULT.
+    let (corner, border): (u32, u32) = if maximized { (1, 0xFFFF_FFFE) } else { (2, 0xFFFF_FFFF) };
+    DwmSetWindowAttribute(hwnd, 33, &corner as *const u32 as *const _, 4);
+    DwmSetWindowAttribute(hwnd, 34, &border as *const u32 as *const _, 4);
 }
 
 /// A setting/display change held back while more of them arrive.

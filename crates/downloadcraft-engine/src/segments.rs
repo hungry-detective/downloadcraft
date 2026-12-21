@@ -221,7 +221,22 @@ impl SegmentMap {
     /// Give `worker` something to do: an unowned segment, or a split of the
     /// segment that will take longest. `speed(worker)` is bytes/s (0 = not
     /// measured yet). `None` when nothing is left worth a new connection.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn claim(&mut self, worker: usize, speed: &dyn Fn(usize) -> f64) -> Option<Claim> {
+        self.claim_near(worker, speed, None)
+    }
+
+    /// [`claim`](Self::claim), but while a player previews the file from
+    /// byte `want` on, free connections go there instead of to the part that
+    /// would finish last: the unowned piece nearest after it, else a split
+    /// right at it (or of the piece being fetched just ahead of it), so the
+    /// bytes the player needs next come first.
+    pub fn claim_near(&mut self, worker: usize, speed: &dyn Fn(usize) -> f64, want: Option<u64>) -> Option<Claim> {
+        if let Some(want) = want.filter(|_| self.total.is_some()) {
+            if let Some(c) = self.claim_for_player(worker, speed, want) {
+                return Some(c);
+            }
+        }
         // 1. Orphaned work first, biggest first.
         if let Some(s) = self
             .segs
@@ -269,6 +284,51 @@ impl SegmentMap {
         s.end = mid;
         let new_id = self.push(mid, old_end, Some(worker));
         Some(Claim { id: new_id, pos: mid, end: old_end })
+    }
+
+    fn claim_for_player(&mut self, worker: usize, speed: &dyn Fn(usize) -> f64, want: u64) -> Option<Claim> {
+        // Pieces not done that the player will reach: from `want` on.
+        let ahead = |s: &Segment| s.remaining() > 0 && s.end > want;
+        // 1. Unowned work, the one the player reaches first.
+        if let Some(s) = self.segs.iter_mut().filter(|s| s.owner.is_none() && ahead(s)).min_by_key(|s| s.written.max(want)) {
+            s.owner = Some(worker);
+            s.pos = s.written;
+            return Some(Claim { id: s.id, pos: s.pos, end: s.end });
+        }
+        // 2. The owned piece the player reaches first, if big enough.
+        let min = self.min_split;
+        let (id, pos, end) = self
+            .segs
+            .iter()
+            .filter(|s| s.owner.is_some() && ahead(s) && s.end != OPEN_END && s.remaining() >= 2 * min)
+            .map(|s| (s.id, s.pos, s.end))
+            .min_by_key(|(_, pos, _)| (*pos).max(want))?;
+        let mid = if pos + min <= want && end >= want + min {
+            // Its owner is still far before the player: the newcomer starts
+            // at the player's position.
+            let m = want - want % ALIGN;
+            if m >= pos + min { m } else { want }
+        } else {
+            // Its owner is at (or past) the player: the newcomer takes the
+            // part after it, sized by speed like any split, so the two fill
+            // what comes next side by side.
+            let rem = end - pos;
+            let avg = self.average_speed(speed).max(speed(worker)).max(self.best_speed * 0.5);
+            let owner_speed = self.segs.iter().find(|s| s.id == id).and_then(|s| s.owner).map(speed).unwrap_or(0.0);
+            let keep = if owner_speed > 0.0 && avg > 0.0 { ((rem as f64) * owner_speed / (owner_speed + avg)) as u64 } else { rem / 2 };
+            // At most 8 MiB ahead of the owner: close enough to be played soon.
+            let keep = keep.clamp(min, (rem - min).min(8 * min.max(1024 * 1024)).max(min));
+            let m = pos + keep;
+            let a = m - m % ALIGN;
+            if a >= pos + min { a } else { m }
+        };
+        if mid <= pos || end - mid < min.min(end - pos) {
+            return None;
+        }
+        let s = self.get_mut(id)?;
+        s.end = mid;
+        let new_id = self.push(mid, end, Some(worker));
+        Some(Claim { id: new_id, pos: mid, end })
     }
 
     fn average_speed(&self, speed: &dyn Fn(usize) -> f64) -> f64 {
@@ -480,6 +540,35 @@ mod tests {
         n.take(b.id, 1, 10);
         n.mark_written(b.id, b.pos + 10);
         assert!(!n.absorb(a.id));
+    }
+
+    /// A preview from the start: a free connection goes to the start, not
+    /// to the part that would finish last.
+    #[test]
+    fn a_player_pulls_free_connections_to_where_it_plays() {
+        let mut m = SegmentMap::even(64 * MIB, 4, MIB);
+        for w in 0..4 {
+            m.claim(w, &none).unwrap();
+        }
+        // Nothing at the player's position is free: the piece holding byte
+        // 0 (worker 0 is there) is split close after its owner.
+        let c = m.claim_near(4, &none, Some(0)).unwrap();
+        assert!(c.pos > 0 && c.pos <= 8 * MIB + MIB, "{c:?}");
+        // A player at 40 MiB inside worker 2's piece (32..48 MiB, owner at
+        // 32): the newcomer starts at 40 MiB.
+        let c = m.claim_near(5, &none, Some(40 * MIB)).unwrap();
+        assert_eq!(c.pos, 40 * MIB);
+        assert_eq!(c.end, 48 * MIB);
+        // Freed work nearest the player is taken first.
+        let far = m.segs.iter().find(|s| s.start == 48 * MIB).unwrap().id;
+        let near = m.segs.iter().find(|s| s.start == 16 * MIB).unwrap().id;
+        m.release(far, 3);
+        m.release(near, 1);
+        let c = m.claim_near(6, &none, Some(10 * MIB)).unwrap();
+        assert_eq!(c.id, near);
+        // Without a player, the biggest freed piece as before.
+        let c = m.claim(7, &none).unwrap();
+        assert_eq!(c.id, far);
     }
 
     #[test]

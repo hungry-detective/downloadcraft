@@ -635,6 +635,10 @@ pub(crate) fn ytdlp_dirs(dest: &std::path::Path) -> (PathBuf, PathBuf) {
 }
 
 /// The bare file name yt-dlp is told to write (relative to `home`).
+/// yt-dlp's name for a file named after its video (at most 150 bytes of
+/// title; yt-dlp makes it safe for Windows).
+const TITLE_TEMPLATE: &str = "%(title).150B.%(ext)s";
+
 pub(crate) fn ytdlp_out_name(dest: &std::path::Path) -> String {
     dest.file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -839,6 +843,14 @@ pub(crate) async fn download_with_ytdlp(
         let _ = tokio::fs::remove_file(dest).await;
         dest
     };
+    // Still under a placeholder name ("download_123.bin": a page link from
+    // the command line, nothing read the title first): yt-dlp names the
+    // file after the video, and the name it reports is kept.
+    let titled = opts.allow_rename
+        && !is_part
+        && !wants_audio_only(&opts.quality_pref)
+        && !split_extras(&opts.quality_pref).1.subs_only
+        && dest.file_name().is_some_and(|n| crate::model::is_fallback_filename(&n.to_string_lossy()));
     let jar = write_cookie_jar(&opts.cookie, &cookie_domain(url)).await?;
     let mut cmd = tokio::process::Command::new(exe);
     cmd.kill_on_drop(true);
@@ -923,7 +935,9 @@ pub(crate) async fn download_with_ytdlp(
         .arg("-f")
         .arg(&format)
         .arg("-o")
-        .arg(if wants_audio_only(&opts.quality_pref) {
+        .arg(if titled {
+            TITLE_TEMPLATE.to_string()
+        } else if wants_audio_only(&opts.quality_pref) {
             // The audio arrives as m4a/webm and becomes .mp3 afterwards:
             // yt-dlp names each step's extension itself.
             let stem = dest.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "audio".into());
@@ -1034,11 +1048,12 @@ pub(crate) async fn download_with_ytdlp(
     // One file per chapter, named "<name> - 01 - <chapter>", beside the
     // whole video.
     if x.chapters && merge_ffmpeg.is_some() && !x.subs_only {
-        let stem = dest.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "video".into());
-        cmd.arg("--split-chapters").arg("-o").arg(format!(
-            "chapter:{} - %(section_number)02d - %(section_title)s.%(ext)s",
-            stem.replace('%', "%%")
-        ));
+        let stem = if titled {
+            "%(title).150B".to_string()
+        } else {
+            dest.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "video".into()).replace('%', "%%")
+        };
+        cmd.arg("--split-chapters").arg("-o").arg(format!("chapter:{stem} - %(section_number)02d - %(section_title)s.%(ext)s"));
     }
     // Settings -> Plugins -> YouTube: subtitles saved next to the video.
     if crate::model::ui_pref_bool("subtitles", false) && !x.subs_only {
@@ -1259,7 +1274,17 @@ pub(crate) async fn download_with_ytdlp(
     // Postprocessing can change the extension. Only the exact file reported
     // by this run, with the expected stem and directory, may be promoted.
     let mut kept = dest.clone();
-    if !dest.is_file() {
+    // Named after the video: the file yt-dlp reports, in the same folder.
+    if titled && !dest.is_file() {
+        let same_folder = |p: &std::path::Path| p.parent().and_then(|a| a.canonicalize().ok()) == dest.parent().and_then(|b| b.canonicalize().ok());
+        if let Some(path) = final_path.as_ref().filter(|p| p.is_file() && same_folder(p)) {
+            if let Some(name) = path.file_name().map(|s| s.to_string_lossy().to_string()) {
+                mutex_guard(&shared.resolved_name).replace(name);
+            }
+            kept = path.clone();
+        }
+    }
+    if !kept.is_file() {
         if let Some(path)=final_path.filter(|p| valid_ytdlp_output(p,dest)) {
             if dest.extension().is_none() && path.extension().is_some() && opts.allow_rename {
                 // Keep the extension yt-dlp gave the file nameless of one.

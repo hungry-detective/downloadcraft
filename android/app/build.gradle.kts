@@ -27,12 +27,28 @@ android {
         }
     }
 
+    // The release key: DC_KEYSTORE (path), DC_KEYSTORE_PASSWORD, DC_KEY_ALIAS,
+    // DC_KEY_PASSWORD (CI fills them from the ANDROID_* secrets). Without
+    // them the release APK is signed with the debug key, so it installs for
+    // testing but cannot update a copy signed with another key.
+    val keystore = System.getenv("DC_KEYSTORE")?.takeIf { it.isNotBlank() && file(it).exists() }
+    signingConfigs {
+        if (keystore != null) {
+            create("release") {
+                storeFile = file(keystore)
+                storePassword = System.getenv("DC_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("DC_KEY_ALIAS")
+                // PKCS12 keystores (keytool's default) use one password for both.
+                keyPassword = System.getenv("DC_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+                    ?: System.getenv("DC_KEYSTORE_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Until a release key is set up, release builds are signed with
-            // the debug key so they install for testing.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName(if (keystore != null) "release" else "debug")
         }
     }
 

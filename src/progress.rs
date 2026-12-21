@@ -632,6 +632,18 @@ impl ProgressApp {
                 } else {
                     self.handoff = done_at.elapsed().is_ok_and(|e| e >= Duration::from_millis(2500));
                 }
+                // Until "Download complete" is up, this window still looks
+                // like the download at 100%: never its finished state (Open
+                // file / Open folder), which flashed before the dialog came.
+                if !self.handoff {
+                    if let Some(it) = self.item.as_mut() {
+                        if let Some(t) = it.total_bytes.filter(|t| *t > 0) {
+                            it.downloaded_bytes = t;
+                        }
+                        it.status = Status::Downloading;
+                        it.speed_bps = 0.0;
+                    }
+                }
             }
         }
     }
@@ -936,12 +948,12 @@ impl eframe::App for Host {
             let vid = egui::ViewportId::from_hash_of(("progress_window", w.id));
             // Shown once drawn, at a size that has held for two frames (see
             // `since_resize`); at most 30 frames late if it keeps changing.
-            // A live download also waits (0.7 s at most) for its parts, so
-            // the window appears at the height it keeps instead of growing
-            // a moment later.
+            // A live download also waits (0.3 s at most) for its parts, so
+            // the window usually appears at the height it keeps; Start must
+            // feel instant, so not longer (it waited 0.7 s).
             let opened = *w.opened_at.get_or_insert_with(Instant::now);
-            let settled = w.since_resize >= 2 && (w.parts_known() || opened.elapsed() >= Duration::from_millis(700));
-            let show_now = !w.shown && w.frames >= 2 && (settled || opened.elapsed() >= Duration::from_millis(1500));
+            let settled = w.since_resize >= 2 && (w.parts_known() || opened.elapsed() >= Duration::from_millis(300));
+            let show_now = !w.shown && w.frames >= 2 && (settled || opened.elapsed() >= Duration::from_millis(800));
             if show_now {
                 w.shown = true;
             }

@@ -9,6 +9,9 @@
 //! engine's journal, rewritten every few seconds after the data is flushed,
 //! says which ranges are still missing), up to a minute without progress.
 //!
+//! Streams (HLS pieces) and yt-dlp downloads have no size while they run:
+//! they play from the start as they grow, without seeking ([`Live`]).
+//!
 //! The player: VLC or mpv when installed (they play anything, MKV too),
 //! else the default browser (MP4, WebM, MP3, M4A…).
 
@@ -70,11 +73,15 @@ fn source_of(d: &DownloadItem) -> Option<Source> {
     if let Some(w) = crate::engine::work_dir() {
         places.push(Some(w));
     }
-    for w in places {
+    // The picture leg of a picture + sound download plays too (no sound).
+    let leg = crate::engine::adaptive_video_leg(&dest);
+    let mut spots: Vec<(std::path::PathBuf, Option<std::path::PathBuf>)> = places.into_iter().map(|w| (dest.clone(), w)).collect();
+    spots.push((leg, None));
+    for (dest, w) in spots {
         let data = downloadcraft_engine::data_path_in(&dest, w.as_deref());
         let journal = downloadcraft_engine::journal_path_in(&dest, w.as_deref());
         if data.is_file() {
-            let total = d.total_bytes.or_else(|| journal_of(&journal).map(|j| j.0)).or_else(|| std::fs::metadata(&data).ok().map(|m| m.len()))?;
+            let total = journal_of(&journal).map(|j| j.0).or(d.total_bytes).or_else(|| std::fs::metadata(&data).ok().map(|m| m.len()))?;
             return Some(Source::Parts { data, journal, total });
         }
     }
@@ -85,6 +92,159 @@ fn source_of(d: &DownloadItem) -> Option<Source> {
     // Finished a moment ago (renamed into place).
     let len = std::fs::metadata(&dest).ok()?.len();
     Some(Source::Whole(dest, len))
+}
+
+/// A download whose size is not known while it runs, played from its start
+/// as it grows: a stream's pieces (HLS, in order, init section first) or
+/// yt-dlp's `.part` file.
+#[derive(Debug, Clone, PartialEq)]
+enum Live {
+    /// "<name>.parts": `init.seg`, then `00000.seg`…, `count` pieces.
+    Pieces { dir: std::path::PathBuf, dest: std::path::PathBuf },
+    /// yt-dlp's unfinished file; `same` when the finished file has the
+    /// same bytes (one format, nothing merged after).
+    Part { part: std::path::PathBuf, dest: std::path::PathBuf, same: bool },
+}
+
+fn live_of(d: &DownloadItem) -> Option<Live> {
+    if matches!(d.status, crate::model::Status::Completed) {
+        return None;
+    }
+    let dest = d.dest_path();
+    let dir = crate::engine::hls_dir(&dest);
+    if dir.join("map.json").is_file() {
+        return Some(Live::Pieces { dir, dest });
+    }
+    let part = crate::engine::ytdlp_live_part(&dest)?;
+    // "Movie.f137.mp4.part": one of several formats merged at the end.
+    let name = part.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let same = !name.split('.').any(|w| w.len() > 1 && w.starts_with('f') && w[1..].bytes().all(|b| b.is_ascii_digit()));
+    Some(Live::Part { part, dest, same })
+}
+
+/// What the player gets at `pos`.
+#[derive(Debug, PartialEq)]
+enum LiveRead {
+    Data(Vec<u8>),
+    /// Not there yet.
+    Wait,
+    /// The end of it.
+    End,
+}
+
+fn read_at(path: &std::path::Path, pos: u64, n: usize) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    f.seek(SeekFrom::Start(pos)).ok()?;
+    let mut buf = vec![0u8; n];
+    let mut got = 0;
+    while got < n {
+        match f.read(&mut buf[got..]) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => got += k,
+        }
+    }
+    buf.truncate(got);
+    (!buf.is_empty()).then_some(buf)
+}
+
+/// Read up to `n` bytes at `pos` of a live download. The pieces joined in
+/// order are the finished file's bytes, so once they are merged (the folder
+/// goes away) the merged file goes on at the same place.
+fn live_read(live: &Live, done: bool, pos: u64, n: usize) -> LiveRead {
+    let merged = |dest: &std::path::Path| -> LiveRead {
+        for f in [dest.with_extension("dcpart"), dest.to_path_buf()] {
+            if let Some(b) = read_at(&f, pos, n) {
+                return LiveRead::Data(b);
+            }
+        }
+        if done && std::fs::metadata(dest).map(|m| m.len() <= pos).unwrap_or(true) {
+            LiveRead::End
+        } else {
+            LiveRead::Wait
+        }
+    };
+    match live {
+        Live::Pieces { dir, dest } => {
+            let count = std::fs::read(dir.join("map.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .and_then(|v| v.get("count").and_then(|c| c.as_u64()));
+            let Some(count) = count else { return merged(dest) };
+            let init = dir.join("init.seg");
+            let pieces = init.is_file().then_some(init).into_iter().chain((0..count as usize).map(|i| dir.join(format!("{i:05}.seg"))));
+            let mut off = 0u64;
+            for p in pieces {
+                match std::fs::metadata(&p) {
+                    Ok(m) if pos < off + m.len() => {
+                        return read_at(&p, pos - off, n).map(LiveRead::Data).unwrap_or_else(|| merged(dest));
+                    }
+                    Ok(m) => off += m.len(),
+                    // Not there yet, or already merged into the file.
+                    Err(_) => return merged(dest),
+                }
+            }
+            if dir.exists() {
+                LiveRead::Wait
+            } else {
+                merged(dest)
+            }
+        }
+        Live::Part { part, dest, same } => {
+            if let Some(b) = read_at(part, pos, n) {
+                return LiveRead::Data(b);
+            }
+            if part.is_file() {
+                return LiveRead::Wait;
+            }
+            if *same {
+                merged(dest)
+            } else {
+                LiveRead::End
+            }
+        }
+    }
+}
+
+/// Serve a live download from its start (no size, no seeking).
+async fn serve_live(id: u64, live: Live, name: &str, headers: &axum::http::HeaderMap) -> axum::response::Response {
+    use axum::http::{header, StatusCode};
+    use axum::response::IntoResponse;
+    // A player that asks for a later place cannot get it: there is no size.
+    if let Some((a, _)) = range(headers.get(header::RANGE).and_then(|v| v.to_str().ok()), u64::MAX) {
+        if a > 0 {
+            return (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE, "bytes */*")]).into_response();
+        }
+    }
+    let stream = futures_util::stream::unfold((0u64, std::time::Instant::now(), live), move |(pos, last, live)| async move {
+        loop {
+            let l2 = live.clone();
+            let r = tokio::task::spawn_blocking(move || {
+                let done = row(id).map(|d| matches!(d.status, crate::model::Status::Completed)).unwrap_or(true);
+                live_read(&l2, done, pos, 512 * 1024)
+            })
+            .await
+            .unwrap_or(LiveRead::End);
+            match r {
+                LiveRead::Data(b) => {
+                    let next = pos + b.len() as u64;
+                    return Some((Ok::<Vec<u8>, std::io::Error>(b), (next, std::time::Instant::now(), live)));
+                }
+                LiveRead::End => return None,
+                LiveRead::Wait => {
+                    if last.elapsed() > std::time::Duration::from_secs(60) {
+                        return None;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                }
+            }
+        }
+    });
+    let mut resp = axum::response::Response::new(axum::body::Body::from_stream(stream));
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, header::HeaderValue::from_static(mime(name)));
+    h.insert(header::ACCEPT_RANGES, header::HeaderValue::from_static("none"));
+    resp
 }
 
 /// (total, missing ranges) from the engine's journal.
@@ -155,6 +315,10 @@ async fn serve_file(key: String, path: axum::extract::Path<(String, u64, String)
     if k != key {
         return StatusCode::NOT_FOUND.into_response();
     }
+    // Streams and yt-dlp downloads: from the start, as they grow.
+    if let Some(live) = tokio::task::spawn_blocking(move || row(id).and_then(|d| live_of(&d))).await.ok().flatten() {
+        return serve_live(id, live, &name, &headers).await;
+    }
     let Some((_, total, _)) = tokio::task::spawn_blocking(move || readable(id, 0)).await.ok().flatten() else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -170,7 +334,11 @@ async fn serve_file(key: String, path: axum::extract::Path<(String, u64, String)
         }
         loop {
             let got = tokio::task::spawn_blocking(move || readable(id, pos)).await.ok().flatten();
-            let Some((file, _, ready)) = got else { return None };
+            let Some((file, total, ready)) = got else { return None };
+            // The download fills from where the player reads first.
+            if ready < (4 << 20).min(total.saturating_sub(pos)) {
+                crate::engine::set_player_at(id, pos + ready);
+            }
             if ready > 0 {
                 let n = ready.min(end - pos + 1).min(512 * 1024) as usize;
                 let chunk = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
@@ -283,8 +451,8 @@ pub fn open(id: u64) -> Result<(), String> {
     if !can_preview(&d.filename) {
         return Err("Only videos and songs can be previewed.".into());
     }
-    if source_of(&d).is_none() {
-        return Err("Nothing of it is on disk yet: start it first (streams and site videos can be previewed once finished).".into());
+    if source_of(&d).is_none() && live_of(&d).is_none() {
+        return Err("Nothing of it is on disk yet: start it first.".into());
     }
     let addr = address(id).ok_or("The preview could not start.")?;
     // Tests: the address goes to a file instead of a player.
@@ -317,5 +485,42 @@ mod tests {
         assert_eq!(range(Some("bytes=-10"), 100), Some((90, 99)));
         assert_eq!(range(Some("bytes=10-500"), 100), Some((10, 99)));
         assert!(can_preview("a.MKV") && !can_preview("a.zip"));
+    }
+
+    /// A stream's pieces play in order (init first) while they arrive, wait
+    /// for a missing one, and go on in the merged file at the same place.
+    #[test]
+    fn stream_pieces_play_while_they_arrive() {
+        let base = std::env::temp_dir().join(format!("dc-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dest = base.join("Movie.mp4");
+        let dir = crate::engine::hls_dir(&dest);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("map.json"), r#"{"count":3,"done":[]}"#).unwrap();
+        std::fs::write(dir.join("init.seg"), b"II").unwrap();
+        std::fs::write(dir.join("00000.seg"), b"aaa").unwrap();
+        std::fs::write(dir.join("00002.seg"), b"ccc").unwrap();
+        let live = Live::Pieces { dir: dir.clone(), dest: dest.clone() };
+        assert_eq!(live_read(&live, false, 0, 100), LiveRead::Data(b"II".to_vec()));
+        assert_eq!(live_read(&live, false, 3, 100), LiveRead::Data(b"aa".to_vec()));
+        assert_eq!(live_read(&live, false, 5, 100), LiveRead::Wait);
+        std::fs::write(dir.join("00001.seg"), b"bbb").unwrap();
+        assert_eq!(live_read(&live, false, 5, 100), LiveRead::Data(b"bbb".to_vec()));
+        assert_eq!(live_read(&live, false, 9, 100), LiveRead::Data(b"cc".to_vec()));
+        assert_eq!(live_read(&live, false, 11, 100), LiveRead::Wait);
+        // Merged: the folder goes, the file holds the same bytes.
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dest, b"IIaaabbbccc").unwrap();
+        assert_eq!(live_read(&live, false, 8, 100), LiveRead::Data(b"ccc".to_vec()));
+        assert_eq!(live_read(&live, true, 11, 100), LiveRead::End);
+        // yt-dlp's part of one of two formats: ends with the part.
+        let part = base.join("Movie.f137.mp4.part");
+        std::fs::write(&part, b"vid").unwrap();
+        let p = Live::Part { part: part.clone(), dest: dest.clone(), same: false };
+        assert_eq!(live_read(&p, false, 0, 100), LiveRead::Data(b"vid".to_vec()));
+        assert_eq!(live_read(&p, false, 3, 100), LiveRead::Wait);
+        std::fs::remove_file(&part).unwrap();
+        assert_eq!(live_read(&p, false, 3, 100), LiveRead::End);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -175,7 +175,35 @@ pub(crate) fn opts_for(item: &DownloadItem, limit_bps: u64) -> EngineOpts {
     o.require_audio = item.expects_audio || !item.pair_url.is_empty();
     o.overwrite_existing = item.overwrite_existing;
     o.quality_pref = item.quality_pref.clone();
+    apply_site_rule(&mut o, &item.url);
     o
+}
+
+/// Settings → Site rules for the command line and server mode (the app's
+/// window applies them in `app/queue.rs`): this site's agent, referer,
+/// headers, proxy, certificates and speed limit.
+pub(crate) fn apply_site_rule(o: &mut EngineOpts, url: &str) {
+    let Some(rule) = crate::model::site_rule(url) else { return };
+    crate::engine::job_log_pub(&o.log_key, format!("site rule: {}", rule.host));
+    if !rule.user_agent.trim().is_empty() {
+        o.user_agent = rule.user_agent.trim().to_string();
+    }
+    if o.referer.trim().is_empty() {
+        o.referer = rule.referer.trim().to_string();
+    }
+    o.captured_headers = std::mem::take(&mut o.captured_headers).with_rule_headers(url, rule.header_pairs());
+    if !rule.proxy.trim().is_empty() {
+        o.proxy_url = rule.proxy.trim().to_string();
+    }
+    o.ignore_certs |= rule.ignore_certs;
+    if o.speed_limit_bps == 0 && rule.limit_kbps > 0 {
+        o.speed_limit_bps = rule.limit_kbps * 1024;
+    }
+}
+
+/// A site rule's own number of connections, else `n`.
+pub(crate) fn rule_connections(url: &str, n: usize) -> usize {
+    crate::model::site_rule(url).map(|r| r.connections).filter(|&c| c > 0).map(|c| c.clamp(1, 32)).unwrap_or(n)
 }
 
 pub fn run(cli: Cli) -> anyhow::Result<()> {
@@ -326,6 +354,8 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
             o.quality_pref = quality.filter(|s| !s.trim().is_empty()).unwrap_or_default();
             // Its own log (logs\cli-get.log), as a queued download has.
             o.log_key = "cli-get".into();
+            apply_site_rule(&mut o, &url);
+            let connections = rule_connections(&url, connections);
             run_engine(url, dest, connections, o)?;
             Ok(())
         }
@@ -483,7 +513,7 @@ fn run_id(id: u64) -> anyhow::Result<()> {
     // names a page link) takes the real one, a YouTube video's title
     // included, as the app's own runs do.
     opts.allow_rename = crate::model::is_fallback_filename(&item.filename) || !item.filename.contains('.');
-    let (got_bytes, got_total, got_name) = run_engine(item.url.clone(), dest, item.connections, opts)?;
+    let (got_bytes, got_total, got_name) = run_engine(item.url.clone(), dest, rule_connections(&item.url, item.connections), opts)?;
     // Re-read under the lock so a completed CLI job retains concurrent adds.
     let _guard=crate::model::fs_lock("queue");
     anyhow::ensure!(_guard.owned(), "Download finished but queue is busy; retry updating its status");

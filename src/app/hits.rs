@@ -519,7 +519,8 @@ impl CraftApp {
         }
         // Paired computers (Settings → Send to another computer).
         let pcs = crate::sendto::computers();
-        if !pcs.is_empty() && !crate::torrent::is_torrent(&d.url) {
+        // A torrent from a local .torrent file takes the file along.
+        if !pcs.is_empty() {
             let sub: Vec<_> = pcs.iter().enumerate().take(20).map(|(i, c)| (c.name.clone(), "", SendTo(i as u8))).collect();
             v.push(CtxEntry::Sub { label: t("Send to"), icon: MI_LINK, key: 2, items: sub });
         }

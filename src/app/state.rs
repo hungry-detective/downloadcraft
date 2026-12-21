@@ -28,11 +28,17 @@ impl CraftApp {
             return;
         };
         if self.tasks.is_empty() {
-            if path.exists() {
-                let _ = std::fs::remove_file(&path);
+            // Once: an idle window in the tray must not touch the disk every
+            // frame (a stalled disk then stalled the window, #57).
+            if !self.progress_file_cleared {
+                self.progress_file_cleared = true;
+                if path.exists() {
+                    let _ = std::fs::remove_file(&path);
+                }
             }
             return;
         }
+        self.progress_file_cleared = false;
         if self.last_prog_write.elapsed().as_millis() < 100 {
             return;
         }
@@ -317,6 +323,18 @@ impl CraftApp {
     /// this program started again; when that fails (the executable was moved
     /// or replaced while running) the reason goes to the log instead of the
     /// window silently never appearing.
+    /// Open download `id`'s progress window when per-download windows are
+    /// on, never for an open Download window's background download (its
+    /// window comes when Start is pressed: `confirm::open_progress_now`).
+    pub(crate) fn show_progress(&mut self, id: u64) {
+        if !self.progress_windows || self.downloads.iter().any(|d| d.id == id && d.prefetch) {
+            return;
+        }
+        if let Err(e) = Self::spawn_progress(id) {
+            self.push_log(format!("Could not open the progress window for #{id}: {e}"));
+        }
+    }
+
     pub(crate) fn spawn_progress(id: u64) -> std::io::Result<()> {
         let started = crate::platform::launch_path().and_then(|exe| {
             let mut cmd = std::process::Command::new(exe);

@@ -38,6 +38,36 @@ jobs:
         with:
           name: DownloadCraft-Linux
           path: dist/*
+  arch:
+    # Arch Linux (and Manjaro, EndeavourOS): a pacman package made with
+    # Arch's own makepkg from the .deb above, installed and started once.
+    needs: linux
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    container: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: DownloadCraft-Linux
+          path: linux
+      - name: Build the package
+        run: |
+          pacman -Syu --noconfirm --needed base-devel
+          version=$(cat VERSION)
+          useradd -m builder
+          mkdir /tmp/pkg
+          sed "s/@VERSION@/$version/" packaging/arch/PKGBUILD > /tmp/pkg/PKGBUILD
+          cp "linux/downloadcraft_${version}_amd64.deb" /tmp/pkg/
+          chown -R builder /tmp/pkg
+          su builder -c "cd /tmp/pkg && makepkg --nodeps --noconfirm"
+          pacman -U --noconfirm /tmp/pkg/*.pkg.tar.zst
+          download_craft --version
+          mkdir -p dist && cp /tmp/pkg/*.pkg.tar.zst dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DownloadCraft-Arch
+          path: dist/*
   linux-arm:
     # Raspberry Pi 4/5, ARM servers and laptops: built and tested on an ARM
     # machine. Its files are named so they sort after the x86_64 ones (older
@@ -112,6 +142,11 @@ jobs:
       SIGNPATH: ${{ (startsWith(github.ref, 'refs/tags/v') || inputs.test_sign == true) && secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
       SIGNPATH_POLICY: ${{ inputs.test_sign == true && 'test-signing' || vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
       EXE: target/${{ matrix.target }}/release/download_craft.exe
+      # Function names for freeze reports: the shipped program stays
+      # stripped of them, but the linker writes download_craft.pdb beside it
+      # (released as "-symbols.7z", read by tools/symbolize.py).
+      CARGO_PROFILE_RELEASE_STRIP: "none"
+      CARGO_PROFILE_RELEASE_DEBUG: "line-tables-only"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -205,6 +240,17 @@ jobs:
           "Signed by $($sig.SignerCertificate.Subject) ($($sig.Status))"
           Copy-Item $signed.FullName $env:EXE -Force
       - run: python scripts/package.py --platform windows --arch ${{ matrix.arch }} --binary ${{ env.EXE }}
+      # .7z, not .zip: no app version takes it for an update (they pick a
+      # Windows .zip).
+      - name: Symbols for freeze reports
+        shell: pwsh
+        run: |
+          $pdb = Join-Path (Split-Path $env:EXE) "download_craft.pdb"
+          if (-not (Test-Path $pdb)) { Write-Warning "no download_craft.pdb: reports will show offsets only"; exit 0 }
+          if (-not (Get-Command 7z -ErrorAction SilentlyContinue)) { Write-Warning "no 7-Zip on this runner: symbols not released"; exit 0 }
+          $version = (Get-Content VERSION -Raw).Trim()
+          & 7z a -mx=9 "dist\DownloadCraft-$version-windows-${{ matrix.arch }}-symbols.7z" $pdb
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Windows installer (Inno Setup)
         shell: pwsh
         run: |
@@ -261,14 +307,15 @@ jobs:
           path: |
             dist/*.zip
             dist/*-setup.exe
+            dist/*-symbols.7z
   windows7:
     # Windows 7 SP1 and 8.1, 64-bit: Rust's win7 target (nightly, with its
     # own build of the standard library). Draws with OpenGL only and shows
     # no desktop notifications; WinRT (notifications) and Direct3D's shader
     # compiler are delay-loaded, so the program starts without them.
-    # Built and checked on every push, but not part of the release (its
-    # artifact name does not start with "DownloadCraft-") until someone has
-    # run it on Windows 7.
+    # Part of the release since 0.12.1 (not yet tried on a real Windows 7
+    # PC; the release notes say so). A failure here does not hold up the
+    # release: it then ships without the Windows 7 zip.
     runs-on: windows-latest
     continue-on-error: true
     steps:
@@ -286,15 +333,79 @@ jobs:
           $resource = Get-ChildItem C:\ProgramData\chocolatey\lib\mingw -Filter windres.exe -Recurse | Select-Object -First 1
           if ($resource) { "WINDRES=$($resource.FullName)" >> $env:GITHUB_ENV; $resource.DirectoryName >> $env:GITHUB_PATH }
       - name: Build
-        env:
-          RUSTFLAGS: --cfg getrandom_backend="windows_legacy" -C link-arg=/DELAYLOAD:api-ms-win-core-winrt-l1-1-0.dll -C link-arg=/DELAYLOAD:d3dcompiler_47.dll -C link-arg=delayimp.lib
-        run: cargo +nightly build --locked --release -Z build-std=std,panic_abort --target x86_64-win7-windows-msvc
+        shell: pwsh
+        run: |
+          # windows-targets 0.48 names its import library (windows.0.48.5.lib)
+          # but adds its folder only on x86_64-pc-windows-msvc, not on the
+          # win7 target: point the linker at it.
+          cargo fetch --locked
+          $lib = Get-ChildItem "$env:USERPROFILE\.cargo\registry\src" -Directory -Filter "windows_x86_64_msvc-0.48.5" | Select-Object -First 1
+          if (-not $lib) { throw "windows_x86_64_msvc 0.48.5 not found" }
+          $env:RUSTFLAGS = '--cfg getrandom_backend="windows_legacy" -C link-arg=/DELAYLOAD:api-ms-win-core-winrt-l1-1-0.dll -C link-arg=/DELAYLOAD:d3dcompiler_47.dll -C link-arg=delayimp.lib -L native=' + (Join-Path $lib.FullName 'lib')
+          cargo +nightly build --locked --release -Z build-std=std,panic_abort --target x86_64-win7-windows-msvc
       - run: python scripts/check_win7_imports.py target/x86_64-win7-windows-msvc/release/download_craft.exe
       - run: python scripts/package.py --platform windows --arch x64-win7 --binary target/x86_64-win7-windows-msvc/release/download_craft.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: Windows7-untested
+          name: DownloadCraft-Windows7
           path: dist/*.zip
+  android:
+    # Android 8+ (preview): the desktop program built as a library for
+    # phones (arm64) and emulators (x86_64), in a small Android package
+    # (android/, see android/README.md). Signed with the release key from
+    # the ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD /
+    # ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD secrets; without them with a
+    # throwaway debug key (installs, but each release then needs an
+    # uninstall first). A failure here does not hold up the release.
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: NDK and cargo-ndk
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked
+      - name: Release key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE" ]; then
+            echo "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.jks"
+            {
+              echo "DC_KEYSTORE=$RUNNER_TEMP/release.jks"
+              echo "DC_KEYSTORE_PASSWORD=$STORE_PASSWORD"
+              echo "DC_KEY_ALIAS=$KEY_ALIAS"
+              echo "DC_KEY_PASSWORD=$KEY_PASSWORD"
+            } >> "$GITHUB_ENV"
+          else
+            echo "::warning::No Android release key: the APK is signed with a debug key."
+          fi
+      - name: Build
+        run: |
+          cp Cargo.lock android/rust/
+          (cd android/rust && cargo ndk -t arm64-v8a -t x86_64 --platform 26 -o ../app/src/main/jniLibs build --release)
+          find android/app/src/main/jniLibs -name 'libsevenz_rust2*.so' -delete
+          cd android && chmod +x gradlew && ./gradlew --no-daemon assembleRelease
+      - name: Package
+        run: |
+          version=$(cat VERSION)
+          mkdir -p dist
+          cp android/app/build/outputs/apk/release/*.apk "dist/DownloadCraft-${version}-android.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DownloadCraft-Android
+          path: dist/*.apk
   docker:
     # Server mode's image: built on every push (so a break shows), published
     # to ghcr.io/<owner>/downloadcraft on release tags.
@@ -326,8 +437,13 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
   publish-release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, linux-arm, macos, windows]
+    # The main builds must pass; Arch, Windows 7 and Android are added when
+    # they built (a release without them is still published).
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') && !cancelled() &&
+      needs.linux.result == 'success' && needs.linux-arm.result == 'success' &&
+      needs.macos.result == 'success' && needs.windows.result == 'success'
+    needs: [linux, linux-arm, arch, macos, windows, windows7, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -31,6 +31,18 @@ const SOFT_STALL: Duration = Duration::from_secs(6);
 /// How often a waiting connection looks up from its socket (to see a
 /// restart request or a stall).
 const WAKE: Duration = Duration::from_millis(500);
+/// How often each connection's speed is measured.
+const SPEED_EVERY: Duration = Duration::from_millis(200);
+
+/// At most this long reading the unwanted rest of a split part's reply.
+const DRAIN_TIME: Duration = Duration::from_millis(1500);
+
+/// How much of a split part's reply is worth reading to keep its
+/// connection: half a second of this connection's speed, between 256 KiB
+/// and 2 MiB.
+fn drain_budget(speed: f64) -> u64 {
+    ((speed * 0.5) as u64).clamp(256 * 1024, 2 << 20)
+}
 /// Connection failures in a row, with others working, before one fewer is
 /// kept: a single refused or timed-out connect is usually just a hiccup.
 const QUIET_FAILS_BEFORE_CUT: u32 = 3;
@@ -745,6 +757,8 @@ async fn monitor(run: Arc<Run>) -> Result<Outcome, Error> {
     let mut last_journal = Instant::now();
     let mut saving: Option<tokio::task::JoinHandle<()>> = None;
     let mut last_speed = Instant::now();
+    let mut last_judge = Instant::now();
+    let began = Instant::now();
     let mut last_pause = Instant::now().checked_sub(Duration::from_secs(3600)).unwrap_or_else(Instant::now);
     let mut last_bytes: Vec<u64> = Vec::new();
     let mut growth = Growth::default();
@@ -812,8 +826,20 @@ async fn monitor(run: Arc<Run>) -> Result<Outcome, Error> {
         if run.control.is_paused() {
             last_pause = Instant::now();
         }
-        if last_speed.elapsed() >= Duration::from_secs(1) {
-            let judge = last_pause.elapsed() >= cfg.slow_restart_after.unwrap_or_default() + Duration::from_secs(2);
+        // Speeds every 200 ms (the loop's tick) in the first 1.5 s, then
+        // every second as before. Measured once a second, a download
+        // shorter than that never knew which connection crawled, so its
+        // piece was never split (the file waited 0.6 s for it). Later on,
+        // 200 ms windows are too noisy: healthy connections on a server
+        // sharing one rate read as crawling and were split again and again.
+        // Reopening slow connections is still judged once a second.
+        let every = if began.elapsed() < Duration::from_millis(1500) { SPEED_EVERY } else { Duration::from_secs(1) };
+        if last_speed.elapsed() >= every {
+            let judge = last_judge.elapsed() >= Duration::from_secs(1)
+                && last_pause.elapsed() >= cfg.slow_restart_after.unwrap_or_default() + Duration::from_secs(2);
+            if judge {
+                last_judge = Instant::now();
+            }
             measure(&run, &cfg, &mut last_bytes, last_speed.elapsed(), judge);
             last_speed = Instant::now();
         }
@@ -1023,18 +1049,17 @@ async fn finish(run: &Arc<Run>) -> Result<Outcome, Error> {
         (m.total().unwrap_or_else(|| m.written()), m.total().is_some())
     };
     let data = run.data.clone();
-    let durable = run.dl.config.durable;
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        if !total_known {
-            file::set_len(&data, size)?;
-        }
-        if durable {
-            file::sync(&data)?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| Error::Io(std::io::Error::other(e)))??;
+    // No flush to the disk here: the journal is removed below, so nothing
+    // relies on the data being on the disk yet, and Windows writes its
+    // cache out by itself within seconds. Forcing it cost up to a second
+    // at the end of a 1 GB download, varying run to run (MDM, IDM and
+    // browsers do not flush either). The periodic save still flushes
+    // before each journal, so a resume never trusts data still in memory.
+    if !total_known {
+        tokio::task::spawn_blocking(move || file::set_len(&data, size))
+            .await
+            .map_err(|e| Error::Io(std::io::Error::other(e)))??;
+    }
     let head = file::read_head(&run.data, 512);
     let detected = sniff::sniff(&head);
     if detected == Some("html") && run.dl.config.reject_html && !run.dest_is_html {
@@ -1100,7 +1125,8 @@ async fn worker(run: Arc<Run>, w: usize) {
         }
         let claim = {
             let speeds = lock(&run.speeds).clone();
-            lock(&run.map).claim(w, &|i| speeds.get(i).copied().unwrap_or(0.0))
+            let want = run.control.playing_at();
+            lock(&run.map).claim_near(w, &|i| speeds.get(i).copied().unwrap_or(0.0), want)
         };
         let Some(claim) = claim else { break };
         // A new request can run at a very different speed (another server
@@ -1405,8 +1431,16 @@ async fn fetch(
             Interrupted,
             Stalled(Duration),
         }
+        // A chunk already waiting is taken at once: a timer for every
+        // chunk (about 100,000 per gigabyte) cost CPU the transfer needs.
+        let ready = futures_util::FutureExt::now_or_never(stream.next());
         let waited = Instant::now();
-        let next = loop {
+        let next = if let Some(r) = ready {
+            match r {
+                Some(item) => Next::Item(item),
+                None => Next::BodyEnd,
+            }
+        } else { loop {
             match tokio::time::timeout(WAKE, stream.next()).await {
                 Ok(Some(item)) => break Next::Item(item),
                 Ok(None) => break Next::BodyEnd,
@@ -1423,7 +1457,7 @@ async fn fetch(
                     }
                 }
             }
-        };
+        } };
         let chunk = match next {
             Next::Interrupted => continue, // stop / restart: handled at the top of the loop
             Next::Stalled(quiet) => {
@@ -1473,6 +1507,35 @@ async fn fetch(
     if let Err(e) = written {
         return Err(Fail::Fatal(Error::Io(e)));
     }
+    // Its part was split and it reached the new end: when little of this
+    // reply is left, read it to the end (and drop it) so the connection,
+    // its TLS session and its grown TCP window go back to the pool for the
+    // next part instead of a new handshake.
+    if matches!(ended, Ok(End::Reached)) {
+        if let Some(left) = expected.map(|x| x.saturating_sub(body_bytes)) {
+            let speed = lock(&run.speeds).get(w).copied().unwrap_or(0.0);
+            // Only while there is another piece this connection could
+            // fetch, and never past the moment the download is whole: the
+            // finish waits for every connection, and a drain still running
+            // then held a finished download for 0.6 s.
+            let reusable = || {
+                let m = lock(&run.map);
+                m.claimable() && !m.is_complete()
+            };
+            if left > 0 && left <= drain_budget(speed) && reusable() {
+                let until = Instant::now() + DRAIN_TIME;
+                let mut n = 0u64;
+                while n < left && Instant::now() < until && !run.stopping() && reusable() {
+                    match tokio::time::timeout(Duration::from_millis(50), stream.next()).await {
+                        Ok(Some(Ok(c))) => n += c.len() as u64,
+                        Ok(_) => break,
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    drop(stream);
     match ended? {
         End::Reached | End::Restart => Ok(()),
         End::Body => {

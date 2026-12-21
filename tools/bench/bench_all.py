@@ -6,7 +6,7 @@ the whole file is on disk.
     python server.py files 8765     (in another window)
     python bench_all.py             (writes results.json)
 
-Download Craft and curl run by themselves. For IDM this prints
+Download Craft, MDM (APPS=dc,mdm) and curl run by themselves. For IDM this prints
 "READY <link>": open that link in Chrome so IDM's extension takes it (we
 used Chrome DevTools); a watcher presses IDM's Start Download when its
 window opens. Each case runs RUNS times (3); the middle run counts. Every
@@ -20,6 +20,9 @@ OUT = os.path.join(HERE, "out")
 LOG = os.path.join(HERE, "requests.log")
 DC = os.environ.get("DC_EXE", os.path.join(HERE, "..", "..", "target", "release", "download_craft.exe"))
 CLICK = os.path.join(HERE, "idm_click.ps1")
+# MDM (misterdownloadmanager) built from source: its app program runs the
+# command line with `--cli` (MDM_EXE overrides the path).
+MDM = os.environ.get("MDM_EXE", os.path.join(HERE, "..", "..", "misterdownloadmanager-sourcec", "target", "release", "misterdownloadmanager.exe"))
 DL = os.path.join(os.environ.get("USERPROFILE", HERE), "Downloads")
 BASE = "http://127.0.0.1:8765/"
 RUNS = int(os.environ.get("RUNS", "3"))
@@ -108,6 +111,26 @@ def run_dc(url, dest, size):
     return done
 
 
+def run_mdm(url, dest, size):
+    # The same 8 connections as Download Craft and IDM; done when the whole
+    # file is under its name and let go of.
+    p = subprocess.Popen([MDM, "--cli", "get", url, "-o", dest, "-c", "8"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    done = None
+    while done is None and p.poll() is None:
+        try:
+            if os.path.getsize(dest) == size:
+                os.rename(dest, dest + ".chk")
+                os.rename(dest + ".chk", dest)
+                done = time.time()
+        except OSError:
+            pass
+        time.sleep(0.002)
+    p.wait()
+    if done is None and os.path.exists(dest) and os.path.getsize(dest) == size:
+        done = time.time()
+    return done
+
+
 def run_one(url, dest, size):
     for _ in range(100):
         subprocess.run(["curl.exe", "-s", "-C", "-", "-o", dest, url], capture_output=True, timeout=900)
@@ -130,17 +153,21 @@ def run_idm(url, dest, size):
     return done
 
 
-RUN = {"dc": run_dc, "one": run_one, "idm": run_idm}
+RUN = {"dc": run_dc, "one": run_one, "idm": run_idm, "mdm": run_mdm}
 
 
 def main():
     make_files()
     os.makedirs(OUT, exist_ok=True)
-    res_path = os.path.join(HERE, "results.json")
+    res_path = os.path.join(HERE, os.environ.get("RESULTS", "results.json"))
     R = json.load(open(res_path)) if os.path.exists(res_path) else {}
     for key, stem, query, label in CASES:
         src = os.path.join(FILES, stem + ".bin")
         size = os.path.getsize(src)
+        # Read through once: the server then serves it from memory for
+        # every program alike (the first program of a case used to get a
+        # cold disk and the others a warm cache).
+        sha(src)
         want = sha(src) if size <= (300 << 20) else None
         row = R.setdefault(key, {})
         row["label"] = label
