@@ -96,6 +96,12 @@ SignPath Foundation (https://signpath.org).
 4. Save the organization ID as the variable `SIGNPATH_ORGANIZATION_ID`
    (same page, Variables). If the project or policy slug differs from the
    names above, set `SIGNPATH_PROJECT_SLUG` / `SIGNPATH_POLICY_SLUG` too.
-5. The next release tag sends six signing requests (program and installer
+5. Test first: run "Desktop packages" by hand with **test_sign** ticked
+   (`gh workflow run "Desktop packages" -f test_sign=true`). It signs with
+   SignPath's test certificate (policy `test-signing`, no approval), so
+   the files carry a signature Windows does not trust yet. When that run
+   is green, tell SignPath Foundation; they order the real certificate,
+   and `release-signing` becomes valid.
+6. The next release tag sends six signing requests (program and installer
    for x64, ARM64 and 32-bit); approve them in SignPath within an hour,
    or the Windows builds fail and the release is not published.
