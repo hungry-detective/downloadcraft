@@ -23,7 +23,7 @@ android {
         versionCode = parts[0] * 1_000_000 + parts.getOrElse(1) { 0 } * 1_000 + parts.getOrElse(2) { 0 }
         versionName = appVersion
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
         }
     }
 
@@ -71,6 +71,10 @@ dependencies {
     implementation("androidx.games:games-activity:4.4.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.core:core:1.13.1")
+    // User scripts in every frame (addDocumentStartJavaScript), like Tampermonkey.
+    implementation("androidx.webkit:webkit:1.12.1")
+    // Pairing with a PC by its QR code (Google's scanner; no camera permission).
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     // One Kotlin standard library: the old jdk7/jdk8 parts that
     // games-activity pulls in clash with the merged one appcompat uses.
     implementation(platform("org.jetbrains.kotlin:kotlin-bom:1.8.22"))

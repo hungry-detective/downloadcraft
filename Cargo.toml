@@ -1,6 +1,6 @@
 [package]
 name = "download_craft"
-version = "0.12.1"
+version = "0.12.2"
 edition = "2021"
 description = "Download Craft — a lightweight, offline-first download manager (egui GUI + CLI)"
 license = "MIT"
@@ -27,6 +27,8 @@ strip = true
 members = [".", "crates/downloadcraft-engine"]
 
 [dependencies]
+# Pairing QR code (Settings > Remote control); no image feature.
+qrcode = { version = "0.14", default-features = false }
 tokio-socks = "0.5"
 # eframe's default window features, which turning eframe's defaults off
 # (no AccessKit, below) would otherwise drop.

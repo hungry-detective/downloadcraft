@@ -157,6 +157,13 @@ pub fn clear() {
 
 /// Open the history window (a process of its own).
 pub fn spawn() {
+    // Android: a screen over the list (no second program there).
+    #[cfg(target_os = "android")]
+    {
+        crate::android::open_screen(Box::new(HistoryApp { all: load(), filter: String::new(), note: String::new(), confirm_clear: false, placed: false, done: false }));
+        return;
+    }
+    #[allow(unreachable_code)]
     let Ok(exe) = crate::platform::launch_path() else { return };
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--history");
@@ -219,6 +226,14 @@ impl HistoryApp {
             return;
         }
         self.done = true;
+        // Android: only the screen closes (this is the app's own process).
+        #[cfg(target_os = "android")]
+        {
+            let _ = ctx;
+            crate::android::close_screen();
+            return;
+        }
+        #[allow(unreachable_code)]
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(400));

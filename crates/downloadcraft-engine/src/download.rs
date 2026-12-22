@@ -1027,15 +1027,28 @@ fn measure(run: &Run, cfg: &crate::Config, last: &mut Vec<u64>, dt: Duration, ju
     if median <= 0.0 {
         return;
     }
+    // Every connection crawling at once is the network or the server (a
+    // phone between cells, a server holding back everyone), not one bad
+    // connection: reopening them all only adds handshakes and refusals.
+    let fastest_now = active.iter().map(|&i| speeds[i]).fold(0.0_f64, f64::max);
+    if fastest_now < best * 0.1 {
+        return;
+    }
     // Anything a crawling connection holds past half a megabyte is worth a
     // fresh connection (the file waits for its slowest part).
     let big = 512 * 1024;
     let m = lock(&run.map);
+    let mut reopened = false;
     for &i in &active {
         let s = &stats[i];
         let owns_big = m.segments().iter().any(|seg| seg.owner == Some(i) && seg.remaining() >= big);
         let recent = lock(&s.last_restart).is_some_and(|t| t.elapsed() < Duration::from_secs(30));
         if owns_big && !recent && speeds[i] < cfg.slow_ratio * median && lock(&s.started).elapsed() >= after {
+            // One reopen per judgement: a burst of them is a burst of new
+            // TLS handshakes the server may count against us.
+            if std::mem::replace(&mut reopened, true) {
+                break;
+            }
             s.restart.store(true, Ordering::SeqCst);
             *lock(&s.last_restart) = Some(Instant::now());
             run.emit(Event::SlowRestart { worker: i });

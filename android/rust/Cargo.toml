@@ -4,8 +4,8 @@
 #
 # Keep `version` equal to the root Cargo.toml's (the app reads its version
 # from it). Dependencies follow the root Cargo.toml's; libraries that have no
-# Android version are replaced by small stand-ins in stubs/ (file dialogs,
-# clipboard, trash, desktop notifications) until the Kotlin side does them.
+# Android version are replaced by Android versions in stubs/ (file dialogs,
+# clipboard, trash, notifications) that call the Java side through stubs/dcjni.
 #
 # Build (from android/): see android/README.md.
 
@@ -42,6 +42,8 @@ codegen-units = 16
 incremental = true
 
 [dependencies]
+# Pairing QR code (Settings > Remote control); no image feature.
+qrcode = { version = "0.14", default-features = false }
 tokio-socks = "0.5"
 winit = { version = "0.30", features = ["default", "android-game-activity"] }
 downloadcraft-engine = { path = "../../crates/downloadcraft-engine", version = "0.1.0" }
@@ -86,6 +88,14 @@ rfd = { path = "stubs/rfd" }
 arboard = { path = "stubs/arboard" }
 trash = { path = "stubs/trash" }
 notify-rust = { path = "stubs/notify-rust" }
+# The Java side (Platform.call): clipboard, notifications, pickers, the browser.
+dcjni = { path = "stubs/dcjni" }
 # Android only: the log in logcat.
 log = "0.4"
 android_logger = "0.15"
+
+# MP3 on the phone: LAME built from its C source (no FFmpeg on Android).
+# Not on x86_64 (emulators only): LAME's x86 CPU check (__builtin_cpu_supports)
+# does not link into an Android shared library there.
+[target.'cfg(not(target_arch = "x86_64"))'.dependencies]
+mp3lame-encoder = "0.3"

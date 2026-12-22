@@ -57,6 +57,8 @@ pub struct SharedState {
     pub external_helper: AtomicBool,
     /// Engine-detected filename (Content-Disposition / video title).
     pub resolved_name: std::sync::Mutex<Option<String>>,
+    /// A picture of what is being downloaded, when a reader found one.
+    pub thumb: std::sync::Mutex<Option<String>>,
     /// Whether the server supports range resume.
     pub resumable: AtomicBool,
     /// Per-part (start, end) byte ranges for segmented downloads.
@@ -122,6 +124,7 @@ impl SharedState {
             merged: AtomicBool::new(false),
             external_helper: AtomicBool::new(false),
             resolved_name: std::sync::Mutex::new(None),
+            thumb: std::sync::Mutex::new(None),
             resumable: AtomicBool::new(false),
             part_total: std::sync::Mutex::new(Vec::new()),
             part_done: std::sync::Mutex::new(Vec::new()),
@@ -1457,7 +1460,7 @@ fn log_header(log: &str, url: &str, dest: &std::path::Path, connections: usize, 
     job_log(log, format!("link: {}", short_link(url)));
     let limit = shared.limit_bps.load(Ordering::SeqCst).max(opts.speed_limit_bps);
     let proxy = match proxy_choice(&opts.proxy_url) {
-        ProxyChoice::System => "Windows' setting",
+        ProxyChoice::System => if cfg!(windows) { "Windows' setting" } else { "system setting" },
         ProxyChoice::Direct => "none",
         ProxyChoice::Pac(_) => "a PAC script",
         ProxyChoice::Manual(_) => "set by hand",
@@ -1809,14 +1812,21 @@ async fn fallback_chain(
     // (Wikimedia asks for exactly that), so try once as Download Craft —
     // only with a browser-like agent (the defaults are) and nothing
     // captured from a browser, where the browser's own identity matters.
+    // Some servers (Hetzner's speed test files) drop the connection outright
+    // instead of answering 403: the same retry when nothing arrived at all.
+    let dropped = {
+        let e = format!("{err:#}").to_ascii_lowercase();
+        (e.contains("close_notify") || e.contains("unexpected eof") || e.contains("connection closed before message completed"))
+            && shared.downloaded.load(Ordering::SeqCst) == 0
+    };
     if !shared.ytdlp_tried.load(Ordering::SeqCst)
-        && format!("{err:#}").contains("403")
+        && (format!("{err:#}").contains("403") || dropped)
         && url.starts_with("http")
         && effective_user_agent(&opts.user_agent).starts_with("Mozilla/")
         && opts.cookie.trim().is_empty()
         && opts.captured_headers.headers.is_empty()
     {
-        job_log(&opts.log_key, "refused with a browser's user agent: trying once as Download Craft");
+        job_log(&opts.log_key, if dropped { "the server dropped a browser's user agent: trying once as Download Craft" } else { "refused with a browser's user agent: trying once as Download Craft" });
         let mut o2 = opts.clone();
         o2.user_agent = APP_USER_AGENT.to_string();
         reset_counters(shared);
@@ -2091,6 +2101,10 @@ async fn download_inner(
     if let Some(site) = crate::social::site_of(&url).filter(|_| crate::social::allowed(&opts.quality_pref)) {
         if own_social(&url, site, &mut dest, connections, &opts, &shared).await? {
             return Ok(());
+        }
+        // A phone has no yt-dlp to take over: the post's page is no file.
+        if cfg!(target_os = "android") {
+            return Err(anyhow!("the app could not get this {} video here (no yt-dlp on a phone): open it in Browser, play the video, then tap Download", site.name()));
         }
     }
     // Resolve Vimeo before probing the CDN: a successful fragment response
@@ -2545,7 +2559,8 @@ async fn download_inner(
                     // (M4A) nothing: the file as served.
                     let (ext, label) = if wants_aac(&opts.quality_pref) { ("aac", "AAC") } else { ("mp3", "MP3") };
                     let mp3 = !wants_m4a(&opts.quality_pref);
-                    if mp3 && ffmpeg_path().is_none() {
+                    // A phone converts without FFmpeg (Android's codecs + LAME).
+                    if mp3 && ffmpeg_path().is_none() && !cfg!(target_os = "android") {
                         shared.set_phase("Fetching ffmpeg");
                         ensure_ffmpeg(&client).await.map_err(|e| anyhow!("{label} needs FFmpeg, and {e:#}; pick M4A to save the sound as it is"))?;
                     }

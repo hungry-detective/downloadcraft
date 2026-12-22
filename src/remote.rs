@@ -88,6 +88,75 @@ pub fn new_code() -> String {
 }
 
 /// The pairing code while it still works, and its seconds left.
+/// What a pairing QR code holds: `dcpair://<ip>:<port>?code=..&name=..&s=http`.
+/// The phone's scanner reads it and pairs without typing.
+/// Where a file sent from another device goes: the save folder, in its
+/// category folder (Video, Music, ...) when that option is on, like downloads.
+fn sent_dir(prefs: &crate::confirm::UiPrefs, name: &str) -> String {
+    let mut dir = std::path::PathBuf::from(&prefs.save_dir);
+    if prefs.category_folders && !name.trim().is_empty() {
+        dir.push(crate::model::category_of(name));
+    }
+    dir.to_string_lossy().to_string()
+}
+
+pub fn pair_link() -> Option<String> {
+    let (code, _) = current_code()?;
+    let ip = lan_address()?;
+    let port = crate::model::ui_pref_str("remote_port", "").trim().parse::<u16>().ok().filter(|p| *p >= 1024).unwrap_or(DEFAULT_PORT);
+    let scheme = if https_on() { "https" } else { "http" };
+    let name: String = crate::sendto::this_computer().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c.to_string() } else { format!("%{:02X}", c as u32 & 0xFF) }).collect();
+    Some(format!("dcpair://{ip}:{port}?code={code}&name={name}&s={scheme}"))
+}
+
+/// A pairing link read back: (address with scheme, code, name).
+pub fn parse_pair_link(text: &str) -> Option<(String, String, String)> {
+    let rest = text.trim().strip_prefix("dcpair://")?;
+    let (host, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let mut code = String::new();
+    let mut name = String::new();
+    let mut scheme = "http".to_string();
+    for kv in query.split('&') {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        let v = percent_decode(v);
+        match k {
+            "code" => code = v,
+            "name" => name = v,
+            "s" if v == "https" => scheme = v,
+            _ => {}
+        }
+    }
+    if host.is_empty() || code.is_empty() {
+        return None;
+    }
+    Some((format!("{scheme}://{host}"), code, name))
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The QR code's squares for `text`: (width, dark squares row by row).
+pub fn qr_squares(text: &str) -> Option<(usize, Vec<bool>)> {
+    let q = qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M).ok()?;
+    let w = q.width();
+    Some((w, q.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect()))
+}
+
 pub fn current_code() -> Option<(String, i64)> {
     let f = load();
     let left = f.code_until - now();
@@ -138,6 +207,12 @@ struct PairReq {
     code: String,
     #[serde(default)]
     name: String,
+    /// Pairing both ways at once: the pairing device's own address and a
+    /// key it made for this one, so this one can send to it too.
+    #[serde(default)]
+    back_address: String,
+    #[serde(default)]
+    back_token: String,
 }
 
 /// A key for a phone's Share-menu shortcut (iPhone Shortcuts, Android's
@@ -198,7 +273,15 @@ async fn pair(State(st): State<Arc<Shared>>, Json(req): Json<PairReq>) -> Respon
     file.code.clear();
     file.code_until = 0;
     save(&file);
-    Json(serde_json::json!({ "token": token })).into_response()
+    if !req.back_address.trim().is_empty() && req.back_token.trim().len() >= 32 {
+        let shown = if req.name.trim().is_empty() { "Phone".to_string() } else { req.name.chars().filter(|c| !c.is_control()).take(40).collect() };
+        crate::sendto::remember(crate::sendto::Computer {
+            name: shown,
+            address: crate::sendto::normalize(&req.back_address),
+            token: req.back_token.trim().to_string(),
+        });
+    }
+    Json(serde_json::json!({ "token": token, "name": crate::sendto::this_computer() })).into_response()
 }
 
 #[derive(Serialize)]
@@ -263,7 +346,7 @@ async fn add(headers: HeaderMap, Json(req): Json<AddReq>) -> Response {
     };
     let prefs = crate::confirm::load_prefs();
     let name = crate::model::filename_from_url(&url);
-    let mut item = DownloadItem::new(0, url, crate::engine::sanitize_filename(&name), prefs.save_dir.clone(), prefs.connections);
+    let mut item = DownloadItem::new(0, url, crate::engine::sanitize_filename(&name), sent_dir(&prefs, &name), prefs.connections);
     match crate::model::append_to_queue(&mut item) {
         crate::model::AppendResult::Added(id) | crate::model::AppendResult::AlreadyQueued(id) => {
             crate::confirm::request_start(&[id]);
@@ -313,6 +396,10 @@ struct TakeReq {
     /// the sender's address is a path on that computer.
     #[serde(default)]
     torrent_file: bool,
+    /// The finished file itself came (`/api/upload/{stage}/file`): it is
+    /// placed in the download folder as a finished download.
+    #[serde(default)]
+    file: bool,
 }
 
 /// Keep an uploaded `.torrent` file in `<config>/torrents/` and return its
@@ -347,6 +434,9 @@ async fn take(headers: HeaderMap, Json(req): Json<TakeReq>) -> Response {
         return deny();
     }
     let mut req = req;
+    if req.file {
+        return take_file(req);
+    }
     if req.torrent_file {
         match keep_torrent_file(&req.stage, &req.filename) {
             Some(path) => req.url = path,
@@ -358,7 +448,7 @@ async fn take(headers: HeaderMap, Json(req): Json<TakeReq>) -> Response {
     }
     let prefs = crate::confirm::load_prefs();
     let name = crate::engine::sanitize_filename(&req.filename);
-    let mut item = DownloadItem::new(0, req.url, name, prefs.save_dir.clone(), prefs.connections);
+    let mut item = DownloadItem::new(0, req.url, name.clone(), sent_dir(&prefs, &name), prefs.connections);
     item.referer = req.referer;
     item.page_url = req.page_url;
     item.cookie = req.cookie;
@@ -400,6 +490,80 @@ async fn take(headers: HeaderMap, Json(req): Json<TakeReq>) -> Response {
         }
         crate::model::AppendResult::Error(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": e }))).into_response(),
     }
+}
+
+/// A finished file sent from another device: moved into the download
+/// folder (its category's) and listed as done.
+fn take_file(req: TakeReq) -> Response {
+    let bad = |m: &str| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": m }))).into_response();
+    if !stage_ok(&req.stage) {
+        return bad("bad upload name");
+    }
+    let Some(staged) = incoming_dir().map(|d| d.join(format!("{}.dcfile", req.stage))).filter(|p| p.is_file()) else {
+        return bad("the file did not arrive");
+    };
+    let len = std::fs::metadata(&staged).map(|m| m.len()).unwrap_or(0);
+    let prefs = crate::confirm::load_prefs();
+    let name = crate::engine::sanitize_filename(&req.filename);
+    let mut item = DownloadItem::new(0, req.url, name.clone(), sent_dir(&prefs, &name), prefs.connections);
+    let mut dest = item.dest_path();
+    if dest.exists() {
+        dest = crate::model::conflict_free_dest(&dest);
+        if let Some(n) = dest.file_name() {
+            item.filename = n.to_string_lossy().to_string();
+        }
+    }
+    if let Some(p) = dest.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    let moved = std::fs::rename(&staged, &dest).is_ok() || (std::fs::copy(&staged, &dest).is_ok() && std::fs::remove_file(&staged).is_ok());
+    if !moved {
+        let _ = std::fs::remove_file(&staged);
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "could not save the file" }))).into_response();
+    }
+    item.referer = req.referer;
+    item.page_url = req.page_url;
+    item.total_bytes = Some(len);
+    item.downloaded_bytes = len;
+    item.status = crate::model::Status::Completed;
+    item.description = if req.from.is_empty() { "Sent from another device".into() } else { format!("Sent from {}", req.from) };
+    match crate::model::append_finished(&mut item) {
+        crate::model::AppendResult::Added(id) | crate::model::AppendResult::AlreadyQueued(id) => {
+            crate::sendto::news_pub(format!("Received {} from {}.", item.filename, if req.from.is_empty() { "another device" } else { &req.from }));
+            Json(serde_json::json!({ "id": id, "file": dest.to_string_lossy() })).into_response()
+        }
+        crate::model::AppendResult::Error(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+/// Links another device offers (copied there): (link, from whom).
+static OFFERS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+pub fn take_offers() -> Vec<(String, String)> {
+    std::mem::take(&mut *OFFERS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[derive(Deserialize)]
+struct OfferReq {
+    url: String,
+    #[serde(default)]
+    from: String,
+}
+
+/// A link copied on a paired device: offered here (the phone opens its
+/// Add sheet with it), never started by itself.
+async fn offer(headers: HeaderMap, Json(req): Json<OfferReq>) -> Response {
+    if !authorized(&headers) {
+        return deny();
+    }
+    if !crate::model::is_download_url(&req.url) {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "not a download link" }))).into_response();
+    }
+    let from: String = req.from.chars().filter(|c| !c.is_control()).take(40).collect();
+    let mut v = OFFERS.lock().unwrap_or_else(|e| e.into_inner());
+    v.retain(|(u, _)| *u != req.url);
+    v.push((req.url, from));
+    Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 fn incoming_dir() -> Option<std::path::PathBuf> {
@@ -458,6 +622,7 @@ async fn upload(headers: HeaderMap, axum::extract::Path((stage, kind)): axum::ex
         "journal" => ".dcjournal",
         "pack" => ".dcpack",
         "torrent" => ".torrent",
+        "file" => ".dcfile",
         _ => return bad("unknown part"),
     };
     if !stage_ok(&stage) {
@@ -529,6 +694,30 @@ async fn page() -> Html<&'static str> {
     Html(include_str!("../assets/remote.html"))
 }
 
+/// UDP port where a running Remote control answers "who is there?"
+/// (`sendto::discover`), so a phone finds the PC by name on the same Wi-Fi.
+pub const FIND_PORT: u16 = 8766;
+pub const FIND_ASK: &[u8] = b"DOWNLOAD-CRAFT-FIND?";
+
+async fn answer_finders(port: u16, mut stop: tokio::sync::watch::Receiver<bool>) {
+    let Ok(sock) = tokio::net::UdpSocket::bind(("0.0.0.0", FIND_PORT)).await else { return };
+    let mut buf = [0u8; 64];
+    loop {
+        tokio::select! {
+            r = sock.recv_from(&mut buf) => {
+                let Ok((n, from)) = r else { continue };
+                if &buf[..n] != FIND_ASK { continue; }
+                let scheme = if https_on() { "https" } else { "http" };
+                let answer = serde_json::json!({ "app": "download_craft", "name": crate::sendto::this_computer(), "port": port, "scheme": scheme });
+                let _ = sock.send_to(answer.to_string().as_bytes(), from).await;
+            }
+            _ = stop.changed() => {
+                if *stop.borrow() { return; }
+            }
+        }
+    }
+}
+
 /// Serve until `stop` turns true. Listens on every address of this computer
 /// (the phone is another device on the network).
 pub async fn serve(port: u16, mut stop: tokio::sync::watch::Receiver<bool>) -> Result<()> {
@@ -539,11 +728,13 @@ pub async fn serve(port: u16, mut stop: tokio::sync::watch::Receiver<bool>) -> R
         .route("/api/add", post(add))
         .route("/api/control", post(control))
         .route("/api/take", post(take))
+        .route("/api/offer", post(offer))
         .route("/api/upload/{stage}/{kind}", axum::routing::put(upload).layer(axum::extract::DefaultBodyLimit::disable()))
         .with_state(Arc::new(Shared { fails: Mutex::new((Instant::now(), 0)) }));
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
         .await
         .with_context(|| format!("port {port} is in use or blocked"))?;
+    tokio::spawn(answer_finders(port, stop.clone()));
     if https_on() {
         return serve_tls(listener, app, stop).await;
     }

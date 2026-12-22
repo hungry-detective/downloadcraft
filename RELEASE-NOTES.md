@@ -1,4 +1,88 @@
-# Download Craft 0.12.1
+# Download Craft 0.12.2
+
+## What's new
+
+- **Pair your phone and PC with a QR code.** On the PC open Settings →
+  Remote control: it shows a QR code. On the phone open Settings → Remote
+  control → Scan QR code. One scan pairs both ways, nothing to type.
+  You can also find devices on the same Wi-Fi by name.
+- **Devices have names.** Each phone and PC shows its own name (you can
+  rename it) instead of an IP address, also when you send something.
+- **Send between phone and PC.** From a download's menu: a link, a
+  finished file, or an unfinished download, which carries on from where it
+  was. A link you copy on one device can pop up on the other. The PC's Add
+  download window has a **Send to phone** button. A download that fails on
+  the phone offers "Try it on your PC instead" (the PC has yt-dlp, FFmpeg
+  and your browser's cookies).
+- **Remote control has its own Settings page** on the PC and on Android,
+  with paired devices in tidy rows.
+- **Android browser, user scripts:** `@require` libraries, `@resource`
+  files, requests to other sites (within the script's `@connect`), values
+  shared across sites, menu commands (Menu → Script commands), downloads
+  handed to Download Craft, and scripts update themselves once a day.
+  Scripts now also run inside frames, so players embedded in a page (for
+  example on IMDb) work. Each script shows its own icon.
+- **Android browser, screens:** a script editor with line numbers, undo and
+  redo, find & replace, go to line, a syntax check that names the broken
+  line, text size, wrap, and a row of code keys; History and Bookmarks with
+  site icons, days, search and an × on every row; a tabs grid with page
+  pictures; a new settings sheet; swipe down to close any sheet.
+- **The Android app updates itself.** When a new version is out, a card on
+  Home offers it: tap Update and Android's installer opens. From this
+  version on, the Android app is signed with the project's own key.
+
+## Fixes
+
+- Files sent from another device now go into their category folder
+  (Video, Music, ...), like normal downloads.
+- "Open folder" on the PC opened the Desktop for files whose folder was
+  written with forward slashes.
+- A link sent without a name was saved as `download.bin`; it keeps its
+  real name now.
+- Phone layout: Settings cards that ran off the right edge (Back up and
+  move, pairing), filter chips running to the screen's edge, radio buttons
+  not level with their text, boxes shown as squares instead of arrows.
+- The Add download window keeps itself on screen when the advanced options
+  open or close.
+
+**Android users of 0.12.1:** that preview was signed with a temporary key,
+so uninstall it once and install this APK. Updates after this one install
+in place from inside the app.
+
+## Install
+
+**Windows 10/11.** Run `DownloadCraft-0.12.2-windows-x64-setup.exe` (installs
+for your user, no administrator rights), or extract
+`DownloadCraft-0.12.2-windows-x64-portable.zip` and run `download_craft.exe`.
+Windows on ARM: `DownloadCraft-0.12.2-windows-arm64-setup.exe`; 32-bit
+Windows: `DownloadCraft-0.12.2-windows-x86-setup.exe`. Windows 7/8.1
+(64-bit): extract `DownloadCraft-0.12.2-windows-x64-win7.zip`. Already
+installed: About → Check again.
+
+**macOS 12+.** Unzip `DownloadCraft-0.12.2-macos-Universal.zip` and move
+`Download Craft.app` into Applications. This build is not notarized: right-click
+→ Open the first time.
+
+**Linux (glibc 2.28+).** x86-64: `downloadcraft_0.12.2_amd64.deb` (Ubuntu,
+Debian, Mint), `downloadcraft-0.12.2-1.x86_64.rpm` (Fedora, openSUSE),
+`downloadcraft-0.12.2-1-x86_64.pkg.tar.zst` (Arch) or
+`DownloadCraft-0.12.2-x86_64.AppImage`. ARM64:
+`downloadcraft_0.12.2_arm64.deb`, `downloadcraft-arm64-0.12.2-1.aarch64.rpm`
+or `DownloadCraft-arm64-0.12.2.AppImage`.
+
+**Android 8+ (preview).** Open `DownloadCraft-0.12.2-android.apk` on your
+phone and allow installing it.
+
+**Browser extensions.** Firefox: install
+[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
+or load `DownloadCraft-Firefox-0.11.49.xpi` from
+`about:debugging#/runtime/this-firefox`. Edge: install
+[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
+Chrome and Brave: extract `DownloadCraft-Chrome-0.11.49.zip` and load the
+extracted folder in `chrome://extensions`. With the app running, the
+extension updates itself.
+
+# Earlier: Download Craft 0.12.1
 
 ## What's new
 
@@ -53,39 +137,6 @@
   failed "finished without writing a file". Now it is named after the
   video.
 - Maximized windows on Windows 11 have square corners and no border.
-
-## Install
-
-**Windows 10/11.** Run `DownloadCraft-0.12.1-windows-x64-setup.exe` (installs
-for your user, no administrator rights), or extract
-`DownloadCraft-0.12.1-windows-x64-portable.zip` and run `download_craft.exe`.
-Windows on ARM: `DownloadCraft-0.12.1-windows-arm64-setup.exe`; 32-bit
-Windows: `DownloadCraft-0.12.1-windows-x86-setup.exe`. Windows 7/8.1
-(64-bit): extract `DownloadCraft-0.12.1-windows-x64-win7.zip`. Already
-installed: About → Check again.
-
-**macOS 12+.** Unzip `DownloadCraft-0.12.1-macos-Universal.zip` and move
-`Download Craft.app` into Applications. This build is not notarized: right-click
-→ Open the first time.
-
-**Linux (glibc 2.28+).** x86-64: `downloadcraft_0.12.1_amd64.deb` (Ubuntu,
-Debian, Mint), `downloadcraft-0.12.1-1.x86_64.rpm` (Fedora, openSUSE),
-`downloadcraft-0.12.1-1-x86_64.pkg.tar.zst` (Arch) or
-`DownloadCraft-0.12.1-x86_64.AppImage`. ARM64:
-`downloadcraft_0.12.1_arm64.deb`, `downloadcraft-arm64-0.12.1-1.aarch64.rpm`
-or `DownloadCraft-arm64-0.12.1.AppImage`.
-
-**Android 8+ (preview).** Open `DownloadCraft-0.12.1-android.apk` on your
-phone and allow installing it.
-
-**Browser extensions.** Firefox: install
-[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
-or load `DownloadCraft-Firefox-0.11.49.xpi` from
-`about:debugging#/runtime/this-firefox`. Edge: install
-[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
-Chrome and Brave: extract `DownloadCraft-Chrome-0.11.49.zip` and load the
-extracted folder in `chrome://extensions`. With the app running, the
-extension updates itself.
 
 # Earlier: Download Craft 0.12.0
 

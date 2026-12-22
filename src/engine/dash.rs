@@ -675,7 +675,7 @@ pub async fn download_dash(
     let a = audios.iter().max_by_key(|r| r.bandwidth).cloned();
     // Two representations mean a mux: make sure a merger exists before
     // spending the bandwidth (the app's own copy is fetched on demand).
-    if a.is_some() && ffmpeg_path().is_none() {
+    if a.is_some() && ffmpeg_path().is_none() && !cfg!(target_os = "android") {
         shared.set_phase("Fetching ffmpeg");
         ensure_ffmpeg(&client).await.map_err(|e| {
             anyhow!("this DASH stream has separate video + audio, and {e:#}")
@@ -691,7 +691,7 @@ pub async fn download_dash(
             })
             .unwrap_or(false);
     if a.is_some() && webmish && opts.allow_rename {
-        dest.set_extension("mkv");
+        dest.set_extension(if cfg!(target_os = "android") { "webm" } else { "mkv" });
         if let Some(name) = dest.file_name().map(|s| s.to_string_lossy().to_string()) {
             mutex_guard(&shared.resolved_name).replace(name);
         }

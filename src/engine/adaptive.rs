@@ -179,6 +179,8 @@ pub(crate) async fn download_adaptive_inner(
     // Progressive (single-file) qualities never reach this path.
     if audio_url.as_deref().map(|u| u.starts_with("http")).unwrap_or(false)
         && ffmpeg_path().is_none()
+        // Android joins them with its own muxer.
+        && !cfg!(target_os = "android")
     {
         shared.set_phase("Fetching ffmpeg");
         ensure_ffmpeg(&client).await.map_err(|e| {
@@ -221,7 +223,8 @@ pub(crate) async fn download_adaptive_inner(
             .map(|u| u.to_ascii_lowercase().contains(".webm"))
             .unwrap_or(false);
     if audio_url.is_some() && webmish && opts.allow_rename {
-        dest.set_extension("mkv");
+        // Android's muxer writes WebM, not MKV.
+        dest.set_extension(if cfg!(target_os = "android") { "webm" } else { "mkv" });
         if let Some(name) = dest.file_name().map(|s| s.to_string_lossy().to_string()) {
             mutex_guard(&shared.resolved_name).replace(name);
         }

@@ -50,6 +50,9 @@ pub(crate) async fn own_social(
             if found.audio.is_some() { ", picture and sound apart" } else { "" }
         ),
     );
+    if found.thumb.starts_with("http") {
+        mutex_guard(&shared.thumb).replace(found.thumb.clone());
+    }
     // Named after the post (a page's address is no name), as an MP4.
     let weak = dest.file_name().and_then(|n| n.to_str()).map_or(true, weak_capture_name);
     if opts.allow_rename || weak {

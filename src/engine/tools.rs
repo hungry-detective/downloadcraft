@@ -220,6 +220,18 @@ pub async fn ffmpeg_mux(
     audio: Option<&std::path::Path>,
     dest: &PathBuf,
 ) -> Result<()> {
+    // Android: its own muxer joins the picture and sound (no FFmpeg there).
+    #[cfg(target_os = "android")]
+    {
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let (v, a, d) = (video.to_path_buf(), audio.map(|a| a.to_path_buf()), dest.clone());
+        return tokio::task::spawn_blocking(move || crate::android::mux(&v, a.as_deref(), &d))
+            .await
+            .map_err(|e| anyhow!("joining the video and sound stopped: {e}"))?;
+    }
+    #[allow(unreachable_code)]
     let ff = ensure_ffmpeg(&reqwest::Client::new())
         .await
         .map_err(|e| anyhow!("cannot merge video + audio: {e:#}"))?;
@@ -713,6 +725,13 @@ pub async fn prepare_helpers() -> Vec<String> {
 }
 
 pub(crate) async fn ensure_ytdlp(client: &reqwest::Client) -> Result<std::path::PathBuf> {
+    // The desktop's yt-dlp does not run on a phone.
+    #[cfg(target_os = "android")]
+    {
+        let _ = client;
+        return Err(anyhow!("this site needs yt-dlp, which the Android app does not have: open the page in Browser, play the video and tap Download (YouTube, X, TikTok and Facebook work directly)"));
+    }
+    #[allow(unreachable_code)]
     let source=YtdlpSource::from_settings();
     let local=ytdlp_local_path().filter(|p|crate::platform::executable_file(p));
     let (existing,managed)=select_ytdlp(source,ytdlp_on_path(),ytdlp_custom_path(),local);
@@ -1051,6 +1070,14 @@ pub async fn ensure_ffmpeg(client: &reqwest::Client) -> Result<std::path::PathBu
     if let Some(p) = ffmpeg_path() {
         return Ok(p);
     }
+    // No FFmpeg on a phone: joining picture and sound uses Android's own
+    // muxer (`ffmpeg_mux`); converting (MP3, AAC) is not possible there.
+    #[cfg(target_os = "android")]
+    {
+        let _ = client;
+        return Err(anyhow!("FFmpeg is not in the Android app: pick M4A for the sound"));
+    }
+    #[allow(unreachable_code)]
     match FfmpegSource::from_settings() {
         FfmpegSource::Custom => Err(anyhow!(
             "the custom ffmpeg path in Settings no longer exists — pick it again under Settings → Download Engine"

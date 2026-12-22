@@ -427,6 +427,35 @@ impl CraftApp {
                     egui::Color32::WHITE,
                 );
                 self.hits.push((HitKind::Btn(ButtonId::AddDownload), dl_btn));
+                // Send to a paired phone or computer instead of downloading here.
+                let devices = crate::sendto::computers();
+                if !devices.is_empty() && !self.add_url.trim().is_empty() {
+                    let send_btn = egui::Rect::from_min_size(egui::pos2(dl_btn.max.x + 8.0, add_btn.min.y), egui::vec2(130.0, 36.0));
+                    let label = if devices.len() == 1 { "Send to phone" } else { "Send to\u{2026}" };
+                    dm_btn_flat(&p, &self.man, send_btn, label);
+                    let resp = ui.interact(send_btn, egui::Id::new("add_send_to"), egui::Sense::click())
+                        .on_hover_text(if devices.len() == 1 { format!("Download it on {} instead", devices[0].name) } else { "Download it on a paired device instead".into() });
+                    let mut chosen: Option<crate::sendto::Computer> = None;
+                    if devices.len() == 1 {
+                        if resp.clicked() {
+                            chosen = Some(devices[0].clone());
+                        }
+                    } else {
+                        egui::Popup::menu(&resp).show(|ui| {
+                            for d in &devices {
+                                if ui.button(&d.name).clicked() {
+                                    chosen = Some(d.clone());
+                                }
+                            }
+                        });
+                    }
+                    if let Some(to) = chosen {
+                        let name = to.name.clone();
+                        crate::sendto::send_link_in_background(self.add_url.trim().to_string(), self.add_file.trim().to_string(), self.add_quality.clone(), to);
+                        self.push_log(format!("Sent to {name}: {}", self.add_url.trim()));
+                        self.show_add = false;
+                    }
+                }
                 let cancel_btn = egui::Rect::from_min_size(
                     egui::pos2(o.x + DM_W - 17.0 - 100.0, add_btn.min.y),
                     egui::vec2(100.0, 36.0),
@@ -617,6 +646,7 @@ impl CraftApp {
         self.add_headers.clear();
         self.add_browser = None;
         self.add_page.clear();
+        self.add_thumb.clear();
         self.add_user.clear();
         self.add_pass.clear();
     }
@@ -824,6 +854,7 @@ impl CraftApp {
         );
         item.referer = self.add_referer.clone();
         item.page_url = std::mem::take(&mut self.add_page);
+        item.thumb = std::mem::take(&mut self.add_thumb);
         item.cookie = self.add_cookie.clone();
         // Captured headers belong to that one capture: never reuse them for
         // a later manual add.

@@ -32,7 +32,13 @@ const PANES: &[(&str, &str)] = &[
     ("Rules", "Categories & Rules"),
     ("Sounds", "Sounds"),
     ("Updates", "Updates"),
+    ("\u{e328}", "Remote control"), // devices: phone pairing, sending between devices, AI assistants
 ];
+
+/// Rail index of the Remote control page (its cards are drawn by the
+/// Appearance page's code, which leaves them out on its own page).
+const PANE_REMOTE: usize = 10;
+const REMOTE_CARDS: &[&str] = &["Remote control", "Send to another computer", "AI assistants"];
 
 /// Classic (the IDM-style layout): Settings is a tabbed Options dialog with
 /// group boxes, check boxes and plain buttons. Set each frame from the look.
@@ -67,6 +73,7 @@ thread_local! {
     /// While an Options page borrows cards from another page: the titles to
     /// draw (the rest, and that page's loose text, are skipped).
     static CARD_ONLY: std::cell::RefCell<Option<&'static [&'static str]>> = const { std::cell::RefCell::new(None) };
+    static CARD_SKIP: std::cell::RefCell<Option<&'static [&'static str]>> = const { std::cell::RefCell::new(None) };
     /// How many cards are open around the code running now.
     static IN_CARD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -239,6 +246,14 @@ fn find_score(query: &str, page: &str, card: &str, text: &str, extra: &str) -> O
     Some(total)
 }
 
+/// Leave `titles` out of a page's cards while `f` runs.
+fn skip_cards<R>(titles: &'static [&'static str], f: impl FnOnce() -> R) -> R {
+    let was = CARD_SKIP.with(|c| c.replace(Some(titles)));
+    let r = f();
+    CARD_SKIP.with(|c| *c.borrow_mut() = was);
+    r
+}
+
 /// Draw only `titles` of a page's cards while `f` runs.
 fn only_cards<R>(titles: &'static [&'static str], f: impl FnOnce() -> R) -> R {
     let was = CARD_ONLY.with(|c| c.replace(Some(titles)));
@@ -247,8 +262,27 @@ fn only_cards<R>(titles: &'static [&'static str], f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Cards that are about the PC (its windows, title bar, browser extension,
+/// AI apps on the desktop...): not shown on a phone.
+const PHONE_HIDDEN_CARDS: &[&str] = &[
+    "Layout", "Download list", "Interface size", "Draw with", "Window", "Portable", "Clipboard",
+    "Progress windows", "Remote control", "Send to another computer", "AI assistants", "On completion", "From the browser",
+];
+
+/// Pages a phone shows: Appearance, Download Engine, Proxy / Socks,
+/// Categories & Rules. (Progress bar and Download complete style desktop
+/// windows; Plugins, Browser Integration, Sounds and Updates are the PC's.)
+const PHONE_PANES: &[usize] = &[0, 3, 6, 7, PANE_REMOTE];
+
+/// The built-in font's name as each system knows it.
+const DEFAULT_FONT_LABEL: &str = if cfg!(windows) { "Default (Segoe UI)" } else { "Default" };
+
 fn card_hidden(title: &str) -> bool {
-    CARD_ONLY.with(|c| c.borrow().is_some_and(|t| !t.contains(&title)))
+    if cfg!(target_os = "android") && PHONE_HIDDEN_CARDS.contains(&title) {
+        return true;
+    }
+    CARD_SKIP.with(|c| c.borrow().is_some_and(|t| t.contains(&title)))
+        || CARD_ONLY.with(|c| c.borrow().is_some_and(|t| !t.contains(&title)))
 }
 
 /// Text outside any card while a page lends only some of its cards.
@@ -1333,7 +1367,7 @@ impl eframe::App for SettingsApp {
         crate::platform::frame_cap(ctx);
         // The saved interface size (what Save stored), not the slider being
         // dragged: the window would otherwise jump under the pointer.
-        let zoom = settings_scale();
+        let zoom = if cfg!(target_os = "android") { 1.12 } else { settings_scale() };
         if (ctx.zoom_factor() - zoom).abs() > 0.001 {
             ctx.set_zoom_factor(zoom);
         }
@@ -1434,6 +1468,13 @@ impl eframe::App for SettingsApp {
             }
         }
 
+        // A phone: its own screen layout (no window title bar or side rail).
+        #[cfg(target_os = "android")]
+        {
+            self.phone_frame(ctx);
+            return;
+        }
+        #[allow(unreachable_code)]
         if !crate::platform::system_title_bar() {
             own_title_bar(ctx);
         }
@@ -1460,7 +1501,8 @@ impl eframe::App for SettingsApp {
                     for i in 0..PANES.len() {
                         INDEXING.with(|c| c.set(Some(i)));
                         match i {
-                            0 => self.pane_appearance(ui),
+                            0 => skip_cards(REMOTE_CARDS, || self.pane_appearance(ui)),
+                            PANE_REMOTE => only_cards(REMOTE_CARDS, || self.pane_appearance(ui)),
                             1 => self.pane_progress_bar(ui),
                             2 => self.pane_complete_window(ui),
                             3 => self.pane_engine(ui),
@@ -1581,7 +1623,8 @@ impl eframe::App for SettingsApp {
                     .show(&mut body_ui, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
                         match pane {
-                            0 => self.pane_appearance(ui),
+                            0 => skip_cards(REMOTE_CARDS, || self.pane_appearance(ui)),
+                            PANE_REMOTE => only_cards(REMOTE_CARDS, || self.pane_appearance(ui)),
                             1 => self.pane_progress_bar(ui),
                             2 => self.pane_complete_window(ui),
                             3 => self.pane_engine(ui),
@@ -1604,7 +1647,143 @@ impl eframe::App for SettingsApp {
     }
 }
 
+/// The phone's Settings shows its page list (true) or one page.
+#[cfg(target_os = "android")]
+static PHONE_LIST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 impl SettingsApp {
+    /// Settings on a phone: a top bar with Back and the page's name, the
+    /// list of pages (big rows) or one page across the whole width, and
+    /// Save at the bottom. Android's Back goes from a page to the list, then
+    /// closes Settings.
+    #[cfg(target_os = "android")]
+    fn phone_frame(&mut self, ctx: &egui::Context) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let t = tok();
+        ctx.style_mut(|s| {
+            s.spacing.interact_size.y = 36.0;
+            s.spacing.button_padding = Vec2::new(12.0, 8.0);
+        });
+        if !PHONE_PANES.contains(&self.pane) {
+            self.pane = PHONE_PANES[0];
+            PHONE_LIST.store(true, Relaxed);
+        }
+        let mut list = PHONE_LIST.load(Relaxed);
+        let back_key = ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::BrowserBack));
+        if back_key && !list {
+            crate::android::back_used();
+            PHONE_LIST.store(true, Relaxed);
+            list = true;
+        }
+        let mut go_back = false;
+        egui::TopBottomPanel::top("phone_settings_top")
+            .exact_height(60.0)
+            .frame(egui::Frame::new().fill(t.bg).inner_margin(egui::Margin::symmetric(8, 0)))
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                let r = ui.max_rect();
+                let b = Rect::from_center_size(egui::pos2(r.left() + 24.0, r.center().y), Vec2::splat(44.0));
+                let resp = ui.interact(b, egui::Id::new("phone_settings_back"), Sense::click());
+                let p = ui.painter();
+                if resp.is_pointer_button_down_on() {
+                    p.circle_filled(b.center(), 22.0, t.hover);
+                }
+                // A left arrow.
+                let c = b.center();
+                let st = Stroke::new(2.4_f32, t.text);
+                p.line_segment([c + Vec2::new(8.0, 0.0), c + Vec2::new(-8.0, 0.0)], st);
+                p.line_segment([c + Vec2::new(-8.0, 0.0), c + Vec2::new(-1.0, -7.0)], st);
+                p.line_segment([c + Vec2::new(-8.0, 0.0), c + Vec2::new(-1.0, 7.0)], st);
+                let title = if list { crate::i18n::t("Settings") } else { crate::i18n::t(PANES[self.pane].1) };
+                p.stext(egui::pos2(b.right() + 10.0, r.center().y), Align2::LEFT_CENTER, title, semi(19.0), t.text);
+                if resp.clicked() {
+                    go_back = true;
+                }
+            });
+        if go_back {
+            if list {
+                close_settings(ctx);
+            } else {
+                PHONE_LIST.store(true, Relaxed);
+            }
+            return;
+        }
+        let mut save_now = false;
+        egui::TopBottomPanel::bottom("phone_settings_foot")
+            .exact_height(if self.notice.is_empty() { 72.0 } else { 96.0 })
+            .frame(egui::Frame::new().fill(t.bg).inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 12 }))
+            .show_separator_line(true)
+            .show(ctx, |ui| {
+                if !self.notice.is_empty() {
+                    ui.label(egui::RichText::new(&self.notice).size(13.0).color(t.muted));
+                    ui.add_space(4.0);
+                }
+                let w = ui.available_width();
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 48.0), Sense::click());
+                let fill = if resp.is_pointer_button_down_on() { wash(t.accent, 200) } else { t.accent };
+                ui.painter().rect_filled(rect, 24.0, fill);
+                ui.painter().stext(rect.center(), Align2::CENTER_CENTER, crate::i18n::t("Save"), semi(16.0), Color32::WHITE);
+                if resp.clicked() {
+                    save_now = true;
+                }
+            });
+        if save_now {
+            let saved = save(&self.s);
+            self.notice = if saved { "Saved".to_string() } else { "Could not write settings.".to_string() };
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(t.bg).inner_margin(egui::Margin { left: 12, right: 12, top: 4, bottom: 0 }))
+            .show(ctx, |ui| {
+                if list {
+                    egui::ScrollArea::vertical().id_salt("phone_settings_list").auto_shrink([false, false]).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 6.0);
+                        for &i in PHONE_PANES {
+                            let (glyph, name) = PANES[i];
+                            let w = ui.available_width();
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 58.0), Sense::click());
+                            let p = ui.painter();
+                            p.rect_filled(rect, 14.0, if resp.is_pointer_button_down_on() { t.hover } else { t.card });
+                            let ic = egui::pos2(rect.left() + 28.0, rect.center().y);
+                            if glyph.chars().count() == 1 {
+                                p.stext(ic, Align2::CENTER_CENTER, glyph, crate::fonts::icon(20.0), t.accent);
+                            } else {
+                                crate::app::line_icon(p, ic, 20.0, glyph, t.accent);
+                            }
+                            p.stext(egui::pos2(rect.left() + 56.0, rect.center().y), Align2::LEFT_CENTER, crate::i18n::t(name), reg(16.0), t.text);
+                            // A chevron.
+                            let c = egui::pos2(rect.right() - 20.0, rect.center().y);
+                            let st = Stroke::new(2.0_f32, t.muted);
+                            p.line_segment([c + Vec2::new(-3.0, -6.0), c + Vec2::new(3.0, 0.0)], st);
+                            p.line_segment([c + Vec2::new(3.0, 0.0), c + Vec2::new(-3.0, 6.0)], st);
+                            if resp.clicked() {
+                                self.pane = i;
+                                PHONE_LIST.store(false, Relaxed);
+                            }
+                        }
+                        ui.add_space(10.0);
+                        hint(ui, "Settings that are only about the PC (windows, the browser extension, helpers, updates) are not shown on the phone.");
+                    });
+                } else {
+                    let pane = self.pane;
+                    egui::ScrollArea::vertical()
+                        .id_salt(("phone_settings_scroll", pane))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_max_width(ui.available_width());
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                            match pane {
+                                0 => skip_cards(REMOTE_CARDS, || self.pane_appearance(ui)),
+                                3 => self.pane_engine(ui),
+                                6 => self.pane_proxy(ui),
+                                PANE_REMOTE => phone_remote_page(ui),
+                                _ => self.pane_rules(ui),
+                            }
+                            ui.add_space(24.0);
+                        });
+                }
+            });
+    }
+
     /// "Find a setting" results in the rail: each the setting's words and,
     /// under them, its page and card. Returns the (page, card) clicked.
     fn find_results(&mut self, ui: &mut Ui) -> Option<(usize, String)> {
@@ -1742,10 +1921,10 @@ impl SettingsApp {
                             ui.add_space(4.0);
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
                             match sub {
-                                0 => self.pane_appearance(ui),
+                                0 => skip_cards(REMOTE_CARDS, || self.pane_appearance(ui)),
                                 1 => self.pane_plugins(ui),
                                 2 => self.pane_updates(ui),
-                                3 => only_cards(&["Remote control", "AI assistants"], || self.pane_appearance(ui)),
+                                3 => only_cards(REMOTE_CARDS, || self.pane_appearance(ui)),
                                 4 => self.idm_keys(ui),
                                 5 => only_cards(&["Progress windows"], || self.pane_appearance(ui)),
                                 6 => only_cards(&["On completion"], || self.pane_engine(ui)),
@@ -2683,53 +2862,379 @@ fn cat_dir(save_dir: &str, folder: &str) -> String {
 }
 
 /// Connection exceptions: (server, connections), kept as "host=n;host=n".
+/// The phone's Remote control page: computers may send to it, its address
+/// and pairing code, then pairing with computers (shared with the PC).
+static PHONE_FOUND: std::sync::Mutex<Option<Vec<(String, String)>>> = std::sync::Mutex::new(None);
+static PHONE_FINDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A full-width button on the phone page.
+fn wide_button(ui: &mut Ui, label: &str, primary: bool) -> egui::Response {
+    let t = tok();
+    let text = egui::RichText::new(crate::i18n::t(label)).font(semi(13.0)).color(if primary { egui::Color32::WHITE } else { t.text });
+    let mut b = egui::Button::new(text).corner_radius(22.0);
+    if primary {
+        b = b.fill(t.accent);
+    }
+    ui.add_sized([ui.available_width(), 44.0], b)
+}
+
+/// A small pill button of a fixed size (phone rows).
+fn small_pill(ui: &mut Ui, label: &str, size: Vec2, danger: bool) -> egui::Response {
+    let t = tok();
+    let col = if danger { egui::Color32::from_rgb(0xF8, 0x71, 0x71) } else { t.text };
+    ui.add_sized(size, egui::Button::new(egui::RichText::new(crate::i18n::t(label)).font(reg(12.0)).color(col)).corner_radius(14.0))
+}
+
+/// A device row: a round letter badge, the name, the address under it.
+fn device_row(ui: &mut Ui, name: &str, addr: &str) -> egui::Response {
+    let t = tok();
+    let w = ui.available_width();
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 52.0), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(r, 12.0, ui.visuals().widgets.hovered.weak_bg_fill);
+    }
+    let c = egui::pos2(r.left() + 22.0, r.center().y);
+    p.circle_filled(c, 18.0, t.accent.gamma_multiply(0.25));
+    let letter: String = name.chars().next().map(|ch| ch.to_uppercase().collect()).unwrap_or_default();
+    p.text(c, egui::Align2::CENTER_CENTER, letter, semi(15.0), t.accent);
+    let x = r.left() + 50.0;
+    let fit = |s: &str, max: usize| if s.chars().count() > max { format!("{}…", s.chars().take(max - 1).collect::<String>()) } else { s.to_string() };
+    let max = ((w - 60.0) / 8.0).max(8.0) as usize;
+    p.text(egui::pos2(x, r.center().y - 9.0), egui::Align2::LEFT_CENTER, fit(name, max), semi(14.0), t.text);
+    p.text(egui::pos2(x, r.center().y + 11.0), egui::Align2::LEFT_CENTER, fit(addr, max + 6), reg(11.5), t.text2);
+    resp
+}
+
+fn phone_remote_page(ui: &mut Ui) {
+    let t = tok();
+    let host_of = |a: &str| a.split("://").nth(1).unwrap_or(a).to_string();
+    let mut open = true;
+    card(ui, "This phone", None, &mut open, |ui| {
+        let mut on = crate::model::ui_pref_bool("remote_enabled", false);
+        switch_row(ui, "phone_remote_on", &mut on, "Computers can send to this phone", "Links, unfinished downloads and files from your paired computers (same Wi-Fi).");
+        if on != crate::model::ui_pref_bool("remote_enabled", false) {
+            crate::model::ui_pref_set_bool("remote_enabled", on);
+        }
+        ui.add_space(6.0);
+        let mut mine = crate::model::ui_pref_str("device_name", "");
+        let shown = crate::sendto::this_computer();
+        let mut c = field_row(ui, "phone_name", "Phone name", None, Some("Computers see this phone by this name."));
+        if input_box(&mut c, "phone_name_in", &mut mine, 2000.0, false, false, &shown).changed() {
+            crate::model::ui_pref_set_str("device_name", mine.trim());
+        }
+        if on {
+            ui.add_space(8.0);
+            match crate::remote::current_code() {
+                Some((code, left)) => {
+                    wrapped(ui, &format!("Pairing code  {code}"), semi(18.0), t.accent);
+                    wrapped(ui, &format!("Type it on the computer within {} min.", (left + 59) / 60), reg(11.5), t.text2);
+                }
+                None => {
+                    if wide_button(ui, "Show a pairing code", false).clicked() {
+                        crate::remote::new_code();
+                    }
+                }
+            }
+        }
+    });
+
+    let pcs = crate::sendto::computers();
+    if !pcs.is_empty() {
+        let mut open = true;
+        card(ui, "Paired computers", None, &mut open, |ui| {
+            let rn_id = egui::Id::new("phone_rename");
+            let mut renaming: Option<(String, String)> = ui.data(|d| d.get_temp(rn_id)).flatten();
+            for (i, c) in pcs.iter().enumerate() {
+                if i > 0 {
+                    ui.separator();
+                }
+                let editing = renaming.as_ref().is_some_and(|(a, _)| *a == c.address);
+                if editing {
+                    if let Some((_, text)) = renaming.as_mut() {
+                        let mut f = field_row(ui, "phone_rename", "New name", None, None);
+                        input_box(&mut f, "phone_rename_in", text, 2000.0, false, false, "Name");
+                    }
+                    let typed = renaming.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();
+                    let mut done = false;
+                    ui.columns(2, |cols| {
+                        if wide_button(&mut cols[0], "Save", true).clicked() {
+                            crate::sendto::rename(&c.address, typed.trim());
+                            done = true;
+                        }
+                        if wide_button(&mut cols[1], "Cancel", false).clicked() {
+                            done = true;
+                        }
+                    });
+                    if done {
+                        renaming = None;
+                    }
+                } else {
+                    // Name and address on the left; Rename over Remove on the right.
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let bw = 96.0;
+                        let w = (ui.available_width() - bw - 8.0).max(120.0);
+                        ui.allocate_ui(Vec2::new(w, 66.0), |ui| {
+                            ui.add_space(7.0);
+                            device_row(ui, &c.name, &host_of(&c.address));
+                        });
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            if small_pill(ui, "Rename", Vec2::new(bw, 30.0), false).clicked() {
+                                renaming = Some((c.address.clone(), c.name.clone()));
+                            }
+                            if small_pill(ui, "Remove", Vec2::new(bw, 30.0), true).clicked() {
+                                crate::sendto::forget(&c.address);
+                            }
+                        });
+                    });
+                }
+            }
+            ui.data_mut(|d| d.insert_temp(rn_id, renaming));
+        });
+    }
+
+    let mut open = true;
+    card(ui, "Add a computer", None, &mut open, |ui| {
+        let id = egui::Id::new("phone_pair_form");
+        let (mut addr, mut code, mut name, mut note, mut typing): (String, String, String, String, bool) = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+        let finding = PHONE_FINDING.load(std::sync::atomic::Ordering::Relaxed);
+        let mut find_now = false;
+        ui.columns(2, |cols| {
+            if wide_button(&mut cols[0], "Scan QR code", true).clicked() {
+                #[cfg(target_os = "android")]
+                let _ = crate::android::call("scan_qr", &[]);
+            }
+            if wide_button(&mut cols[1], if finding { "Looking\u{2026}" } else { "Find on Wi-Fi" }, false).clicked() && !finding {
+                find_now = true;
+            }
+        });
+        ui.add_space(8.0);
+        wrapped(ui, "Scan the QR code on the PC (Settings > Remote control), or find it on the same Wi-Fi and type its code.", reg(11.5), t.text2);
+        ui.add_space(10.0);
+        if find_now {
+            PHONE_FINDING.store(true, std::sync::atomic::Ordering::Relaxed);
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let v = crate::sendto::discover();
+                // A paired computer still known by its address gets its own name.
+                for c in crate::sendto::computers() {
+                    let host = c.address.split("://").nth(1).unwrap_or(&c.address).split(':').next().unwrap_or("").to_string();
+                    if c.name == host {
+                        if let Some((n, _)) = v.iter().find(|(_, a)| *a == c.address) {
+                            crate::sendto::rename(&c.address, n);
+                        }
+                    }
+                }
+                *PHONE_FOUND.lock().unwrap() = Some(v);
+                PHONE_FINDING.store(false, std::sync::atomic::Ordering::Relaxed);
+                ctx.request_repaint();
+            });
+        }
+        if finding {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        let found = PHONE_FOUND.lock().unwrap().clone();
+        if let Some(found) = found {
+            let paired: Vec<String> = pcs.iter().map(|c| c.address.clone()).collect();
+            let fresh: Vec<_> = found.iter().filter(|(_, a)| !paired.contains(a)).collect();
+            if fresh.is_empty() {
+                wrapped(ui, if found.is_empty() { "No computer answered. Turn on Remote control on the PC, same Wi-Fi." } else { "Every computer found is already paired." }, reg(11.5), t.text2);
+            }
+            for (n, a) in fresh {
+                if device_row(ui, n, &host_of(a)).on_hover_text("Pair with this one").clicked() {
+                    addr = host_of(a);
+                    name = n.clone();
+                    typing = true;
+                    note = format!("Now type the pairing code {n} shows.");
+                }
+            }
+        }
+        ui.add_space(6.0);
+        if !typing {
+            if wide_button(ui, "Type the address instead", false).clicked() {
+                typing = true;
+            }
+        } else {
+            let mut c = field_row(ui, "phone_addr", "Address", None, None);
+            input_box(&mut c, "phone_addr_in", &mut addr, 2000.0, false, false, "192.168.1.20:8765");
+            let mut c = field_row(ui, "phone_code", "Pairing code", None, None);
+            input_box(&mut c, "phone_code_in", &mut code, 2000.0, false, false, "6 digits from the computer");
+            let mut c = field_row(ui, "phone_pname", "Name (you can leave it empty)", None, None);
+            input_box(&mut c, "phone_pname_in", &mut name, 2000.0, false, false, "e.g. Living room PC");
+            ui.add_space(6.0);
+            let ready = !addr.trim().is_empty() && code.trim().len() >= 4;
+            if ui.add_enabled_ui(ready, |ui| wide_button(ui, "Pair", true)).inner.clicked() {
+                note = match crate::sendto::pair(&addr, &code, &name) {
+                    Ok(c) => {
+                        code.clear();
+                        addr.clear();
+                        name.clear();
+                        typing = false;
+                        format!("Paired with {}.", c.name)
+                    }
+                    Err(e) => format!("Could not pair: {e:#}"),
+                };
+            }
+        }
+        if !note.is_empty() {
+            wrapped(ui, &note, semi(12.0), t.accent);
+        }
+        ui.add_space(8.0);
+        let mut offer = crate::model::ui_pref_bool("offer_copied_links", true);
+        switch_row(ui, "phone_offer_links", &mut offer, "Offer copied links to my computers", "A link you copy here can be downloaded on a paired computer.");
+        if offer != crate::model::ui_pref_bool("offer_copied_links", true) {
+            crate::model::ui_pref_set_bool("offer_copied_links", offer);
+        }
+        ui.data_mut(|d| d.insert_temp(id, (addr, code, name, note, typing)));
+    });
+}
+
+/// A QR code drawn as squares on white (pairing).
+fn qr_box(ui: &mut Ui, text: &str, side: f32) {
+    let Some((w, dark)) = crate::remote::qr_squares(text) else { return };
+    let side = side.min(ui.available_width());
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(r, 8.0, egui::Color32::WHITE);
+    let quiet = 2.0;
+    let cell = side / (w as f32 + quiet * 2.0);
+    for y in 0..w {
+        for x in 0..w {
+            if dark[y * w + x] {
+                let min = egui::pos2(r.left() + (x as f32 + quiet) * cell, r.top() + (y as f32 + quiet) * cell);
+                p.rect_filled(egui::Rect::from_min_size(min, Vec2::splat(cell + 0.5)), 0.0, egui::Color32::BLACK);
+            }
+        }
+    }
+}
+
 /// Settings → Remote control → "Send to another computer": pair with
 /// another Download Craft by its address and pairing code; paired ones
 /// appear in each download's right-click menu under "Send to".
 fn send_to_ui(ui: &mut Ui) {
+    let t = tok();
     let id = egui::Id::new("sendto_form");
     let (mut addr, mut code, mut name, mut note): (String, String, String, String) = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-    ui.label(
-        egui::RichText::new("On the other computer turn on Remote control here and note its address and pairing code. Then a download's right-click menu has Send to: unfinished ones go with what was downloaded so far, and leave this list.")
-            .small()
-            .weak(),
-    );
-    ui.add_space(6.0);
-    egui::Grid::new("sendto_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-        ui.label("Address");
-        ui.add(egui::TextEdit::singleline(&mut addr).desired_width(220.0).hint_text("192.168.1.20:8765"));
-        ui.end_row();
-        ui.label("Pairing code");
-        ui.add(egui::TextEdit::singleline(&mut code).desired_width(90.0).hint_text("123456"));
-        ui.end_row();
-        ui.label("Name");
-        ui.add(egui::TextEdit::singleline(&mut name).desired_width(220.0).hint_text("Living room PC"));
-        ui.end_row();
+    let host_of = |a: &str| a.split("://").nth(1).unwrap_or(a).to_string();
+    hint(ui, "Pair once, then a download's right-click menu has Send to: unfinished ones carry on there from where they are, finished files are copied.");
+    ui.add_space(8.0);
+    let mut mine = crate::model::ui_pref_str("device_name", "");
+    let shown = crate::sendto::this_computer();
+    let mut c = field_row(ui, "sendto_myname", "This computer's name", None, Some("Phones and other computers see it by this name."));
+    if input_box(&mut c, "sendto_myname_in", &mut mine, 260.0, false, false, &shown).changed() {
+        crate::model::ui_pref_set_str("device_name", mine.trim());
+    }
+    let mut offer = crate::model::ui_pref_bool("offer_copied_links", true);
+    switch_row(ui, "sendto_offer", &mut offer, "Offer copied links to my phones", "A download link you copy here pops up on your paired phones.");
+    if offer != crate::model::ui_pref_bool("offer_copied_links", true) {
+        crate::model::ui_pref_set_bool("offer_copied_links", offer);
+    }
+
+    // Paired devices.
+    let pcs = crate::sendto::computers();
+    if !pcs.is_empty() {
+        ui.add_space(12.0);
+        sec_head(ui, "Paired devices");
+        let rn_id = egui::Id::new("sendto_rename");
+        let mut renaming: Option<(String, String)> = ui.data(|d| d.get_temp(rn_id)).flatten();
+        for c in &pcs {
+            let editing = renaming.as_ref().is_some_and(|(a, _)| *a == c.address);
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 190.0).max(140.0);
+                if editing {
+                    ui.allocate_ui(Vec2::new(w, 52.0), |ui| {
+                        if let Some((_, text)) = renaming.as_mut() {
+                            input_box(ui, "sendto_rename_in", text, w, false, false, "Name");
+                        }
+                    });
+                    if button(ui, "Save", true).clicked() {
+                        if let Some((a, text)) = renaming.take() {
+                            crate::sendto::rename(&a, text.trim());
+                        }
+                    }
+                    if button(ui, "Cancel", false).clicked() {
+                        renaming = None;
+                    }
+                } else {
+                    ui.allocate_ui(Vec2::new(w, 52.0), |ui| device_row(ui, &c.name, &host_of(&c.address)));
+                    if button(ui, "Rename", false).clicked() {
+                        renaming = Some((c.address.clone(), c.name.clone()));
+                    }
+                    if button(ui, "Forget", false).clicked() {
+                        crate::sendto::forget(&c.address);
+                    }
+                }
+            });
+        }
+        ui.data_mut(|d| d.insert_temp(rn_id, renaming));
+    }
+
+    // Pair with a device.
+    ui.add_space(12.0);
+    sec_head(ui, "Pair with a phone or computer");
+    let finding = PHONE_FINDING.load(std::sync::atomic::Ordering::Relaxed);
+    ui.horizontal(|ui| {
+        if button(ui, if finding { "Looking\u{2026}" } else { "Find devices on this network" }, false).clicked() && !finding {
+            PHONE_FINDING.store(true, std::sync::atomic::Ordering::Relaxed);
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let v = crate::sendto::discover();
+                for c in crate::sendto::computers() {
+                    let host = c.address.split("://").nth(1).unwrap_or(&c.address).split(':').next().unwrap_or("").to_string();
+                    if c.name == host {
+                        if let Some((n, _)) = v.iter().find(|(_, a)| *a == c.address) {
+                            crate::sendto::rename(&c.address, n);
+                        }
+                    }
+                }
+                *PHONE_FOUND.lock().unwrap() = Some(v);
+                PHONE_FINDING.store(false, std::sync::atomic::Ordering::Relaxed);
+                ctx.request_repaint();
+            });
+        }
     });
-    if ui.add_enabled(!addr.trim().is_empty() && code.trim().len() >= 4, egui::Button::new("Pair")).clicked() {
+    if finding {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+    }
+    let found = PHONE_FOUND.lock().unwrap().clone();
+    if let Some(found) = found {
+        let paired: Vec<String> = pcs.iter().map(|c| c.address.clone()).collect();
+        let fresh: Vec<_> = found.iter().filter(|(_, a)| !paired.contains(a)).collect();
+        if fresh.is_empty() {
+            hint(ui, if found.is_empty() { "No device answered: turn on Remote control there, on the same network." } else { "Every device found is already paired." });
+        }
+        for (n, a) in fresh {
+            if device_row(ui, n, &host_of(a)).on_hover_text("Pair with this one").clicked() {
+                addr = host_of(a);
+                name = n.clone();
+                note = format!("Now type the pairing code {n} shows.");
+            }
+        }
+    }
+    ui.add_space(6.0);
+    let mut c = field_row(ui, "sendto_addr", "Address", None, None);
+    input_box(&mut c, "sendto_addr_in", &mut addr, 260.0, false, false, "192.168.1.20:8765");
+    let mut c = field_row(ui, "sendto_code", "Pairing code", None, None);
+    input_box(&mut c, "sendto_code_in", &mut code, 260.0, false, false, "6 digits shown there");
+    let mut c = field_row(ui, "sendto_name", "Name (optional)", None, None);
+    input_box(&mut c, "sendto_name_in", &mut name, 260.0, false, false, "e.g. My phone");
+    let mut c = field_row(ui, "sendto_pair", "", None, None);
+    let ready = !addr.trim().is_empty() && code.trim().len() >= 4;
+    if c.add_enabled_ui(ready, |ui| button(ui, "Pair", true)).inner.clicked() {
         note = match crate::sendto::pair(&addr, &code, &name) {
-            Ok(c) => {
+            Ok(p) => {
                 code.clear();
-                format!("Paired with {}.", c.name)
+                addr.clear();
+                name.clear();
+                format!("Paired with {}.", p.name)
             }
             Err(e) => format!("Could not pair: {e:#}"),
         };
     }
     if !note.is_empty() {
-        ui.label(egui::RichText::new(&note).small());
-    }
-    let pcs = crate::sendto::computers();
-    if !pcs.is_empty() {
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new("Paired computers:").small().weak());
-        for c in pcs {
-            ui.horizontal(|ui| {
-                ui.label(format!("{}  \u{b7}  {}", c.name, c.address));
-                if ui.small_button("Forget").clicked() {
-                    crate::sendto::forget(&c.address);
-                }
-            });
-        }
+        wrapped(ui, &note, semi(11.0), t.accent);
     }
     ui.data_mut(|d| d.insert_temp(id, (addr, code, name, note)));
 }
@@ -4198,6 +4703,30 @@ fn field_row(
     index_note(label);
     let t = tok();
     let full = ui.available_width();
+    // A phone is too narrow for two columns: the label on top, the control
+    // across the whole width under it, then its hint.
+    if cfg!(target_os = "android") {
+        let ctrl_h: f32 = 34.0;
+        let (lfont, lcol) = legible(label, reg(11.0), t.text2);
+        let lsz = crate::shaped::measure(ui.painter(), label, &lfont, Some(full));
+        let (lrect, _) = ui.allocate_exact_size(Vec2::new(full, lsz.y + 4.0), Sense::hover());
+        crate::shaped::paint(ui.painter(), lrect.min, label, &lfont, lcol, Some(full));
+        let (crect, _) = ui.allocate_exact_size(Vec2::new(full, ctrl_h), Sense::hover());
+        if let Some(h) = hint_text {
+            let (hfont, hcol) = legible(h, reg(9.5), t.muted);
+            let hsz = crate::shaped::measure(ui.painter(), h, &hfont, Some(full));
+            ui.add_space(6.0);
+            let (hrect, _) = ui.allocate_exact_size(Vec2::new(full, hsz.y), Sense::hover());
+            crate::shaped::paint(ui.painter(), hrect.min, h, &hfont, hcol, Some(full));
+        }
+        ui.add_space(12.0);
+        return ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(("field", id_salt))
+                .max_rect(crect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+    }
     let label_w = 138.0_f32.min((full * 0.42).max(92.0));
     let gap = 11.0;
     let ctrl_w = (full - label_w - gap).max(60.0);
@@ -4264,6 +4793,8 @@ fn input_box(
     } else {
         reg(11.0)
     };
+    // Never wider than the room there is (a phone's narrow rows).
+    let w = w.min(ui.available_width().max(60.0));
     let text_w = (w - 18.0).max(16.0);
     let out = egui::Frame::new()
         .fill(t.input)
@@ -4941,9 +5472,12 @@ fn loc_option(
             ui.spacing_mut().item_spacing.x = 9.0;
             ui.horizontal_top(|ui| {
                 // Painted radio: the filled dot is the whole "active" signal.
-                let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                // As tall as the title row beside it (a tap-sized row on a
+                // phone), so the circle sits level with the title.
+                let row_h = ui.spacing().interact_size.y.max(14.0);
+                let (r, _) = ui.allocate_exact_size(Vec2::new(14.0, row_h), Sense::hover());
                 let p = ui.painter();
-                let c = egui::pos2(r.center().x, r.center().y + 1.0);
+                let c = r.center();
                 p.circle_stroke(
                     c,
                     6.0,
@@ -5224,8 +5758,10 @@ impl SettingsApp {
         self.s.hide_col_icons = hide_icons;
 
         // ---- Interface size: the main window's text, icons and spacing ----
+        // (Not on a phone: Android's display size scales the app there.)
         let mut open_size = true;
         let scale = &mut self.s.ui_scale;
+        if !cfg!(target_os = "android") {
         card(ui, "Interface size", None, &mut open_size, |ui| {
             let mut apply = false;
             ui.horizontal(|ui| {
@@ -5253,6 +5789,7 @@ impl SettingsApp {
             ui.add_space(4.0);
             hint(ui, "Text, icons and spacing of the main window and this Settings window, from 75% to 300% (Ctrl + and Ctrl - in the main window too). The main window grows with it. Applies as soon as you let go of the slider.");
         });
+        }
 
         // ---- Draw with: the graphics the windows are drawn with ----
         #[cfg(windows)]
@@ -5365,7 +5902,7 @@ impl SettingsApp {
         let shown = {
             let f = self.s.ui_font.trim();
             if f.is_empty() {
-                "Default (Segoe UI)".to_string()
+                DEFAULT_FONT_LABEL.to_string()
             } else if std::path::Path::new(f).is_file() {
                 std::fs::read(f)
                     .ok()
@@ -5397,7 +5934,7 @@ impl SettingsApp {
                         ui.add(egui::TextEdit::singleline(filter).hint_text("Search fonts").desired_width(200.0));
                         let q = filter.trim().to_lowercase();
                         let hit = |name: &str| q.is_empty() || name.to_lowercase().contains(&q);
-                        if hit("default") && ui.selectable_label(shown.starts_with("Default"), "Default (Segoe UI)").clicked() {
+                        if hit("default") && ui.selectable_label(shown.starts_with("Default"), DEFAULT_FONT_LABEL).clicked() {
                             pick = Some(String::new());
                         }
                         ui.label(egui::RichText::new("Free fonts (downloaded once)").small().weak());
@@ -5505,10 +6042,20 @@ impl SettingsApp {
                         "fa" => "Persian",
                         _ => name.as_str(),
                     };
-                    let drawable = crate::shaped::needs_shaping(name)
+                    // A phone has every script's font: load it and let egui
+                    // draw the name (the desktop shaper measures it short there).
+                    let phone = cfg!(target_os = "android");
+                    if phone {
+                        crate::fonts::ensure_text(ui.ctx(), name);
+                    }
+                    let drawable = (!phone && crate::shaped::needs_shaping(name))
                         || ui.fonts(|f| f.has_glyphs(&font, name));
                     let name = if drawable { name } else { &english.to_string() };
-                    let tsz = crate::shaped::measure(ui.painter(), name, &font, None);
+                    let plain = phone.then(|| ui.painter().layout_no_wrap(name.to_string(), font.clone(), if on { t.text } else { t.text2 }));
+                    let tsz = match &plain {
+                        Some(g) => g.size(),
+                        None => crate::shaped::measure(ui.painter(), name, &font, None),
+                    };
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(tsz.x + 22.0, 28.0), Sense::click());
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     let p = ui.painter();
@@ -5519,7 +6066,12 @@ impl SettingsApp {
                         Stroke::new(1.0_f32, if on { t.accent } else { t.btn_bd }),
                         StrokeKind::Inside,
                     );
-                    crate::shaped::paint(p, rect.center() - tsz / 2.0, name, &font, if on { t.text } else { t.text2 }, None);
+                    match plain {
+                        Some(g) => p.galley(rect.center() - tsz / 2.0, g, t.text),
+                        None => {
+                            crate::shaped::paint(p, rect.center() - tsz / 2.0, name, &font, if on { t.text } else { t.text2 }, None);
+                        }
+                    }
                     if resp.clicked() && !on {
                         picked = Some(code.clone());
                     }
@@ -5661,95 +6213,101 @@ impl SettingsApp {
                 "A page on this computer that a phone or another computer on the same network opens: see the downloads, add links and magnets, pause, resume and remove. Each device pairs once with a code.",
             );
             if on {
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 let port = port_text.trim().parse::<u16>().ok().filter(|p| *p >= 1024).unwrap_or(crate::remote::DEFAULT_PORT);
-                let mut c = field_row(ui, "remote_port", "Port", None, Some("1024 to 65535. Allow it through the firewall if Windows asks."));
-                input_box(&mut c, "remote_port_in", port_text, 90.0, true, false, &crate::remote::DEFAULT_PORT.to_string());
-                ui.add_space(6.0);
-                let mut https = crate::model::ui_pref_bool("remote_https", false);
-                switch_row(
-                    ui,
-                    "remote_https",
-                    &mut https,
-                    "Use HTTPS",
-                    "Encrypts the page with this computer's own certificate. The phone warns about it once: check that the fingerprint below matches, then continue.",
-                );
-                if https != crate::model::ui_pref_bool("remote_https", false) {
-                    crate::model::ui_pref_set_bool("remote_https", https);
-                }
+                let https = crate::model::ui_pref_bool("remote_https", false);
                 let host = crate::remote::lan_address().unwrap_or_else(|| "this-computer".into());
                 let scheme = if https { "https" } else { "http" };
-                wrapped(ui, &format!("Open on the phone:  {scheme}://{host}:{port}/"), semi(12.0), t.text);
-                if https {
-                    if let Some(fp) = crate::remote::fingerprint() {
-                        wrapped(ui, &format!("Certificate fingerprint (SHA-256): {fp}"), reg(10.0), t.text2);
-                    }
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    match crate::remote::current_code() {
-                        Some((code, left)) => {
-                            wrapped(ui, &format!("Pairing code:  {code}   ({} min left, works once)", (left + 59) / 60), semi(12.0), t.accent);
+                let base = format!("{scheme}://{host}:{port}");
+                // Pair a phone: the code on the left, its QR code on the right.
+                let link = crate::remote::pair_link();
+                ui.horizontal_top(|ui| {
+                    let qr = 128.0;
+                    let left_w = (ui.available_width() - if link.is_some() { qr + 18.0 } else { 0.0 }).max(180.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(left_w);
+                        sec_head(ui, "Pair a phone");
+                        match crate::remote::current_code() {
+                            Some((code, left)) => {
+                                wrapped(ui, &code, semi(22.0), t.accent);
+                                wrapped(ui, &format!("Pairing code · {} min left · works once", (left + 59) / 60), reg(10.0), t.muted);
+                            }
+                            None => {
+                                wrapped(ui, "No pairing code right now", semi(12.0), t.text2);
+                            }
                         }
-                        None => {
-                            wrapped(ui, "No pairing code right now.", reg(11.5), t.text2);
+                        ui.add_space(8.0);
+                        if button(ui, "New code", false).clicked() {
+                            new_code = true;
                         }
-                    }
-                    if button(ui, "New code", false).clicked() {
-                        new_code = true;
+                        ui.add_space(8.0);
+                        hint(ui, "On the phone: Download Craft > Settings > Remote control > Scan the PC's QR code.");
+                        ui.add(egui::Label::new(egui::RichText::new(format!("Or open {base}/ in the phone's browser.")).font(reg(10.0)).color(t.muted)).selectable(true).wrap());
+                    });
+                    if let Some(link) = &link {
+                        ui.add_space(18.0);
+                        qr_box(ui, link, qr);
                     }
                 });
+                // Paired devices: one tidy row each.
                 let devices = crate::remote::load().devices;
                 if !devices.is_empty() {
-                    ui.add_space(6.0);
-                    hint(ui, "Paired devices:");
+                    ui.add_space(12.0);
+                    sec_head(ui, "Paired devices");
                     for d in devices {
                         ui.horizontal(|ui| {
-                            wrapped(ui, &format!("{}  ·  {}", d.name, d.added), reg(11.5), t.text);
+                            let w = (ui.available_width() - 96.0).max(120.0);
+                            ui.allocate_ui(Vec2::new(w, 52.0), |ui| device_row(ui, &d.name, &format!("Paired {}", d.added)));
                             if button(ui, "Remove", false).clicked() {
                                 forget = Some(d.token_sha.clone());
                             }
                         });
                     }
                 }
-                // ---- Send from the phone's Share menu ----
-                ui.add_space(10.0);
-                sec_head(ui, "Send links from the phone's Share menu");
-                let base = format!("{scheme}://{host}:{port}");
-                wrapped(
+                // Connection.
+                ui.add_space(12.0);
+                sec_head(ui, "Connection");
+                let mut c = field_row(ui, "remote_port", "Port", None, Some("1024 to 65535. Allow it through the firewall if Windows asks."));
+                input_box(&mut c, "remote_port_in", port_text, 120.0, true, false, &crate::remote::DEFAULT_PORT.to_string());
+                let mut https_on = https;
+                switch_row(
                     ui,
-                    &format!("Quickest: on a paired phone, open {base}/?url=<link> and the link downloads at once. For a Share menu entry, make a key and add a shortcut:"),
-                    reg(11.0),
-                    t.text2,
+                    "remote_https",
+                    &mut https_on,
+                    "Use HTTPS",
+                    "Encrypts the page with this computer's own certificate. The phone warns once: check the fingerprint matches.",
                 );
-                ui.horizontal(|ui| {
-                    if button(ui, "Make a phone shortcut key", false).clicked() {
+                if https_on != https {
+                    crate::model::ui_pref_set_bool("remote_https", https_on);
+                }
+                if https {
+                    if let Some(fp) = crate::remote::fingerprint() {
+                        ui.add(egui::Label::new(egui::RichText::new(format!("Fingerprint (SHA-256): {fp}")).font(reg(9.5)).color(t.muted)).selectable(true).wrap());
+                    }
+                } else {
+                    hint(ui, "Plain HTTP on your own network: fine at home or on a network you trust.");
+                }
+                // Share menu shortcut: folded away (few people need it).
+                ui.add_space(12.0);
+                let adv_id = egui::Id::new("remote_share_open");
+                let mut adv: bool = ui.data(|d| d.get_temp(adv_id)).unwrap_or(false);
+                let arrow = if adv { "\u{25be}" } else { "\u{25b8}" };
+                if ui.add(egui::Button::new(egui::RichText::new(format!("{arrow}  Share-menu shortcut for other phones (advanced)")).font(semi(11.0)).color(t.accent)).frame(false)).clicked() {
+                    adv = !adv;
+                }
+                ui.data_mut(|d| d.insert_temp(adv_id, adv));
+                if adv {
+                    wrapped(ui, &format!("On a paired phone, {base}/?url=<link> downloads the link at once. For a Share menu entry (iPhone Shortcuts, Android HTTP Shortcuts), make a key:"), reg(10.5), t.text2);
+                    ui.add_space(6.0);
+                    if button(ui, "Make a shortcut key", false).clicked() {
                         make_phone_key = true;
                     }
-                });
-                if let Some(key) = &phone_key_shown {
-                    ui.add(egui::Label::new(egui::RichText::new(format!("Key:  {key}")).font(egui::FontId::monospace(11.0)).color(t.accent)).selectable(true));
-                    hint(ui, "Shown once: copy it now. It is listed under Paired devices as \"Phone shortcut\" and can be removed there.");
-                    wrapped(
-                        ui,
-                        &format!(
-                            "iPhone (Shortcuts app): New shortcut → Show in Share Sheet, receives URLs → add \"Get Contents of URL\": URL {base}/api/add, Method POST, Header Authorization = Bearer <key>, Request Body JSON with url = Shortcut Input."
-                        ),
-                        reg(11.0),
-                        t.text,
-                    );
-                    wrapped(
-                        ui,
-                        &format!(
-                            "Android (free app \"HTTP Shortcuts\"): New shortcut → Method POST, URL {base}/api/add, Header Authorization = Bearer <key>, Body JSON {{\"url\": \"{{share text}}\"}}, and turn on \"Use as share target\". Then Share → HTTP Shortcuts sends the link."
-                        ),
-                        reg(11.0),
-                        t.text,
-                    );
-                }
-                ui.add_space(4.0);
-                if !https {
-                    hint(ui, "The page is plain HTTP on your local network: use it at home or on a network you trust, or turn on HTTPS.");
+                    if let Some(key) = &phone_key_shown {
+                        ui.add_space(6.0);
+                        ui.add(egui::Label::new(egui::RichText::new(format!("Key:  {key}")).font(egui::FontId::monospace(11.0)).color(t.accent)).selectable(true));
+                        hint(ui, "Shown once: copy it now. It appears under Paired devices as \"Phone shortcut\".");
+                        wrapped(ui, &format!("Request: POST {base}/api/add, header Authorization = Bearer <key>, JSON body {{\"url\": \"<the shared link>\"}}."), reg(10.5), t.text);
+                    }
                 }
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs(5));
             }
@@ -5862,9 +6420,10 @@ impl SettingsApp {
                 for (i, part) in held.iter().enumerate() {
                     let Some((_, label, what, _)) = crate::backup::PARTS.iter().find(|p| p.0 == part) else { continue };
                     checkbox(ui, &mut ticks[i], label, 14.0, 11.5, true);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_top(|ui| {
                         ui.add_space(22.0);
-                        ui.label(egui::RichText::new(crate::i18n::t(what)).font(reg(10.0)).color(t.muted));
+                        // Wraps on a narrow (phone) screen instead of pushing the card wider.
+                        ui.add(egui::Label::new(egui::RichText::new(crate::i18n::t(what)).font(reg(10.0)).color(t.muted)).wrap());
                     });
                 }
                 ui.add_space(6.0);
@@ -5881,9 +6440,10 @@ impl SettingsApp {
                 ui.add_space(4.0);
                 for (i, (_, label, what, _)) in crate::backup::PARTS.iter().enumerate() {
                     checkbox(ui, &mut export[i], label, 14.0, 11.5, true);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_top(|ui| {
                         ui.add_space(22.0);
-                        ui.label(egui::RichText::new(crate::i18n::t(what)).font(reg(10.0)).color(t.muted));
+                        // Wraps on a narrow (phone) screen instead of pushing the card wider.
+                        ui.add(egui::Label::new(egui::RichText::new(crate::i18n::t(what)).font(reg(10.0)).color(t.muted)).wrap());
                     });
                 }
                 ui.add_space(6.0);
@@ -7385,8 +7945,8 @@ impl SettingsApp {
         let mut open = true;
         card(ui, "Connection", None, &mut open, |ui| {
             let modes: [(&str, &str, &str); 4] = [
-                ("none", "No proxy", "Connect directly, even when Windows has a proxy set."),
-                ("system", "Use system settings", "Whatever Windows' proxy settings say, including its automatic script."),
+                ("none", "No proxy", if cfg!(windows) { "Connect directly, even when Windows has a proxy set." } else { "Connect directly, even when the system has a proxy set." }),
+                ("system", "Use system settings", if cfg!(windows) { "Whatever Windows' proxy settings say, including its automatic script." } else { "Whatever the system's proxy settings say." }),
                 ("pac", "Use automatic configuration script", "A PAC script picks the proxy for each site."),
                 ("manual", "Manual proxy / socks configuration", "One HTTP or SOCKS5 proxy for every download."),
             ];

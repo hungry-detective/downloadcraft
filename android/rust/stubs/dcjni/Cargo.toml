@@ -1,0 +1,11 @@
+[package]
+name = "dcjni"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Download Craft's one call into the Android side: Platform.call(context, name, args)"
+
+[dependencies]
+jni-sys = "0.3"
+ndk-context = "0.1"

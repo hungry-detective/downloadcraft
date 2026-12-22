@@ -191,6 +191,13 @@ pub(crate) async fn single_stream(
                     }
                     stalled = stalled.saturating_add(1);
                 }
+                // A server that drops the connection before a single byte,
+                // twice: it refuses this request (often the browser user
+                // agent); the caller retries as the app at once instead of
+                // after a minute of backing off.
+                if stalled >= 2 && len_after == 0 && dropped_at_start(&e) {
+                    return Err(with_attempt_summary(e, attempt, cuts, stalls, restarts));
+                }
                 if stalled >= max_retries || attempt >= max_retries * 20 {
                     return Err(with_attempt_summary(e, attempt, cuts, stalls, restarts));
                 }
@@ -198,6 +205,12 @@ pub(crate) async fn single_stream(
             }
         }
     }
+}
+
+/// The connection was closed before any answer (TLS close without notice).
+fn dropped_at_start(e: &anyhow::Error) -> bool {
+    let t = format!("{e:#}").to_ascii_lowercase();
+    t.contains("close_notify") || t.contains("unexpected eof") || t.contains("connection closed before message completed")
 }
 
 pub(crate) async fn single_stream_once(
@@ -592,6 +605,13 @@ pub(crate) async fn chunked_stream(
                         restarts += 1;
                     }
                     stalled = stalled.saturating_add(1);
+                }
+                // A server that drops the connection before a single byte,
+                // twice: it refuses this request (often the browser user
+                // agent); the caller retries as the app at once instead of
+                // after a minute of backing off.
+                if stalled >= 2 && len_after == 0 && dropped_at_start(&e) {
+                    return Err(with_attempt_summary(e, attempt, cuts, stalls, restarts));
                 }
                 if stalled >= max_retries || attempt >= max_retries * 30 {
                     return Err(with_attempt_summary(e, attempt, cuts, stalls, restarts));

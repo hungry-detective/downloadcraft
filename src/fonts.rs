@@ -94,7 +94,13 @@ pub(crate) const SYSTEM_FONTS: &[(&str, &str, u32)] = &[
     ("arabic", "GeezaPro.ttc", 0), ("devanagari", "KohinoorDevanagari.ttc", 0),
     ("bengali", "KohinoorBangla.ttc", 0), ("cjk", "PingFang.ttc", 0),
 ];
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(target_os = "android")]
+pub(crate) const SYSTEM_FONTS: &[(&str, &str, u32)] = &[
+    ("arabic", "NotoNaskhArabic-Regular.ttf", 0), ("devanagari", "NotoSansDevanagari-VF.ttf", 0),
+    ("bengali", "NotoSansBengali-VF.ttf", 0), ("thai", "NotoSansThai-Regular.ttf", 0),
+    ("cjk", "NotoSansCJK-Regular.ttc", 0),
+];
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 pub(crate) const SYSTEM_FONTS: &[(&str, &str, u32)] = &[
     ("arabic", "NotoSansArabic-Regular.ttf", 0), ("devanagari", "NotoSansDevanagari-Regular.ttf", 0),
     ("bengali", "NotoSansBengali-Regular.ttf", 0), ("thai", "NotoSansThai-Regular.ttf", 0),
@@ -127,7 +133,11 @@ pub(crate) fn font_dirs() -> Vec<std::path::PathBuf> {
     if let Some(h) = dirs::home_dir() { paths.insert(0, h.join("Library/Fonts")); }
     paths
 }
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(target_os = "android")]
+pub(crate) fn font_dirs() -> Vec<std::path::PathBuf> {
+    vec!["/system/fonts".into(), "/product/fonts".into()]
+}
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 pub(crate) fn font_dirs() -> Vec<std::path::PathBuf> {
     let mut paths = vec!["/usr/share/fonts/truetype/noto".into(), "/usr/share/fonts/opentype/noto".into(), "/usr/share/fonts/truetype/dejavu".into(), "/usr/local/share/fonts".into()];
     if let Some(h) = dirs::home_dir() { paths.insert(0, h.join(".local/share/fonts")); paths.push(h.join(".fonts")); }
@@ -293,6 +303,8 @@ fn default_font_files() -> (&'static str, &'static str) {
         ("segoeui.ttf", "seguisb.ttf")
     } else if cfg!(target_os = "macos") {
         ("Helvetica.ttc", "Helvetica.ttc")
+    } else if cfg!(target_os = "android") {
+        ("RobotoStatic-Regular.ttf", "RobotoStatic-Regular.ttf")
     } else {
         ("DejaVuSans.ttf", "DejaVuSans-Bold.ttf")
     }

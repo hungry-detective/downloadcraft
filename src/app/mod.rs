@@ -716,6 +716,8 @@ pub struct CraftApp {
     add_browser: Option<crate::model::BrowserContext>,
     /// The page of the capture in the Add dialog.
     add_page: String,
+    /// The page's picture for the item being added (phone browser).
+    add_thumb: String,
     /// Mirrors typed into the Add box ("url | mirror | mirror").
     add_mirrors: Vec<String>,
     /// Details dialog "Start at" text while it is being typed, per row id:
@@ -758,7 +760,12 @@ impl CraftApp {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| crate::model::default_download_dir().to_string_lossy().into_owned());
         let (tx, rx) = std::sync::mpsc::channel();
+        // Not on Android: every read there shows Android's "pasted from
+        // your clipboard" notice; the phone's add sheet reads it once.
+        #[cfg(not(target_os = "android"))]
         std::thread::spawn(move || clipboard_watch(tx));
+        #[cfg(target_os = "android")]
+        drop(tx);
         let (conv_tx_init, conv_rx_init) = std::sync::mpsc::channel();
         let (bad_archive_tx, bad_archive_rx) = std::sync::mpsc::channel();
         let (maintenance_tx, startup_maintenance_rx) = std::sync::mpsc::channel();
@@ -967,6 +974,7 @@ impl CraftApp {
             add_headers: std::collections::BTreeMap::new(),
             add_browser: None,
             add_page: String::new(),
+            add_thumb: String::new(),
             add_mirrors: Vec::new(),
             det_start_draft: (u64::MAX, String::new()),
             add_user: String::new(),
@@ -1047,7 +1055,7 @@ pub(crate) fn open_path(path: &std::path::Path, reveal: bool) {
         } else if let Some(parent) = path.parent() {
             // The file itself is gone: the folder it was meant for is still
             // the useful answer.
-            let _ = std::process::Command::new("explorer").arg(parent).spawn();
+            let _ = std::process::Command::new("explorer").arg(parent.display().to_string().replace('/', "\\")).spawn();
         }
     } else if path.exists() {
         // Straight to the shell's "open", never through cmd.exe: a file
@@ -1080,8 +1088,11 @@ fn select_in_file_manager(path: &std::path::Path) {
     // downloaded into `Downloads\Video` made "Open folder" land in
     // `OneDrive\Documents`. `raw_arg` appends it unescaped, the documented
     // form, and the path is quoted because it may contain spaces.
+    // Explorer reads only backslashes: a folder saved as `C:/Users/...`
+    // made it open its default folder (Desktop) instead.
+    let shown = path.display().to_string().replace('/', "\\");
     let _ = std::process::Command::new("explorer")
-        .raw_arg(format!("/select,\"{}\"", path.display()))
+        .raw_arg(format!("/select,\"{shown}\""))
         .spawn();
 }
 
@@ -1870,6 +1881,11 @@ fn clipboard_watch(tx: std::sync::mpsc::Sender<String>) {
         let t = text.trim().to_string();
         if t != last && is_download_url(&t) {
             last = t.clone();
+            // Settings → Remote control: a link copied here is offered to
+            // the paired phones too.
+            if crate::model::ui_pref_bool("offer_copied_links", true) {
+                crate::sendto::offer_link(crate::model::plain_link(&t));
+            }
             let _ = tx.send(crate::model::plain_link(&t));
         }
     }
@@ -1994,6 +2010,11 @@ impl eframe::App for CraftApp {
                     self.ui_scale = 1.5;
                 }
             }
+        }
+        // The phone layout is sized for a thumb: Android's own display size
+        // scales it, not the desktop's interface size.
+        if phone_mode() {
+            self.ui_scale = 1.0;
         }
         let old_zoom = ctx.zoom_factor();
         if (old_zoom - self.ui_scale).abs() > 0.001 {
@@ -2131,6 +2152,10 @@ impl eframe::App for CraftApp {
         // request sat in a flag until now instead of raising from the listener.
         // The show/hide key with the window in front: off to the tray.
         for line in crate::sendto::take_news() {
+            // A phone shows it at the bottom too (it has no log on screen).
+            if cfg!(target_os = "android") {
+                self.phone_note(&line);
+            }
             self.push_log(line);
         }
         if crate::hotkey::take_hide_request() && !crate::tray::quitting() {

@@ -166,7 +166,7 @@ fn sources() -> &'static Vec<Source> {
     static SOURCES: OnceLock<Vec<Source>> = OnceLock::new();
     SOURCES.get_or_init(|| {
         let mut v: Vec<Source> = vec![Source {
-            file: if cfg!(windows) { "segoeui.ttf" } else if cfg!(target_os="macos") { "Helvetica.ttc" } else { "DejaVuSans.ttf" },
+            file: if cfg!(windows) { "segoeui.ttf" } else if cfg!(target_os="macos") { "Helvetica.ttc" } else if cfg!(target_os="android") { "RobotoStatic-Regular.ttf" } else { "DejaVuSans.ttf" },
             index: 0,
             loaded: OnceLock::new(),
         }];

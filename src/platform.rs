@@ -359,7 +359,10 @@ pub fn open_url(url: &str) {
     let _ = Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).spawn();
     #[cfg(target_os = "macos")]
     let _ = Command::new("open").arg(url).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
+    // Android: the app Android picks for web links.
+    #[cfg(target_os = "android")]
+    let _ = crate::android::call("open_url", &[url]);
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     let _ = Command::new("xdg-open").arg(url).spawn();
 }
 
@@ -373,7 +376,18 @@ pub fn open(path: &Path, reveal: bool) {
         c.arg(path);
         let _ = c.spawn();
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    // Android: the file in the app Android picks for its type; a folder (or
+    // "show in folder") in the phone's file manager.
+    #[cfg(target_os = "android")]
+    {
+        if reveal || path.is_dir() {
+            let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
+            crate::android::open_folder(dir);
+        } else {
+            crate::android::open_file(path);
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     {
         let target = if reveal && !path.is_dir() {
             path.parent().unwrap_or(path)

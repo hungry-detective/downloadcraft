@@ -1511,7 +1511,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "download_craft"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -1535,6 +1535,7 @@ dependencies = [
  "lzma-rs",
  "md-5",
  "notify-rust",
+ "qrcode",
  "rand 0.9.5",
  "raw-window-handle",
  "rcgen",
@@ -4807,6 +4808,12 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quanta"

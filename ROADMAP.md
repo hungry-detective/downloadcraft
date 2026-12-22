@@ -46,29 +46,20 @@ reimplement the idea, never copy its code):
 ## Later
 
 - **Android app** (the engine on a phone, with its own browser).
-  **Started, not released yet:** built like MDM's: the desktop program
-  itself (`src/main.rs`, engine and egui interface) as
-  `libdownloadcraft.so` in a GameActivity (`android/`, `src/android.rs`;
-  build with `android\build.ps1`, see `android/README.md`). Tested on an
-  Android 14 emulator: the list and Settings draw, typing works (the
-  keyboard's text is passed to egui by hand), and a real download saved
-  to `Android/data/com.downloadcraft.app/files/Download`. Phone layout
-  done (`src/app/phone.rs`; try it on the PC with `DOWNLOAD_CRAFT_PHONE=1`):
-  top bar with a live summary, search, Settings; filter chips (All /
-  Active / Done, Paused / Failed and file types when they have items);
-  cards with type tile, progress, speed, time left and one round
-  pause/resume/retry button; tap a card for its sheet (Pause, Resume,
-  Try again, Download again, Remove, delete the file too); "Add link"
-  opens the add sheet; failures in plain words. To do:
-  - moving the cursor inside a text box (only typing and Backspace at the
-    end reach egui), paste from the phone's clipboard;
-  - downloads in the background with a notification (a foreground
-    service), clipboard, file pickers, Open file;
-  - yt-dlp and FFmpeg on the phone; RAR (UnRAR does not cross-build);
-  - other windows (progress, Download complete...) as screens;
-  - the release key: CI builds the APK for every release (`android`
-    job), signed with a throwaway debug key until the owner runs
-    `android/make-release-key.ps1` (newer APKs then install over older).
+  **Preview released** (`android/`, `src/android.rs`,
+  `src/app/phone.rs`; everything it does is in `android/README.md`):
+  background downloads with a notification, clipboard, pickers, Open /
+  Share, links shared in, its own browser with ad blocking, YouTube
+  through WebView's JavaScript, picture+sound joined with `MediaMuxer`,
+  MDM-style phone layout (bottom bar, transfer card, select mode, sheets,
+  Queues), MP3/AAC without FFmpeg (Android's codecs + LAME), Wi-Fi only,
+  many links at once, a PC-extension-like video sheet in the browser,
+  arm64 + armv7 + x86_64 in one APK. Tested on a real phone (Redmi Note
+  10 Pro, Android 13). Left:
+  - yt-dlp (sites only it knows: the phone sends them to its browser);
+    RAR (UnRAR does not cross-build);
+  - real Firefox add-ons (GeckoView) instead of the built-in script
+    manager and ad blocker.
 
 ## Issues still open from reports
 

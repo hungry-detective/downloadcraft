@@ -1,4 +1,5 @@
-//! Android stand-in for `notify-rust`: `show` does nothing yet.
+//! Android's `notify-rust`: a notification through the app's Java side
+//! (`Platform.call("notify", title, body)`).
 
 #[derive(Debug)]
 pub struct Error;
@@ -31,7 +32,7 @@ impl Notification {
         self
     }
     pub fn show(&self) -> Result<NotificationHandle, Error> {
-        Err(Error)
+        dcjni::call("notify", &[&self.summary, &self.body]).map(|_| NotificationHandle).ok_or(Error)
     }
 }
 

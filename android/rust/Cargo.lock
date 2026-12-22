@@ -214,6 +214,9 @@ dependencies = [
 [[package]]
 name = "arboard"
 version = "3.99.0"
+dependencies = [
+ "dcjni",
+]
 
 [[package]]
 name = "arc-swap"
@@ -1080,6 +1083,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
+name = "dcjni"
+version = "0.1.0"
+dependencies = [
+ "jni-sys 0.3.1",
+ "ndk-context",
+]
+
+[[package]]
 name = "deflate64"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1234,7 +1245,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "downloadcraft-android"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "ab_glyph",
  "android_logger",
@@ -1243,6 +1254,7 @@ dependencies = [
  "axum",
  "chrono",
  "clap",
+ "dcjni",
  "dirs",
  "downloadcraft-engine",
  "eframe",
@@ -1257,7 +1269,9 @@ dependencies = [
  "log",
  "lzma-rs",
  "md-5",
+ "mp3lame-encoder",
  "notify-rust",
+ "qrcode",
  "rand 0.9.5",
  "raw-window-handle",
  "rcgen",
@@ -3105,6 +3119,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "mp3lame-encoder"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a768064bbfe7e0853bda4d0fd9c2ee65e4642f9a4d085265a2a12702a8d30f78"
+dependencies = [
+ "mp3lame-sys",
+]
+
+[[package]]
+name = "mp3lame-sys"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "136782b3290b236e347af0397ae6a90459b53bf648cd25cc982bf4a027621101"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3179,6 +3211,9 @@ checksum = "38bf9645c8b145698bb0b18a4637dcacbc421ea49bef2317e4fd8065a387cf21"
 [[package]]
 name = "notify-rust"
 version = "4.99.0"
+dependencies = [
+ "dcjni",
+]
 
 [[package]]
 name = "num"
@@ -3789,6 +3824,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quanta"
 version = "0.12.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4179,6 +4220,9 @@ dependencies = [
 [[package]]
 name = "rfd"
 version = "0.15.99"
+dependencies = [
+ "dcjni",
+]
 
 [[package]]
 name = "ring"

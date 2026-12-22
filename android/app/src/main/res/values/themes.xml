@@ -4,4 +4,9 @@
     <style name="Theme.DownloadCraft" parent="Theme.AppCompat.NoActionBar">
         <item name="android:windowBackground">@android:color/black</item>
     </style>
+    <!-- The browser: Android's own views in the app's dark colours. -->
+    <style name="Theme.DownloadCraft.Browser" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF16181D</item>
+        <item name="android:colorAccent">#FF3B82F6</item>
+    </style>
 </resources>

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Files Download Craft hands to other apps (Open, Share): anywhere on the
+     phone's shared storage, the app's own folders and its cache. -->
+<paths>
+    <external-path name="storage" path="." />
+    <external-files-path name="app_files" path="." />
+    <files-path name="private" path="." />
+    <cache-path name="cache" path="." />
+    <root-path name="root" path="." />
+</paths>

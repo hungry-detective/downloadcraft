@@ -233,6 +233,10 @@ pub struct DownloadItem {
     /// link when this one dies.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub page_url: String,
+    /// A picture of it (the page's og:image, a video's poster), shown in
+    /// the phone's list; YouTube's comes from the video id.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thumb: String,
     #[serde(default)]
     pub cookie: String,
     /// Origin / Authorization / x-* headers the browser player sent with the
@@ -532,6 +536,7 @@ impl DownloadItem {
             selected: false,
             referer: String::new(),
             page_url: String::new(),
+            thumb: String::new(),
             cookie: String::new(),
             extra_headers: std::collections::BTreeMap::new(),
             username: String::new(),
@@ -2425,6 +2430,28 @@ fn append_to_queue_at(path: &std::path::Path, item: &mut DownloadItem) -> Append
     }
 }
 
+/// Lists a file that is already complete (sent from another device): a
+/// new row as Completed, never started.
+pub fn append_finished(item: &mut DownloadItem) -> AppendResult {
+    let _guard = fs_lock("queue");
+    if !_guard.owned() {
+        return AppendResult::Error("Queue is busy; retry shortly".into());
+    }
+    let Some(path) = config_dir().map(|d| d.join("queue.json")) else { return AppendResult::Error("no config directory".to_string()) };
+    let mut items = match read_queue_items(&path) {
+        Ok(v) => v,
+        Err(e) => return AppendResult::Error(e),
+    };
+    let id = next_queue_id(&path, &items);
+    item.id = id;
+    item.status = Status::Completed;
+    items.push(item.clone());
+    match write_queue(&path, &items) {
+        Ok(()) => AppendResult::Added(id),
+        Err(e) => AppendResult::Error(e),
+    }
+}
+
 /// Adds a backup's downloads to the list at `path` (Settings → Back up and
 /// move). A download already in the list (same link and quality, or same
 /// file) is skipped; the rest get new numbers, and unfinished ones come in
@@ -2570,6 +2597,13 @@ pub fn release_cpu(arch: &str) -> &'static str {
 pub fn pick_os_asset_for(v: &serde_json::Value, os: &str, linux_kind: &str, arch: &str) -> Option<String> {
     if os == "windows" {
         return pick_windows_asset_for(v, arch);
+    }
+    if os == "android" {
+        // One APK for every phone processor.
+        return v.get("assets")?.as_array()?.iter().find_map(|a| {
+            let n = a.get("name")?.as_str()?.to_ascii_lowercase();
+            (n.ends_with(".apk") && !n.contains("symbols")).then(|| a.get("browser_download_url")?.as_str().map(str::to_string))?
+        });
     }
     let want = release_cpu(arch);
     let fits = |n: &str| {

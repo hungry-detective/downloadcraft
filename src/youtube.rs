@@ -69,6 +69,8 @@ struct Format {
     url: Option<String>,
     cipher: Option<String>,
     container: String,
+    /// The codec from the mime type's `codecs="..."` (avc1, vp9, av01, mp4a, opus).
+    codec: String,
     video: bool,
     width: u64,
     height: u64,
@@ -76,6 +78,8 @@ struct Format {
     bitrate: u64,
     /// A dub or a loudness variant: listed, never chosen.
     secondary: bool,
+    /// The stream's size in bytes (its `contentLength`), 0 when not given.
+    bytes: u64,
 }
 
 impl Format {
@@ -89,6 +93,10 @@ impl Format {
         let mime = f.get("mimeType")?.as_str()?;
         let (kind, rest) = mime.split_once('/')?;
         let container = rest.split(';').next()?.trim().to_ascii_lowercase();
+        let codec = rest
+            .split_once("codecs=")
+            .map(|(_, c)| c.trim_matches(|ch: char| ch == '"' || ch == '\'' || ch.is_whitespace()).to_ascii_lowercase())
+            .unwrap_or_default();
         let video = match kind {
             "video" => true,
             "audio" => false,
@@ -111,12 +119,18 @@ impl Format {
             url,
             cipher,
             container,
+            codec,
             video,
             width: number("width").unwrap_or(0),
             height: number("height").unwrap_or(0),
             fps: number("fps").unwrap_or(0),
             bitrate: number("averageBitrate").or_else(|| number("bitrate")).unwrap_or(0),
             secondary: dubbed || drc,
+            bytes: number("contentLength").unwrap_or_else(|| {
+                // No length given: its bit rate over the video's length.
+                let ms = number("approxDurationMs").unwrap_or(0);
+                number("averageBitrate").or_else(|| number("bitrate")).unwrap_or(0) * ms / 8000
+            }),
         })
     }
 
@@ -133,8 +147,21 @@ impl Format {
 /// The picture at or under `cap` (the closest above when every one is
 /// bigger), MP4 before WebM at the same size so the result stays an .mp4,
 /// and the best sound in the picture's own container.
+///
+/// A phone joins with Android's own muxer, which takes no AV1 (MP4 only from
+/// Android 14, WebM never) and no MP4 sound in WebM or WebM sound in MP4: there
+/// the picture is H.264 or VP9 and the sound shares its container.
 fn choose(formats: &[Format], cap: Option<u64>) -> Option<(Format, Option<Format>)> {
-    let usable: Vec<&Format> = formats.iter().filter(|f| !f.secondary).collect();
+    choose_for(formats, cap, cfg!(target_os = "android"))
+}
+
+fn choose_for(formats: &[Format], cap: Option<u64>, phone: bool) -> Option<(Format, Option<Format>)> {
+    let joinable = |f: &&Format| !phone || !f.video || !f.codec.starts_with("av01");
+    let mut usable: Vec<&Format> = formats.iter().filter(|f| !f.secondary).filter(joinable).collect();
+    if usable.iter().all(|f| !f.video) {
+        // Only AV1 pictures: better than nothing (the join may still work).
+        usable = formats.iter().filter(|f| !f.secondary).collect();
+    }
     let pictures: Vec<&&Format> = usable.iter().filter(|f| f.video && f.height > 0).collect();
     let fits = |f: &Format| cap.map(|c| f.side() <= c).unwrap_or(true);
     let side = if pictures.iter().any(|f| fits(f)) {
@@ -157,6 +184,21 @@ fn choose(formats: &[Format], cap: Option<u64>) -> Option<(Format, Option<Format
         "webm" => sound_in("webm").or_else(|| sound_in("mp4")),
         _ => sound_in("mp4").or_else(|| sound_in("webm")),
     };
+    // A phone cannot join across containers: the other container's picture
+    // of the same size when it has matching sound.
+    if phone {
+        if let Some(sd) = &sound {
+            if sd.container != picture.container {
+                if let Some(other) = pictures
+                    .iter()
+                    .filter(|f| f.side() == side && f.container == sd.container)
+                    .max_by_key(|f| (f.fps, f.bitrate))
+                {
+                    return Some(((**other).clone(), sound));
+                }
+            }
+        }
+    }
     Some(((**picture).clone(), sound))
 }
 
@@ -543,6 +585,11 @@ async fn solve(player_path: &str, js: &str, ns: Vec<String>, sigs: Vec<String>) 
 /// where that is the only runtime. The app's own Deno is fetched when there
 /// is neither (yt-dlp needs it for YouTube too).
 async fn run_js(program: String) -> Result<String> {
+    // Android has no Deno or Node to start: the system's WebView engine runs
+    // it on a hidden blank page with network loads blocked (Platform.runJs).
+    #[cfg(target_os = "android")]
+    return tokio::task::spawn_blocking(move || crate::android::run_js(&program)).await.map_err(|e| anyhow!("{e}"))?;
+    #[allow(unreachable_code)]
     let runtime = match crate::engine::js_runtime_for_solver() {
         Some(found) => found,
         None => {
@@ -757,7 +804,45 @@ pub async fn video_facts(client: &reqwest::Client, page_url: &str) -> Result<(St
             title = t;
         }
     }
+    remember_sizes(&id, &player);
     Ok((title, sides_of(&player)))
+}
+
+/// What each quality of a video weighs (picture + sound as this system
+/// would pick them), kept from the last player answer read for it:
+/// (video id, side) -> bytes; side 0 is the sound alone.
+fn sizes() -> &'static Mutex<HashMap<(String, u64), u64>> {
+    static SIZES: std::sync::OnceLock<Mutex<HashMap<(String, u64), u64>>> = std::sync::OnceLock::new();
+    SIZES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_sizes(id: &str, player: &Value) {
+    let formats: Vec<Format> = ["/streamingData/adaptiveFormats", "/streamingData/formats"]
+        .iter()
+        .filter_map(|at| player.pointer(at).and_then(Value::as_array))
+        .flatten()
+        .filter_map(Format::of)
+        .collect();
+    let mut map = sizes().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(a) = choose_sound(&formats).filter(|a| a.bytes > 0) {
+        map.insert((id.to_string(), 0), a.bytes);
+    }
+    for side in sides_of(player) {
+        if let Some((v, a)) = choose(&formats, Some(side)) {
+            // A single file with sound (itag 18) carries both already.
+            let total = if v.bytes == 0 { 0 } else { v.bytes + a.map(|a| a.bytes).unwrap_or(0) };
+            if total > 0 {
+                map.insert((id.to_string(), side), total);
+            }
+        }
+    }
+}
+
+/// The size of quality `side` (0 = sound alone) of the video at `page_url`,
+/// when its qualities were read (the Add sheet's chips show it).
+pub fn known_size(page_url: &str, side: u64) -> Option<u64> {
+    let id = crate::engine::youtube_id(page_url)?;
+    sizes().lock().unwrap_or_else(|e| e.into_inner()).get(&(id, side)).copied()
 }
 
 /// A video's title from YouTube's oEmbed answer: a small public JSON that
@@ -980,6 +1065,26 @@ mod tests {
 
     fn fmt(itag: u64, mime: &str, w: u64, h: u64, br: u64) -> Value {
         json!({"itag": itag, "mimeType": mime, "width": w, "height": h, "bitrate": br, "url": format!("https://r.googlevideo.com/videoplayback?itag={itag}&n=abc")})
+    }
+
+    #[test]
+    fn phone_skips_av1_and_matches_sound() {
+        let list: Vec<Format> = [
+            fmt(398, "video/mp4; codecs=\"av01.0.05M.08\"", 1280, 720, 1_500_000),
+            fmt(247, "video/webm; codecs=\"vp9\"", 1280, 720, 1_400_000),
+            fmt(251, "audio/webm; codecs=\"opus\"", 0, 0, 150_000),
+        ]
+        .iter()
+        .filter_map(Format::of)
+        .collect();
+        let (v, a) = choose_for(&list, Some(720), true).unwrap();
+        assert_eq!((v.itag, a.unwrap().itag), (247, 251));
+        // The PC keeps MP4 first.
+        assert_eq!(choose_for(&list, Some(720), false).unwrap().0.itag, 398);
+        let mut with_avc = list.clone();
+        with_avc.extend([fmt(136, "video/mp4; codecs=\"avc1.4d401f\"", 1280, 720, 2_000_000), fmt(140, "audio/mp4; codecs=\"mp4a.40.2\"", 0, 0, 130_000)].iter().filter_map(Format::of));
+        let (v, a) = choose_for(&with_avc, Some(720), true).unwrap();
+        assert_eq!((v.itag, a.unwrap().itag), (136, 140));
     }
 
     fn formats() -> Vec<Format> {

@@ -46,7 +46,7 @@ impl CraftApp {
         self.check_subscriptions();
         // Missing helpers are fetched in the background right after the
         // first start, so a new user's first video download just works.
-        if !self.helpers_started {
+        if !self.helpers_started && !cfg!(target_os = "android") {
             self.helpers_started = true;
             // Something missing (a helper, the browser connection, the
             // extension): the "Get ready" window shows what, and fixes
@@ -225,6 +225,7 @@ impl CraftApp {
         // Its own window (like Settings), the owner's choice; ui.json
         // "add_window": false keeps it inside the main window.
         if add_in_window() {
+            static ADD_WIN_ADV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             let adv_h = if self.add_adv { DM_PANEL_H + 14.0 } else { 0.0 };
             let size = egui::vec2(DM_W, DM_H + adv_h);
             // Centred on the main window when it opens; where the user
@@ -280,6 +281,18 @@ impl CraftApp {
                 }
                 if wctx.input(|i| i.viewport().close_requested()) {
                     self.show_add = false;
+                }
+                // The gear made it taller or shorter: keep its centre where it
+                // was and the whole window on the screen.
+                let last = ADD_WIN_ADV.swap(self.add_adv, std::sync::atomic::Ordering::Relaxed);
+                if last != self.add_adv {
+                    if let Some(outer) = wctx.input(|i| i.viewport().outer_rect) {
+                        let mon = wctx.input(|i| i.viewport().monitor_size).unwrap_or(egui::vec2(1920.0, 1080.0));
+                        let mut y = outer.center().y - size.y / 2.0;
+                        y = y.min(mon.y - 48.0 - size.y).max(0.0);
+                        let x = outer.min.x.min(mon.x - size.x).max(0.0);
+                        wctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+                    }
                 }
                 self.add_dialog_body(wctx, true);
                 self.process_hits(wctx);

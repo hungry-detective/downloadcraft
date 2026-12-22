@@ -398,6 +398,26 @@ pub(crate) async fn ffmpeg_to_aac(src: &std::path::Path, out: &std::path::Path, 
 /// Runs FFmpeg on `src`'s sound with `args` into `out`, showing
 /// "Converting to <label> · N%" on the row.
 async fn ffmpeg_sound(src: &std::path::Path, out: &std::path::Path, shared: Option<&Arc<SharedState>>, args: &[&str], label: &str) -> Result<()> {
+    // A phone: Android's own decoder and AAC encoder, LAME for MP3.
+    #[cfg(target_os = "android")]
+    {
+        let _ = args;
+        let (src, out, label, sh) = (src.to_path_buf(), out.to_path_buf(), label.to_string(), shared.cloned());
+        return tokio::task::spawn_blocking(move || {
+            if label == "MP3" {
+                crate::android::to_mp3(&src, &out, &|pct| {
+                    if let Some(sh) = &sh {
+                        sh.set_phase(format!("Converting to MP3 · {pct}%"));
+                    }
+                })
+            } else {
+                crate::android::to_aac(&src, &out)
+            }
+        })
+        .await
+        .map_err(|e| anyhow!("converting stopped: {e}"))?;
+    }
+    #[allow(unreachable_code)]
     let ffmpeg = ffmpeg_path().ok_or_else(|| anyhow!("{label} needs FFmpeg (Settings -> Plugins)"))?;
     // The sound's length, so the row can say how far the conversion is: a
     // two-hour recording takes minutes, and a still "Downloading" looked hung.

@@ -4,3 +4,6 @@ version = "3.99.0"
 edition = "2021"
 description = "Android stand-in for arboard: no clipboard yet."
 license = "MIT"
+
+[dependencies]
+dcjni = { path = "../dcjni" }

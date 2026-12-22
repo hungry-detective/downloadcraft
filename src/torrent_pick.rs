@@ -243,6 +243,14 @@ impl PickApp {
             return;
         }
         self.done = true;
+        // Android: only the screen closes (this is the app's own process).
+        #[cfg(target_os = "android")]
+        {
+            let _ = ctx;
+            crate::android::close_screen();
+            return;
+        }
+        #[allow(unreachable_code)]
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(400));
@@ -252,6 +260,13 @@ impl PickApp {
 }
 
 pub fn spawn(id: u64) {
+    // Android: a screen over the list (no second program there).
+    #[cfg(target_os = "android")]
+    {
+        crate::android::open_screen(Box::new(build(&id.to_string(), false)));
+        return;
+    }
+    #[allow(unreachable_code)]
     let _ = spawn_child(&id.to_string(), false);
 }
 
@@ -331,7 +346,7 @@ fn on_disk(base: Option<&std::path::Path>, name: &str, size: u64) -> Option<bool
 const W: f32 = 560.0;
 const H: f32 = 470.0;
 
-pub fn run(id: &str, start: bool) -> eframe::Result<()> {
+fn build(id: &str, start: bool) -> PickApp {
     let mut app = PickApp {
         id: id.to_string(),
         list: Vec::new(),
@@ -355,6 +370,11 @@ pub fn run(id: &str, start: bool) -> eframe::Result<()> {
     app.peers_txt = o.peers.join("\n");
     app.ratio_txt = o.ratio.map(|r| r.to_string()).unwrap_or_default();
     app.minutes_txt = o.seed_minutes.map(|m| m.to_string()).unwrap_or_default();
+    app
+}
+
+pub fn run(id: &str, start: bool) -> eframe::Result<()> {
+    let app = build(id, start);
     let own = !crate::platform::system_title_bar();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(if start { "Download torrent" } else { "Torrent files" })

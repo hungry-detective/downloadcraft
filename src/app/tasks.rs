@@ -149,6 +149,11 @@ impl CraftApp {
             } else {
                 self.phases.insert(*id, phase);
             }
+            if let Some(t) = task.shared.thumb.lock().ok().and_then(|g| g.clone()) {
+                if let Some(d) = self.downloads.iter_mut().find(|d| d.id == *id && d.thumb.is_empty()) {
+                    d.thumb = t;
+                }
+            }
             if let Ok(g) = task.shared.resolved_name.lock() {
                 if let Some(name) = g.clone() {
                     if let Some(d) = self.downloads.iter_mut().find(|d| d.id == *id) {

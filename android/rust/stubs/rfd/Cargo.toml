@@ -4,3 +4,6 @@ version = "0.15.99"
 edition = "2021"
 description = "Android stand-in for rfd: no native file dialogs (the Android app picks through its own pickers)."
 license = "MIT"
+
+[dependencies]
+dcjni = { path = "../dcjni" }

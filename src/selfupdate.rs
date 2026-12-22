@@ -71,6 +71,12 @@ fn writable(dir: &Path) -> bool {
 
 /// Where downloads and unpacking happen.
 fn work_dir() -> PathBuf {
+    // A phone's temp folder (/data/local/tmp) is not the app's to write.
+    if cfg!(target_os = "android") {
+        if let Some(d) = crate::model::config_dir() {
+            return d.join("update");
+        }
+    }
     std::env::temp_dir().join("download-craft-update")
 }
 

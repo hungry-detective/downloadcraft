@@ -50,6 +50,8 @@ pub struct Found {
     pub referer: String,
     /// Cookies the video's server wants (TikTok's CDN wants the page's).
     pub cookie: String,
+    /// The post's picture (its og:image), for the list; may be empty.
+    pub thumb: String,
 }
 
 /// The site whose post `url` is, when the app reads that site itself.
@@ -68,7 +70,10 @@ pub fn site_of(url: &str) -> Option<Site> {
         "facebook.com" | "web.facebook.com" => {
             let one = parts.windows(2).any(|w| matches!(w[0], "videos" | "reel") && digits(w[1]))
                 || (parts.first() == Some(&"watch") && u.query_pairs().any(|(k, v)| k == "v" && digits(&v)))
-                || (parts.first() == Some(&"video.php") && u.query_pairs().any(|(k, v)| k == "v" && digits(&v)));
+                || (parts.first() == Some(&"video.php") && u.query_pairs().any(|(k, v)| k == "v" && digits(&v)))
+                // Share links (the app's Share / Copy link): /share/r/<code>
+                // for a reel, /share/v/<code> for a video; they redirect.
+                || (parts.len() >= 3 && parts[0] == "share" && matches!(parts[1], "r" | "v"));
             one.then_some(Site::Facebook)
         }
         "fb.watch" => (!parts.is_empty()).then_some(Site::Facebook),
@@ -191,6 +196,8 @@ async fn read_x(url: &str, want: u32) -> Result<Found> {
         height: variants[i].1,
         referer: "https://x.com/".into(),
         cookie: String::new(),
+        // The video's poster.
+        thumb: v.pointer("/mediaDetails/0/media_url_https").and_then(|s| s.as_str()).unwrap_or("").to_string(),
     })
 }
 
@@ -356,14 +363,39 @@ async fn read_tiktok(url: &str, want: u32) -> Result<Found> {
     } else {
         jar.iter().filter(|(k, _)| !k.starts_with("_waf")).map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
     };
-    Ok(Found { title: post_title(desc, user, "TikTok video"), video: link, audio: None, height, referer: "https://www.tiktok.com/".into(), cookie })
+    Ok(Found { title: post_title(desc, user, "TikTok video"), video: link, audio: None, height, referer: "https://www.tiktok.com/".into(), cookie, thumb: String::new() })
 }
 
 // --------------------------------------------------------- Facebook ----
 
 /// `&amp;` and the like in a page's title.
 fn html_unescape(s: &str) -> String {
-    s.replace("&quot;", "\"").replace("&#039;", "'").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    // Numbered characters first (&#x9ac; &#2476;): Facebook writes every
+    // non-Latin letter that way.
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find("&#") {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 2..];
+        let end = tail.find(';').filter(|e| *e <= 8);
+        let ch = end.and_then(|e| {
+            let n = &tail[..e];
+            let code = if let Some(h) = n.strip_prefix('x').or_else(|| n.strip_prefix('X')) { u32::from_str_radix(h, 16).ok() } else { n.parse().ok() };
+            code.and_then(char::from_u32)
+        });
+        match (ch, end) {
+            (Some(c), Some(e)) => {
+                out.push(c);
+                rest = &tail[e + 1..];
+            }
+            _ => {
+                out.push_str("&#");
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
 /// The first `"key":"value"` string in a page's JSON, unescaped.
@@ -425,6 +457,19 @@ fn dash_reps(xml: &str) -> Vec<(String, u32, u64, bool, bool)> {
         .collect()
 }
 
+/// A `<meta property="NAME" content="...">` value, entities undone.
+fn meta_content(html: &str, name: &str) -> String {
+    let key = format!("property=\"{name}\"");
+    let Some(at) = html.find(&key) else { return String::new() };
+    let tag_start = html[..at].rfind('<').unwrap_or(at);
+    let tag_end = html[at..].find('>').map(|e| at + e).unwrap_or(html.len());
+    let tag = &html[tag_start..tag_end];
+    let Some(c) = tag.find("content=\"") else { return String::new() };
+    let rest = &tag[c + 9..];
+    let v = &rest[..rest.find('"').unwrap_or(rest.len())];
+    v.replace("&amp;", "&")
+}
+
 async fn read_facebook(url: &str, want: u32, cookie: &str) -> Result<Found> {
     let c = client()?;
     let mut req = c
@@ -442,7 +487,9 @@ async fn read_facebook(url: &str, want: u32, cookie: &str) -> Result<Found> {
         return Err(anyhow!("Facebook wants a sign-in for this video"));
     }
     let html = r.text().await?;
-    let id = url::Url::parse(url).ok().and_then(|u| {
+    let thumb = meta_content(&html, "og:image");
+    // A share link names the video only where it lands.
+    let id = url::Url::parse(&landed).ok().and_then(|u| {
         u.query_pairs().find(|(k, _)| k == "v").map(|(_, v)| v.into_owned()).or_else(|| {
             let segs: Vec<String> = u.path_segments()?.map(str::to_string).collect();
             segs.windows(2).find(|w| matches!(w[0].as_str(), "videos" | "reel")).map(|w| w[1].clone())
@@ -473,12 +520,26 @@ async fn read_facebook(url: &str, want: u32, cookie: &str) -> Result<Found> {
         .map(|t| html_unescape(&t))
         .map(|t| t.trim_end_matches(" | Facebook").trim().to_string())
         .filter(|t| !t.is_empty() && t != "Facebook")
+        // A reel's page title is just "Facebook": its caption, else its
+        // og:title without the "943K views · 24K reactions | " front.
+        .or_else(|| Some(html_unescape(&meta_content(&html, "og:description"))).map(|t| t.split('\n').next().unwrap_or("").trim().to_string()).filter(|t| !t.is_empty()))
+        .or_else(|| {
+            let t = html_unescape(&meta_content(&html, "og:title"));
+            let t = t.rsplit(" | ").next().unwrap_or("").trim().to_string();
+            (!t.is_empty() && t != "Facebook").then_some(t)
+        })
         .unwrap_or_else(|| "Facebook video".to_string());
     let title: String = title.chars().take(120).collect();
     // The DASH list: the picture at the wanted height and the best sound.
     if let Some(xml) = json_str(scope, "dash_manifest_xml_string").or_else(|| json_str(&html, "dash_manifest_xml_string")) {
         let reps = dash_reps(&xml);
-        let videos: Vec<&(String, u32, u64, bool, bool)> = reps.iter().filter(|r| !r.3 && r.1 > 0).collect();
+        let mut videos: Vec<&(String, u32, u64, bool, bool)> = reps.iter().filter(|r| !r.3 && r.1 > 0).collect();
+        // A phone joins with Android's own MediaMuxer, which takes no AV1
+        // in MP4 before Android 14 (Facebook's reels are often AV1 only):
+        // H.264 only there, else the file with sound below.
+        if cfg!(target_os = "android") || std::env::var("DC_H264_ONLY").is_ok() {
+            videos.retain(|r| r.4);
+        }
         let audio = reps.iter().filter(|r| r.3).max_by_key(|r| r.2);
         let heights: Vec<u32> = videos.iter().map(|r| r.1).collect();
         if let (Some(i), Some(a)) = (pick_height(&heights, want), audio) {
@@ -486,19 +547,22 @@ async fn read_facebook(url: &str, want: u32, cookie: &str) -> Result<Found> {
             // H.264 plays everywhere (Windows' own player needs an add-on
             // for VP9): it wins at the same height.
             let v = videos.iter().filter(|r| r.1 == h).max_by_key(|r| (r.4, r.2)).unwrap_or(&videos[i]);
-            return Ok(Found { title, video: v.0.clone(), audio: Some(a.0.clone()), height: h, referer: "https://www.facebook.com/".into(), cookie: String::new() });
+            return Ok(Found { title, video: v.0.clone(), audio: Some(a.0.clone()), height: h, referer: "https://www.facebook.com/".into(), cookie: String::new(), thumb: thumb.clone() });
         }
     }
     // The file with sound: HD, else SD.
-    let hd = json_str(scope, "browser_native_hd_url").or_else(|| json_str(scope, "playable_url_quality_hd"));
-    let sd = json_str(scope, "browser_native_sd_url").or_else(|| json_str(scope, "playable_url"));
+    // Near this video's id first (a page lists suggestions too), else
+    // anywhere in the page (a reel's links sit far from its id).
+    let find = |key: &str| json_str(scope, key).or_else(|| json_str(&html, key));
+    let hd = find("browser_native_hd_url").or_else(|| find("playable_url_quality_hd"));
+    let sd = find("browser_native_sd_url").or_else(|| find("playable_url"));
     let (link, height) = match (hd, sd) {
         (Some(_), Some(s)) if want > 0 && want < 720 => (s, 360),
         (Some(h), _) => (h, 720),
         (None, Some(s)) => (s, 360),
         (None, None) => return Err(anyhow!("Facebook did not show this video (private, or for signed-in viewers)")),
     };
-    Ok(Found { title, video: link, audio: None, height, referer: "https://www.facebook.com/".into(), cookie: String::new() })
+    Ok(Found { title, video: link, audio: None, height, referer: "https://www.facebook.com/".into(), cookie: String::new(), thumb: thumb.clone() })
 }
 
 #[cfg(test)]
@@ -513,6 +577,9 @@ mod tests {
         assert_eq!(site_of("https://www.facebook.com/cnn/videos/10155529876156509/"), Some(Site::Facebook));
         assert_eq!(site_of("https://www.facebook.com/watch/?v=10155529876156509"), Some(Site::Facebook));
         assert_eq!(site_of("https://www.facebook.com/reel/123456"), Some(Site::Facebook));
+        assert_eq!(site_of("https://www.facebook.com/share/r/1AHjURHKNH/"), Some(Site::Facebook));
+        assert_eq!(site_of("https://www.facebook.com/share/v/1AbCdEf/"), Some(Site::Facebook));
+        assert_eq!(site_of("https://www.facebook.com/share/p/1AbCdEf/"), None);
         assert_eq!(site_of("https://www.instagram.com/reel/CDUMkliABpa/"), None);
         assert_eq!(site_of("https://x.com/home"), None);
         assert_eq!(site_of("https://www.facebook.com/cnn"), None);
@@ -568,5 +635,19 @@ mod tests {
             .status();
         eprintln!("video: {st}");
         assert!(st.is_success());
+    }
+}
+
+#[cfg(test)]
+mod live_share {
+    /// `cargo test --release live_facebook_share -- --ignored`
+    #[tokio::test]
+    #[ignore]
+    async fn live_facebook_share() {
+        for link in ["https://www.facebook.com/share/r/1AHjURHKNH/", "https://www.facebook.com/share/v/1DN5qGpYgh/"] {
+            let f = super::read(link, "", "").await.expect("read");
+            println!("title={} height={} audio={} video={}", f.title, f.height, f.audio.is_some(), &f.video[..60.min(f.video.len())]);
+            assert!(f.video.starts_with("http"));
+        }
     }
 }

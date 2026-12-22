@@ -77,7 +77,17 @@ fn client() -> Result<reqwest::Client> {
         .build()?)
 }
 
-fn this_computer() -> String {
+/// This device's name as others see it: the one set in Settings (or the
+/// phone's PC & phone sheet), else the system's.
+pub fn this_computer() -> String {
+    let own = crate::model::ui_pref_str("device_name", "");
+    if !own.trim().is_empty() {
+        return own.trim().to_string();
+    }
+    #[cfg(target_os = "android")]
+    if let Some(n) = crate::android::call("device_name", &[]).filter(|n| !n.trim().is_empty()) {
+        return n;
+    }
     std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "Download Craft".into())
 }
 
@@ -90,9 +100,20 @@ fn block<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
 pub fn pair(address: &str, code: &str, name: &str) -> Result<Computer> {
     let address = normalize(address);
     let token = block(async {
+        // Both ways at once when this device listens too: a key for the
+        // other one, and where to reach this one.
+        let (back_address, back_token) = match (crate::model::ui_pref_bool("remote_enabled", false), crate::remote::lan_address()) {
+            (true, Some(ip)) => {
+                let port = crate::model::ui_pref_str("remote_port", "").trim().parse::<u16>().ok().filter(|p| *p >= 1024).unwrap_or(crate::remote::DEFAULT_PORT);
+                let scheme = if crate::remote::https_on() { "https" } else { "http" };
+                let host = address.split("://").nth(1).unwrap_or(&address).split(':').next().unwrap_or("").to_string();
+                (format!("{scheme}://{ip}:{port}"), crate::remote::new_shortcut_key(if name.trim().is_empty() { &host } else { name.trim() }))
+            }
+            _ => (String::new(), String::new()),
+        };
         let r = client()?
             .post(format!("{address}/api/pair"))
-            .json(&serde_json::json!({ "code": code.trim(), "name": this_computer() }))
+            .json(&serde_json::json!({ "code": code.trim(), "name": this_computer(), "back_address": back_address, "back_token": back_token }))
             .send()
             .await
             .with_context(|| format!("could not reach {address} (is its Remote control on?)"))?;
@@ -101,15 +122,130 @@ pub fn pair(address: &str, code: &str, name: &str) -> Result<Computer> {
         if !ok {
             return Err(anyhow!("{}", v["error"].as_str().unwrap_or("pairing refused")));
         }
-        v["token"].as_str().map(str::to_string).ok_or_else(|| anyhow!("no token in the answer"))
+        let token = v["token"].as_str().map(str::to_string).ok_or_else(|| anyhow!("no token in the answer"))?;
+        Ok((token, v["name"].as_str().unwrap_or("").trim().to_string()))
     })?;
+    let (token, their_name) = token;
     let host = address.split("://").nth(1).unwrap_or(&address).split(':').next().unwrap_or("").to_string();
-    let c = Computer { name: if name.trim().is_empty() { host } else { name.trim().to_string() }, address: address.clone(), token };
+    // The name typed here, else the name the computer gives itself, else its address.
+    let name = if !name.trim().is_empty() { name.trim().to_string() } else if !their_name.is_empty() { their_name } else { host };
+    let c = Computer { name, address: address.clone(), token };
     let mut v = computers();
     v.retain(|x| x.address != address);
     v.push(c.clone());
     save(&v);
     Ok(c)
+}
+
+/// Offers a copied link to every paired device (their Add sheet opens
+/// with it). Quietly skips devices that are off or away.
+pub fn offer_link(url: String) {
+    let to = computers();
+    if to.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let _ = block(async {
+            let c = reqwest::Client::builder().danger_accept_invalid_certs(true).connect_timeout(std::time::Duration::from_secs(3)).timeout(std::time::Duration::from_secs(6)).build()?;
+            for d in &to {
+                let _ = c
+                    .post(format!("{}/api/offer", d.address))
+                    .header("Authorization", format!("Bearer {}", d.token))
+                    .json(&serde_json::json!({ "url": url, "from": this_computer() }))
+                    .send()
+                    .await;
+            }
+            Ok(())
+        });
+    });
+}
+
+/// Download Craft computers and phones with Remote control on, on this
+/// network: (name, address). Asks by UDP broadcast and waits ~1.5 s.
+pub fn discover() -> Vec<(String, String)> {
+    use std::net::UdpSocket;
+    let mut found: Vec<(String, String)> = Vec::new();
+    let Ok(sock) = UdpSocket::bind(("0.0.0.0", 0)) else { return found };
+    let _ = sock.set_broadcast(true);
+    let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(250)));
+    let mut targets = vec![std::net::Ipv4Addr::BROADCAST];
+    if let Some(ip) = crate::remote::lan_address().and_then(|a| a.parse::<std::net::Ipv4Addr>().ok()) {
+        let o = ip.octets();
+        targets.push(std::net::Ipv4Addr::new(o[0], o[1], o[2], 255));
+    }
+    let mine = crate::remote::lan_address();
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    let mut asked = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    let mut buf = [0u8; 1024];
+    while std::time::Instant::now() < until {
+        if asked.elapsed() >= std::time::Duration::from_millis(500) {
+            for t in &targets {
+                let _ = sock.send_to(crate::remote::FIND_ASK, (*t, crate::remote::FIND_PORT));
+            }
+            asked = std::time::Instant::now();
+        }
+        let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf[..n]) else { continue };
+        if v["app"] != "download_craft" {
+            continue;
+        }
+        let ip = from.ip().to_string();
+        if mine.as_deref() == Some(ip.as_str()) {
+            continue;
+        }
+        let address = format!("{}://{ip}:{}", v["scheme"].as_str().unwrap_or("http"), v["port"].as_u64().unwrap_or(crate::remote::DEFAULT_PORT as u64));
+        let name = v["name"].as_str().unwrap_or(&ip).to_string();
+        if !found.iter().any(|(_, a)| *a == address) {
+            found.push((name, address));
+        }
+    }
+    found
+}
+
+/// Gives a paired device another name (only here).
+pub fn rename(address: &str, name: &str) {
+    let mut v = computers();
+    for c in v.iter_mut() {
+        if c.address == address && !name.trim().is_empty() {
+            c.name = name.trim().to_string();
+        }
+    }
+    if let (Some(p), Ok(s)) = (path(), serde_json::to_string_pretty(&v)) {
+        let _ = std::fs::write(p, s);
+    }
+}
+
+/// Adds (or replaces, by address) a paired device.
+pub fn remember(c: Computer) {
+    let mut v = computers();
+    v.retain(|x| x.address != c.address);
+    v.push(c);
+    save(&v);
+}
+
+pub fn news_pub(s: String) {
+    news(s);
+}
+
+/// Sends a link only (the other device downloads it), from the Add sheet.
+pub fn send_link_in_background(url: String, filename: String, quality: String, to: Computer) {
+    std::thread::spawn(move || {
+        // No name typed: the link's own file name when it has one (else the
+        // other side named it download.bin).
+        let filename = if filename.trim().is_empty() {
+            let f = crate::model::filename_from_url(&url);
+            if f.contains('.') && !f.starts_with("download") { f } else { String::new() }
+        } else {
+            filename
+        };
+        let mut item = DownloadItem::new(0, url, filename.clone(), String::new(), 8);
+        item.quality_pref = quality;
+        let shown = if filename.is_empty() { item.url.clone() } else { filename };
+        match send_parts(&item, &to, None, None, "") {
+            Ok(_) => news(format!("Sent {shown} to {}: it downloads there.", to.name)),
+            Err(e) => news(format!("Could not send {shown} to {}: {e:#}", to.name)),
+        }
+    });
 }
 
 /// Messages for the main window's log (from the sending threads).
@@ -226,7 +362,10 @@ pub fn unpack(pack: &std::path::Path, dest: &std::path::Path, old_stem: &str) ->
 pub fn send_in_background(item: DownloadItem, to: Computer) {
     std::thread::spawn(move || {
         let name = item.filename.clone();
+        let finished = matches!(item.status, crate::model::Status::Completed) && item.dest_path().is_file();
         match send(&item, &to) {
+            // A finished file is copied: it stays here too.
+            Ok(_) if finished => news(format!("Sent {name} to {} (the file itself).", to.name)),
             Ok(partial) => {
                 news(format!("Sent {name} to {}{}.", to.name, if partial { " with what was downloaded so far" } else { "" }));
                 let _ = crate::native_host::app_control(Some(item.id), "remove");
@@ -248,6 +387,10 @@ pub fn send_in_background(item: DownloadItem, to: Computer) {
 /// The row, then its data; returns whether data went along.
 pub fn send(item: &DownloadItem, to: &Computer) -> Result<bool> {
     let done = matches!(item.status, crate::model::Status::Completed);
+    // A finished file: the file itself goes.
+    if done && item.dest_path().is_file() {
+        return send_file(item, to).map(|_| false);
+    }
     let partial = if done { None } else { partial_files(&item.dest_path()) };
     // No `.dcdata`: a stream's, yt-dlp's or a torrent's pieces, packed.
     let dest = item.dest_path();
@@ -305,6 +448,38 @@ async fn upload_file(c: &reqwest::Client, to: &Computer, auth: &str, stage: &str
         return Err(anyhow!("its {kind} did not arrive whole ({})", v["error"].as_str().unwrap_or("size differs")));
     }
     Ok(())
+}
+
+/// A finished file, uploaded whole, then its row (`file: true`).
+fn send_file(item: &DownloadItem, to: &Computer) -> Result<()> {
+    let path = item.dest_path();
+    block(async {
+        let c = client()?;
+        let auth = format!("Bearer {}", to.token);
+        let stage: String = (0..16).map(|_| format!("{:02x}", rand::random::<u8>())).collect();
+        upload_file(&c, to, &auth, &stage, "file", &path).await?;
+        let r = c
+            .post(format!("{}/api/take", to.address))
+            .header("Authorization", &auth)
+            .json(&serde_json::json!({
+                "url": item.url,
+                "filename": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| item.filename.clone()),
+                "referer": item.referer,
+                "page_url": item.page_url,
+                "stage": stage,
+                "file": true,
+                "from": this_computer(),
+            }))
+            .send()
+            .await
+            .with_context(|| format!("could not reach {}", to.name))?;
+        let ok = r.status().is_success();
+        let v: serde_json::Value = r.json().await.unwrap_or_default();
+        if !ok {
+            return Err(anyhow!("{}", v["error"].as_str().unwrap_or("refused")));
+        }
+        Ok(())
+    })
 }
 
 fn send_parts(
