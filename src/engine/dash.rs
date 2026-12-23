@@ -588,12 +588,12 @@ pub(crate) async fn dash_rep_download(
             match h.await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
-                    if first_err.is_none() {
+                    if only_stopped(&first_err) {
                         first_err = Some(e);
                     }
                 }
                 Err(e) => {
-                    if first_err.is_none() {
+                    if only_stopped(&first_err) {
                         first_err = Some(anyhow!("segment task: {e}"));
                     }
                 }

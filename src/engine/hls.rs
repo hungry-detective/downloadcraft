@@ -770,12 +770,12 @@ pub(crate) async fn download_hls(
         match h.await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                if first_err.is_none() {
+                if only_stopped(&first_err) {
                     first_err = Some(e);
                 }
             }
             Err(e) => {
-                if first_err.is_none() {
+                if only_stopped(&first_err) {
                     first_err = Some(anyhow!("segment task: {e}"));
                 }
             }
@@ -1178,6 +1178,13 @@ impl Missing {
     }
 }
 
+/// No error yet, or only "cancelled": the pieces stopped because another
+/// one failed say that, and the failure itself is the one to report (a
+/// "cancelled" counts as the user's own stop and is not tried again).
+pub(crate) fn only_stopped(first: &Option<anyhow::Error>) -> bool {
+    first.as_ref().map_or(true, |e| e.to_string() == "cancelled")
+}
+
 pub(crate) fn is_gone(status: reqwest::StatusCode) -> bool {
     matches!(status, reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE)
 }
@@ -1369,8 +1376,12 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), want);
         assert!(mutex_guard(&shared.note).clone().unwrap().starts_with("1 of 60 pieces"));
         gone.store(4, Ordering::SeqCst);
-        let r = download_hls(&format!("{base}/list.m3u8"), &dir.join("b.ts"), 8, &EngineOpts::default(), &Arc::new(SharedState::new())).await;
-        assert!(r.unwrap_err().to_string().contains("404"));
+        // Several times: which piece ends first differs, the reason must not.
+        for i in 0..12 {
+            let r = download_hls(&format!("{base}/list.m3u8"), &dir.join(format!("b{i}.ts")), 8, &EngineOpts::default(), &Arc::new(SharedState::new())).await;
+            let e = r.unwrap_err().to_string();
+            assert!(e.contains("404"), "{e}");
+        }
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }

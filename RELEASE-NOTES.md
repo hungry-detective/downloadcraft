@@ -38,6 +38,8 @@
   file is damaged.
 - File type icons on the phone; "Pause" and the size no longer touch.
 - TikTok short links open directly.
+- A stream that failed could be shown as "cancelled" and was then not tried
+  again; it now gives the real reason.
 
 ## Install
 
