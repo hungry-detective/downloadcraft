@@ -13,6 +13,8 @@ mod hls;
 mod tools;
 mod ytdlp;
 mod adaptive;
+mod mp4join;
+pub mod space;
 mod dash;
 mod single;
 mod shielded;
@@ -65,6 +67,9 @@ pub struct SharedState {
     pub part_total: std::sync::Mutex<Vec<(u64, u64)>>,
     /// Per-part downloaded bytes (same indexing as part_total).
     pub part_done: std::sync::Mutex<Vec<u64>>,
+    /// Byte ranges `[from, to)` already in the file, in file order, and a
+    /// count that goes up when they are begun again (`mp4join::follow`).
+    pub written: std::sync::Mutex<(Vec<(u64, u64)>, u64)>,
     /// Set when YouTube answers with a bot-check wall (HTTP 429 /sorry).
     pub rate_limited: AtomicBool,
     /// A torrent's live swarm for the progress window's Part Info: seeds,
@@ -139,6 +144,7 @@ impl SharedState {
             frag_count: AtomicU64::new(0),
             ytdlp_tried: AtomicBool::new(false),
             youtube_own_failed: AtomicBool::new(false),
+            written: std::sync::Mutex::new((Vec::new(), 0)),
             want_conns: AtomicU64::new(0),
         }
     }
@@ -1542,7 +1548,17 @@ async fn download_zip_entry(url: &str, inner: &str, dest: &std::path::Path, opts
     Ok(())
 }
 
-pub async fn download(
+pub async fn download(url: String, dest: PathBuf, connections: usize, opts: EngineOpts, shared: Arc<SharedState>) -> Result<()> {
+    // FTP makes its file at full size at once, so its room is taken already
+    // (a disk too small refuses that by itself).
+    if url.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("ftp")) || url.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("sftp")) {
+        return download_job(url, dest, connections, opts, shared).await;
+    }
+    let (d, s, log) = (dest.clone(), shared.clone(), opts.log_key.clone());
+    space::with_room(d, s, log, download_job(url, dest, connections, opts, shared)).await
+}
+
+async fn download_job(
     mut url: String, dest: PathBuf, connections: usize, mut opts: EngineOpts, shared: Arc<SharedState>,
 ) -> Result<()> {
     dbg_step("download() called");
@@ -1767,6 +1783,10 @@ async fn fallback_chain(
     shared: &Arc<SharedState>,
 ) -> Result<()> {
     if shared.cancelled.load(Ordering::SeqCst) || err.to_string() == "cancelled" {
+        return Err(err);
+    }
+    // Every other way goes through the same proxy.
+    if proxy_sign_in(&format!("{err:#}").to_ascii_lowercase()) {
         return Err(err);
     }
     let dbg = std::env::var("DOWNLOAD_CRAFT_DEBUG").is_ok();
@@ -2069,6 +2089,10 @@ async fn download_inner(
             && crate::model::ui_pref_bool("proxy_from_browser", true)
         {
             opts.proxy_url = b.proxy.clone();
+            job_log(&opts.log_key, "proxy: the browser's own".to_string());
+            if proxy_refuses(&opts, &url).await {
+                return Err(final_err(PROXY_SIGN_IN.to_string()));
+            }
         }
         if b.is_post() {
             let _job = claim_dest_job(&dest).ok_or_else(|| anyhow!("this destination is already downloading elsewhere"))?;
@@ -5623,6 +5647,38 @@ mod browser_capture_tests {
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+
+    /// Issue #60: a VPN add-on's proxy answers 407 to the app. Said at once
+    /// and in plain words, and never downloaded around the VPN.
+    #[tokio::test]
+    async fn a_proxy_that_wants_a_sign_in_is_told_at_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut b = [0u8; 2048];
+                    let _ = s.read(&mut b).await;
+                    let _ = s.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"vpn\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                });
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("dc-407-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for link in ["https://files.example/a.rar", "http://files.example/a.rar"] {
+            let opts = EngineOpts {
+                browser: Some(crate::model::BrowserContext { proxy: format!("http://{addr}"), ..Default::default() }),
+                ..Default::default()
+            };
+            let t = std::time::Instant::now();
+            let e = download(link.into(), dir.join("a.rar"), 8, opts, Arc::new(SharedState::new())).await.unwrap_err();
+            let text = format!("{e:#}");
+            assert!(text.contains("proxy asks for a sign-in"), "{text}");
+            assert!(t.elapsed().as_secs() < 10, "{:?}", t.elapsed());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn unreachable_hosts_are_told_apart_from_refusals() {

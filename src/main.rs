@@ -132,6 +132,10 @@ fn window_result(result: eframe::Result<()>) -> eframe::Result<()> {
 }
 
 fn main() -> eframe::Result<()> {
+    // A library forced into this program (game overlays, some distributions)
+    // is not for the helpers it starts: it broke yt-dlp and FFmpeg.
+    #[cfg(target_os = "linux")]
+    std::env::remove_var("LD_PRELOAD");
     // Started again by `window_result` after OpenGL failed: the copy that
     // failed lets go of its window slot as it exits, a moment from now.
     if std::env::var_os(RELAUNCHED).is_some() {

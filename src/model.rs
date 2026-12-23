@@ -303,6 +303,10 @@ pub struct DownloadItem {
     /// discards it with its data). Never shown in the list.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prefetch: bool,
+    /// Paused by hand, on its own: starting the queue leaves it alone (Stop
+    /// all, a stopped queue or the quota pause without this).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
     /// A stream fetched in fragments (HLS/DASH) has no size until it is
     /// done: its size guessed from the fragments so far, for the bar, the
     /// "~" size and the time left. Display only, never decides completion.
@@ -555,6 +559,7 @@ impl DownloadItem {
             timeout_secs: None,
             checksum_repaired: false,
             prefetch: false,
+            held: false,
             est_total: None,
             priority: 0,
             start_at: String::new(),
@@ -1749,6 +1754,25 @@ pub fn conflict_free_dest(dest: &std::path::Path) -> std::path::PathBuf {
 
 /// Atomically write `data` to `path` (temp file + rename) so a crash or
 /// power loss never leaves a half-written queue/settings file.
+/// Read a small JSON file that must not get lost (pairings). One that cannot
+/// be read or is damaged comes from the copy `write_kept` keeps beside it.
+pub fn read_kept<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
+    let read = |p: &std::path::Path| {
+        let s = std::fs::read_to_string(p).ok()?;
+        serde_json::from_str::<T>(s.trim_start_matches('\u{feff}')).ok()
+    };
+    read(path).or_else(|| read(&path.with_extension("json.bak")))
+}
+
+/// Write it, and its copy after it (never both half done).
+pub fn write_kept<T: serde::Serialize>(path: &std::path::Path, value: &T) {
+    if let Ok(json) = serde_json::to_string_pretty(value) {
+        if atomic_write(path, json.as_bytes()).is_ok() {
+            let _ = atomic_write(&path.with_extension("json.bak"), json.as_bytes());
+        }
+    }
+}
+
 pub fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
     static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);

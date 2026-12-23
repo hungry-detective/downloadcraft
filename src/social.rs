@@ -66,7 +66,9 @@ pub fn site_of(url: &str) -> Option<Site> {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
     match host.as_str() {
         "x.com" | "twitter.com" => (parts.len() >= 3 && parts[1] == "status" && digits(parts[2])).then_some(Site::X),
-        "tiktok.com" => parts.windows(2).any(|w| w[0] == "video" && digits(w[1])).then_some(Site::TikTok),
+        "tiktok.com" => (parts.windows(2).any(|w| w[0] == "video" && digits(w[1])) || (parts.len() >= 2 && parts[0] == "t")).then_some(Site::TikTok),
+        // The app's Share links: a code that redirects to the video.
+        "vm.tiktok.com" | "vt.tiktok.com" => (!parts.is_empty()).then_some(Site::TikTok),
         "facebook.com" | "web.facebook.com" => {
             let one = parts.windows(2).any(|w| matches!(w[0], "videos" | "reel") && digits(w[1]))
                 || (parts.first() == Some(&"watch") && u.query_pairs().any(|(k, v)| k == "v" && digits(&v)))
@@ -279,8 +281,8 @@ fn tiktok_data(html: &str) -> Option<Value> {
 
 async fn read_tiktok(url: &str, want: u32) -> Result<Found> {
     let c = client()?;
-    let page = |cookie: Option<String>| {
-        let mut req = c.get(url).header("Accept-Language", "en-US,en;q=0.9").header("Accept", "text/html,application/xhtml+xml");
+    let page = |link: &str, cookie: Option<String>| {
+        let mut req = c.get(link).header("Accept-Language", "en-US,en;q=0.9").header("Accept", "text/html,application/xhtml+xml");
         if let Some(ck) = cookie {
             req = req.header(reqwest::header::COOKIE, ck);
         }
@@ -295,7 +297,12 @@ async fn read_tiktok(url: &str, want: u32) -> Result<Found> {
             jar.push((k.trim().to_string(), v.trim().to_string()));
         }
     };
-    let r = page(None).await?;
+    let r = page(url, None).await?;
+    // A short link names the video only where it lands.
+    let landed = r.url().clone();
+    if !landed.path().contains("/video/") && !landed.path().starts_with("/login") {
+        return Err(anyhow!("not a video link (it leads to {})", landed.path()));
+    }
     if r.url().path().starts_with("/login") {
         return Err(anyhow!("TikTok wants a sign-in for this video"));
     }
@@ -309,7 +316,7 @@ async fn read_tiktok(url: &str, want: u32) -> Result<Found> {
             jar.push((k.clone(), v.clone()));
         }
         let cookie = jar.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
-        let r = page(Some(cookie)).await?;
+        let r = page(landed.as_str(), Some(cookie)).await?;
         keep(&r, &mut jar);
         html = r.text().await?;
         data = tiktok_data(&html);
@@ -574,6 +581,11 @@ mod tests {
         assert_eq!(site_of("https://x.com/oshtru/status/1577855540407197696"), Some(Site::X));
         assert_eq!(site_of("https://twitter.com/a/status/15/video/1"), Some(Site::X));
         assert_eq!(site_of("https://www.tiktok.com/@scout2015/video/6718335390845095173"), Some(Site::TikTok));
+        assert_eq!(site_of("https://vm.tiktok.com/ZSe4FqkKd/"), Some(Site::TikTok));
+        assert_eq!(site_of("https://vt.tiktok.com/ZSe4FqkKd"), Some(Site::TikTok));
+        assert_eq!(site_of("https://www.tiktok.com/t/ZTRC5xgJp"), Some(Site::TikTok));
+        assert_eq!(site_of("https://vm.tiktok.com/"), None);
+        assert_eq!(site_of("https://www.tiktok.com/tag/cats"), None);
         assert_eq!(site_of("https://www.facebook.com/cnn/videos/10155529876156509/"), Some(Site::Facebook));
         assert_eq!(site_of("https://www.facebook.com/watch/?v=10155529876156509"), Some(Site::Facebook));
         assert_eq!(site_of("https://www.facebook.com/reel/123456"), Some(Site::Facebook));
@@ -648,6 +660,17 @@ mod live_share {
             let f = super::read(link, "", "").await.expect("read");
             println!("title={} height={} audio={} video={}", f.title, f.height, f.audio.is_some(), &f.video[..60.min(f.video.len())]);
             assert!(f.video.starts_with("http"));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "asks TikTok"]
+    async fn live_tiktok_short_link() {
+        for link in ["https://vm.tiktok.com/ZSe4FqkKd/", "https://www.tiktok.com/t/ZTRC5xgJp"] {
+            match super::read(link, "", "").await {
+                Ok(f) => println!("{link}: {} {}p", f.title, f.height),
+                Err(e) => println!("{link}: {e:#}"),
+            }
         }
     }
 }

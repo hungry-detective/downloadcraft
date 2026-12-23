@@ -1,6 +1,6 @@
 [package]
 name = "download_craft"
-version = "0.12.3"
+version = "0.12.4"
 edition = "2021"
 description = "Download Craft — a lightweight, offline-first download manager (egui GUI + CLI)"
 license = "MIT"
@@ -25,6 +25,11 @@ strip = true
 
 [workspace]
 members = [".", "crates/downloadcraft-engine"]
+exclude = ["crates/wgpu-hal"]
+
+# Direct3D waits without a limit froze windows: see its README.
+[patch.crates-io]
+wgpu-hal = { path = "crates/wgpu-hal" }
 
 [dependencies]
 # Pairing QR code (Settings > Remote control); no image feature.
@@ -75,6 +80,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 rustybuzz = "0.20.1"
 unicode-segmentation = "1.13.3"
 flate2 = "1"
+# Font files shared between the window processes (src/fonts.rs).
+memmap2 = "0.9"
 # Self-update: unpack the portable release zip.
 zip = { version = "2", default-features = false, features = ["deflate", "deflate64", "aes-crypto"] }
 # .tar, .tar.gz and .tar.xz archives (xz in pure Rust).
@@ -104,6 +111,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 
 [target.'cfg(unix)'.dependencies]
 shlex = "2"
+# Free space on the disk (statvfs).
+libc = "0.2"
 
 [build-dependencies]
 # Only for the Linux zig builds (see build.rs).

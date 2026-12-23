@@ -26,6 +26,7 @@
 //! (`commit_add`, `do_row_act`, the queues' commands), so downloads behave
 //! exactly as there.
 
+use super::phone_flow::{self, Flow};
 use super::*;
 use std::collections::HashMap;
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, StrokeKind};
@@ -141,6 +142,10 @@ pub(crate) struct Phone {
     thumb_rx: Option<std::sync::mpsc::Receiver<(String, Option<egui::ColorImage>)>>,
     thumb_tx: Option<std::sync::mpsc::Sender<(String, Option<egui::ColorImage>)>>,
     tab: PhoneTab,
+    /// What each running download's connections do, and all speeds together.
+    flows: HashMap<u64, Flow>,
+    /// Whether Android was told the light look is on.
+    told_light: Option<bool>,
     filter: PhoneFilter,
     /// The pages' place, in pages (1.5 = half way from the second to the
     /// third), and the tab it was last heading for.
@@ -163,6 +168,14 @@ pub(crate) struct Phone {
     add_folder: String,
     /// The download whose sheet is up.
     open: Option<u64>,
+    /// Its full list of actions is up (⋮ in the download window), and that
+    /// window's tab and its log's last lines (read once a second).
+    more: bool,
+    win_tab: u8,
+    /// Part Info unfolded: in the window, and on the PC style cards.
+    parts_open: Option<bool>,
+    card_parts: Option<bool>,
+    log_tail: Option<(u64, Instant, Vec<String>)>,
     /// Asked "Delete the file too?" for this download.
     confirm_delete: Option<u64>,
     /// When the open sheet appeared (its slide-in).
@@ -184,8 +197,16 @@ pub(crate) struct Phone {
     /// when the network was last looked at.
     wifi_held: std::collections::BTreeSet<u64>,
     wifi_checked: Option<Instant>,
-    /// Free space and network, read every few seconds.
-    facts: Option<(Instant, Option<(u64, u64)>, String)>,
+    /// The speed limit's sheet is up, and "Clear" was tapped once (when).
+    limits: bool,
+    clear_asked: Option<f64>,
+    /// The copied link already taken, and since when a new one waits.
+    link_used: String,
+    link_since: Option<f64>,
+    /// The Add button slides away while the list goes down: where the open
+    /// page's list was, and whether the button is away.
+    list_at: f32,
+    fab_away: bool,
     /// The name of a new queue being typed.
     new_queue: String,
     /// The card a long press already picked (until the finger lifts).
@@ -200,7 +221,7 @@ pub(crate) struct Phone {
 /// Sizes (points). One place, so the layout stays consistent.
 const PAD: f32 = 16.0;
 const TOP_H: f32 = 64.0;
-const NAV_H: f32 = 64.0;
+const NAV_H: f32 = 76.0;
 const CARD_R: u8 = 16;
 const TILE: f32 = 44.0;
 const ACT: f32 = 44.0;
@@ -214,29 +235,6 @@ fn kind_label(kind: &str) -> &'static str {
         "Compressed" => "Archives",
         "Apps" => "Apps",
         _ => "Other",
-    }
-}
-
-/// The tile colour of a file type: one hue each, the same in every theme.
-fn kind_color(kind: &str) -> Color32 {
-    match kind {
-        "Video" => Color32::from_rgb(0xE2, 0x4B, 0x4A),
-        "Music" => Color32::from_rgb(0xD4, 0x53, 0x7E),
-        "Image" => Color32::from_rgb(0x1D, 0x9E, 0x75),
-        "Document" => Color32::from_rgb(0x37, 0x8A, 0xDD),
-        "Compressed" => Color32::from_rgb(0xBA, 0x75, 0x17),
-        "Apps" => Color32::from_rgb(0x7F, 0x77, 0xDD),
-        _ => Color32::from_rgb(0x87, 0x87, 0x87),
-    }
-}
-
-/// The file's extension for its tile ("MP4"), at most 4 letters.
-fn ext_of(name: &str) -> String {
-    match name.rsplit_once('.') {
-        Some((_, e)) if !e.is_empty() && e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()) => {
-            e.to_ascii_uppercase().chars().take(4).collect()
-        }
-        _ => "FILE".to_string(),
     }
 }
 
@@ -257,13 +255,13 @@ fn with_alpha(c: Color32, a: u8) -> Color32 {
 /// Laid-out text for the phone screens: egui's own galley, or lines for the
 /// shaper (Bengali, Hindi, Arabic... egui would draw those letter by letter).
 #[derive(Clone)]
-enum Txt {
+pub(super) enum Txt {
     G(std::sync::Arc<egui::Galley>),
     S { lines: Vec<String>, font: FontId, size: egui::Vec2, lh: f32 },
 }
 
 impl Txt {
-    fn size(&self) -> egui::Vec2 {
+    pub(super) fn size(&self) -> egui::Vec2 {
         match self {
             Txt::G(g) => g.size(),
             Txt::S { size, .. } => *size,
@@ -278,7 +276,7 @@ impl From<std::sync::Arc<egui::Galley>> for Txt {
 }
 
 /// Paints laid-out text with its top-left at `pos`.
-fn put(p: &egui::Painter, pos: egui::Pos2, t: impl Into<Txt>, color: Color32) {
+pub(super) fn put(p: &egui::Painter, pos: egui::Pos2, t: impl Into<Txt>, color: Color32) {
     match t.into() {
         Txt::G(g) => p.galley(pos, g, color),
         Txt::S { lines, font, lh, .. } => {
@@ -321,7 +319,7 @@ fn shaped_lines(ui: &egui::Ui, text: &str, size: f32, width: f32, rows: usize) -
 }
 
 /// One line of text cut with "…" to `width`.
-fn line(ui: &egui::Ui, text: &str, size: f32, color: Color32, width: f32) -> Txt {
+pub(super) fn line(ui: &egui::Ui, text: &str, size: f32, color: Color32, width: f32) -> Txt {
     if crate::shaped::needs_shaping(text) {
         crate::fonts::ensure_text(ui.ctx(), text);
         return shaped_lines(ui, text, size, width, 1);
@@ -367,6 +365,10 @@ enum Glyph {
     Download,
     Paste,
     Clock,
+    Select,
+    Limit,
+    Devices,
+    Clear,
 }
 
 /// The small icon before a tab's name.
@@ -524,7 +526,148 @@ fn glyph(p: &egui::Painter, r: Rect, g: Glyph, c: Color32) {
             seg((12.0, 7.5), (12.0, 12.0));
             seg((12.0, 12.0), (15.5, 14.0));
         }
+        Glyph::Select | Glyph::Limit | Glyph::Devices | Glyph::Clear => {
+            let ch = match g {
+                Glyph::Select => "\u{e92d}",
+                Glyph::Limit => "\u{e9e4}",
+                Glyph::Devices => "\u{e1b1}",
+                _ => "\u{e0b8}",
+            };
+            p.text(r.center(), Align2::CENTER_CENTER, ch, FontId::new(24.0 * s, egui::FontFamily::Name(crate::fonts::FONT_ICON.into())), c);
+        }
     }
+}
+
+/// The Add button's mark: a chain link with a small plus. `t` runs 0 to 1
+/// through its motion (the halves part, snap together, the plus pops in);
+/// at 1 it is at rest.
+fn link_mark(p: &egui::Painter, mid: egui::Pos2, s: f32, t: f32, c: Color32) {
+    let ease = |x: f32| {
+        let x = x.clamp(0.0, 1.0);
+        x * x * (3.0 - 2.0 * x)
+    };
+    let gap = 5.0 * (ease(t / 0.2) - ease((t - 0.2) / 0.22));
+    let joined = 1.0 - (gap / 1.5).min(1.0);
+    let plus = if t < 0.12 {
+        1.0 - t / 0.12
+    } else {
+        let x = ((t - 0.46) / 0.22).clamp(0.0, 1.0);
+        if x == 0.0 { 0.0 } else { 1.0 + 2.2 * (x - 1.0).powi(3) + 1.2 * (x - 1.0).powi(2) }
+    };
+    let m = |x: f32, y: f32| mid + vec2((x - 12.6) * s, (y - 12.6) * s);
+    let st = Stroke::new(1.9 * s, c);
+    let seg = |a: (f32, f32), b: (f32, f32)| {
+        p.line_segment([m(a.0, a.1), m(b.0, b.1)], st);
+        for q in [a, b] {
+            p.circle_filled(m(q.0, q.1), 0.95 * s, c);
+        }
+    };
+    let g = gap * 0.62;
+    crate::dm::dm_arc(p, m(7.0 - g, 12.0), 4.0 * s, 90.0, 270.0, st);
+    seg((7.0 - g, 8.0), (10.4 - g, 8.0));
+    seg((7.0 - g, 16.0), (10.4 - g, 16.0));
+    crate::dm::dm_arc(p, m(17.0 + g, 12.0), 4.0 * s, -90.0, 0.0, st);
+    seg((13.6 + g, 8.0), (17.0 + g, 8.0));
+    if joined > 0.0 {
+        seg((12.0 - 3.6 * joined, 12.0), (12.0 + 3.6 * joined, 12.0));
+    }
+    if plus > 0.05 {
+        let q = 3.0 * plus;
+        seg((18.6 - q, 17.6), (18.6 + q, 17.6));
+        seg((18.6, 17.6 - q), (18.6, 17.6 + q));
+    }
+}
+
+/// What the home page's tools do.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Tool {
+    Pause,
+    Resume,
+    Select,
+    Limit,
+    Remote,
+    Clear,
+}
+
+/// The tools worth showing now, the most useful first: one button for Pause
+/// all and Resume all; Remote only while no paired PC answers, else Clear.
+fn tools_now(live: bool, paused: bool, finished: bool, any: bool, connected: bool) -> Vec<Tool> {
+    let mut v = Vec::new();
+    if live {
+        v.push(Tool::Pause);
+    } else if paused {
+        v.push(Tool::Resume);
+    }
+    if any {
+        v.push(Tool::Select);
+    }
+    v.push(Tool::Limit);
+    if !connected {
+        v.push(Tool::Remote);
+    }
+    if finished && v.len() < 4 {
+        v.push(Tool::Clear);
+    }
+    v
+}
+
+/// "2 MB/s", "1.5 MB/s", "512 KB/s".
+fn limit_text(kbps: u64) -> String {
+    if kbps < 1024 {
+        format!("{kbps} KB/s")
+    } else if kbps % 1024 == 0 {
+        format!("{} MB/s", kbps / 1024)
+    } else {
+        format!("{:.1} MB/s", kbps as f64 / 1024.0)
+    }
+}
+
+/// What tells one copied link from the next ("" = no link is copied). On
+/// Android 12 and newer the text itself is not read: that would show the
+/// "pasted from your clipboard" notice every time.
+fn copied_link_now() -> String {
+    if !crate::model::ui_pref_bool("watch_clipboard", true) {
+        return String::new();
+    }
+    #[cfg(target_os = "android")]
+    let text = {
+        let r = crate::android::call("clip_link", &[]).unwrap_or_default();
+        if r.starts_with("id:") {
+            return r;
+        }
+        r.strip_prefix("text:").unwrap_or("").to_string()
+    };
+    #[cfg(not(target_os = "android"))]
+    let text = clip_text();
+    copied_link_in(&text)
+}
+
+/// The text when it is a link and nothing else.
+fn copied_link_in(text: &str) -> String {
+    let t = text.trim();
+    if !t.contains(char::is_whitespace) && crate::model::is_download_url(t) { t.to_string() } else { String::new() }
+}
+
+/// The copied link as last seen, looked at once a second in the background
+/// and only while the home page asks.
+fn copied_link() -> String {
+    static SEEN: std::sync::Mutex<(Option<Instant>, String)> = std::sync::Mutex::new((None, String::new()));
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        std::thread::spawn(|| loop {
+            let asked = SEEN.lock().is_ok_and(|g| g.0.is_some_and(|t| t.elapsed().as_secs() < 3));
+            if asked {
+                let now = copied_link_now();
+                if let Ok(mut g) = SEEN.lock() {
+                    g.1 = now;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        });
+    });
+    let Ok(mut g) = SEEN.lock() else { return String::new() };
+    g.0 = Some(Instant::now());
+    g.1.clone()
 }
 
 /// A round icon button; true when tapped.
@@ -639,6 +782,29 @@ fn page_to_land(at: usize, pos: f32, speed: f32, pages: usize) -> usize {
     if next { (at + 1).min(pages - 1) } else if back { at.saturating_sub(1) } else { at }
 }
 
+/// A size in three digits ("687 MB", "20.6 MB"), so a card's line has room
+/// for the speed. `unit` is the size its unit is taken from.
+fn three_digits(b: u64, unit: u64) -> (String, &'static str) {
+    let (div, name) = match unit {
+        u if u >= 1 << 30 => ((1u64 << 30) as f64, "GB"),
+        u if u >= 1 << 20 => ((1u64 << 20) as f64, "MB"),
+        _ => (1024.0, "KB"),
+    };
+    let v = b as f64 / div;
+    let text = if v >= 99.95 { format!("{v:.0}") } else if v >= 9.995 { format!("{v:.1}") } else { format!("{v:.2}") };
+    (text, name)
+}
+
+fn short_size(b: u64) -> String {
+    let (v, unit) = three_digits(b, b);
+    format!("{v} {unit}")
+}
+
+/// "79.8 of 687 MB".
+fn short_of(done: u64, total: u64) -> String {
+    format!("{} of {}", three_digits(done, total).0, short_size(total))
+}
+
 /// The status line under a card's name.
 fn status_line(d: &DownloadItem) -> String {
     let size = |b: u64| crate::model::format_bytes(b);
@@ -647,28 +813,33 @@ fn status_line(d: &DownloadItem) -> String {
             Some(b) => format!("Done · {} · {}", size(b), d.created_at.format("%b %-d, %H:%M")),
             None => "Done".to_string(),
         },
-        Status::Downloading if d.downloaded_bytes == 0 && d.speed_bps <= 0.0 => "Connecting…".to_string(),
-        Status::Downloading => {
-            let mut s = match d.total_bytes.filter(|t| *t > 0) {
-                Some(t) => format!("{}% · {} of {}", (d.downloaded_bytes as f64 / t as f64 * 100.0).floor() as u64, size(d.downloaded_bytes), size(t)),
-                None => size(d.downloaded_bytes),
-            };
-            if d.speed_bps > 0.0 {
-                s.push_str(&format!(" · {}", crate::model::format_speed(d.speed_bps)));
-            }
-            let eta = crate::model::format_eta(d);
-            if !eta.is_empty() && eta != "-" && eta != "—" {
-                s.push_str(&format!(" · {eta}"));
-            }
-            s
-        }
-        Status::Queued => "Waiting to start".to_string(),
-        Status::Paused => match d.total_bytes.filter(|t| *t > 0) {
-            Some(t) => format!("Paused · {}% · {} of {}", (d.downloaded_bytes as f64 / t as f64 * 100.0).floor() as u64, size(d.downloaded_bytes), size(t)),
-            None if d.downloaded_bytes > 0 => format!("Paused · {}", size(d.downloaded_bytes)),
-            None => "Paused".to_string(),
-        },
         Status::Failed(e) => format!("Failed · {}", friendly_error(e)),
+        _ => card_facts(d, None).0,
+    }
+}
+
+/// An unfinished download's card: how much is here (or what it is doing),
+/// its speed, and the time left.
+fn card_facts(d: &DownloadItem, finishing: Option<String>) -> (String, String, String) {
+    if let Some(f) = finishing {
+        return (f, String::new(), String::new());
+    }
+    let here = match d.total_bytes.filter(|t| *t > 0) {
+        Some(t) => short_of(d.downloaded_bytes, t),
+        None if d.downloaded_bytes > 0 => short_size(d.downloaded_bytes),
+        None => String::new(),
+    };
+    let none = String::new;
+    match d.status {
+        Status::Queued => ("Waiting to start".into(), none(), none()),
+        Status::Paused if here.is_empty() => ("Paused".into(), none(), none()),
+        Status::Paused => (format!("Paused · {here}"), none(), none()),
+        _ if d.downloaded_bytes == 0 && d.speed_bps <= 0.0 => ("Connecting…".into(), none(), none()),
+        _ => {
+            let speed = if d.speed_bps > 0.0 { format!("{}/s", short_size(d.speed_bps as u64)) } else { none() };
+            let eta = crate::model::format_eta(d);
+            (here, speed, if eta == "-" || eta == "—" { none() } else { eta })
+        }
     }
 }
 
@@ -729,6 +900,14 @@ fn many_links(text: &str) -> Vec<String> {
 /// A save folder as a phone user knows it: from "Download" on, not the
 /// app's long private path.
 fn short_dir(dir: &str) -> String {
+    // A memory card is "/storage/<its id>/...": say so, its folders have
+    // the same names as the phone's.
+    if let Some((id, inside)) = dir.strip_prefix("/storage/").and_then(|r| r.split_once('/')) {
+        if id.len() == 9 && id.as_bytes()[4] == b'-' {
+            // (On Android 10 and older it is in the app's own folder there.)
+            return format!("SD card: {}", inside.rfind("/Download/").map_or(inside, |i| &inside[i + 1..]));
+        }
+    }
     let norm = dir.replace('\\', "/");
     match norm.find("/Download") {
         Some(i) => norm[i + 1..].to_string(),
@@ -790,16 +969,6 @@ fn os_browser(url: &str) {
     crate::platform::open_url(if url.is_empty() { "https://www.google.com/" } else { url });
 }
 
-fn os_facts(dir: &std::path::Path) -> (Option<(u64, u64)>, String) {
-    #[cfg(target_os = "android")]
-    return (crate::android::free_space(dir), crate::android::network());
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = dir;
-        (None, String::new())
-    }
-}
-
 fn clip_text() -> String {
     arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok()).unwrap_or_default()
 }
@@ -829,6 +998,20 @@ impl CraftApp {
     /// The whole main window in the phone layout (instead of the desktop's
     /// title bar, side list and table).
     pub(crate) fn phone_ui(&mut self, ctx: &egui::Context) {
+        // For checks on the desktop: DOWNLOAD_CRAFT_PHONE_OPEN=<tab 0-3>
+        // opens the first unfinished download's window at that tab.
+        #[cfg(not(target_os = "android"))]
+        {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            if !self.downloads.is_empty() {
+                ONCE.call_once(|| {
+                    if let Some(tab) = std::env::var("DOWNLOAD_CRAFT_PHONE_OPEN").ok().and_then(|v| v.parse().ok()) {
+                        self.phone.win_tab = tab;
+                        self.phone.open = self.downloads.iter().find(|d| !matches!(d.status, Status::Completed)).map(|d| d.id);
+                    }
+                });
+            }
+        }
         self.take_offered_links(false);
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         // Comfortable text for a thumb: egui's own widgets (text boxes) a
@@ -850,12 +1033,16 @@ impl CraftApp {
                 self.phone.confirm_bulk = false;
             } else if self.phone.confirm_delete.is_some() {
                 self.phone.confirm_delete = None;
+            } else if self.phone.open.is_some() && self.phone.more && self.phone_has_window() {
+                self.phone.more = false;
             } else if self.phone.open.is_some() {
                 self.phone.open = None;
             } else if self.phone.adding {
                 self.phone.adding = false;
             } else if self.phone.pcs {
                 self.phone.pcs = false;
+            } else if self.phone.limits {
+                self.phone.limits = false;
             } else if self.phone.menu {
                 self.phone.menu = false;
             } else if self.phone.selecting {
@@ -871,6 +1058,7 @@ impl CraftApp {
         if self.phone.adding {
             self.phone_probe_tick(ctx);
         }
+        self.phone_flows_tick(ctx);
 
         // ---- top bar ----
         egui::TopBottomPanel::top("phone_top")
@@ -882,7 +1070,7 @@ impl CraftApp {
         // ---- bottom: the places, or the picked downloads' actions ----
         egui::TopBottomPanel::bottom("phone_nav")
             .exact_height(NAV_H)
-            .frame(egui::Frame::new().fill(pl().surface).stroke(Stroke::new(1.0_f32, pl().card_bd)))
+            .frame(egui::Frame::new().fill(pl().bg))
             .show_separator_line(false)
             .show(ctx, |ui| {
                 if self.phone.selecting {
@@ -899,7 +1087,7 @@ impl CraftApp {
                     self.phone_update_card(ui);
                     self.phone_device_cards(ui);
                     self.phone_pc_tip(ui);
-                    self.phone_transfer_card(ui);
+                    self.phone_tools(ui);
                     self.phone_tab_strip(ui);
                     self.phone_list(ui);
                     if !self.phone.selecting {
@@ -941,10 +1129,14 @@ impl CraftApp {
             self.phone_add_sheet(ctx);
         } else if self.phone.pcs {
             self.phone_pcs_sheet(ctx);
+        } else if self.phone.limits {
+            self.phone_limit_sheet(ctx);
         } else if self.phone.menu {
             self.phone_menu_sheet(ctx);
         } else if let Some(id) = self.phone.open {
-            if self.downloads.iter().any(|d| d.id == id) {
+            if self.phone_has_window() && !self.phone.more && self.phone.confirm_delete != Some(id) {
+                self.phone_window(ctx, id);
+            } else if self.downloads.iter().any(|d| d.id == id) {
                 self.phone_item_sheet(ctx, id);
             } else {
                 self.phone.open = None;
@@ -973,6 +1165,8 @@ impl CraftApp {
     }
 
     fn phone_open_add(&mut self, ctx: &egui::Context) {
+        // The copied link is taken: the button rests until the next one.
+        self.phone.link_used = copied_link();
         self.phone.adding = true;
         self.phone.add_error.clear();
         self.phone.add_name.clear();
@@ -1194,9 +1388,17 @@ impl CraftApp {
         }
     }
 
+    /// The bottom bar's rounded box, the whole width inside the margins.
+    fn phone_bar(ui: &egui::Ui) -> Rect {
+        let full = ui.max_rect();
+        let bar = Rect::from_min_max(pos2(full.left() + PAD, full.top() + 4.0), pos2(full.right() - PAD, full.top() + 66.0));
+        ui.painter().rect(bar, CornerRadius::same(26), pl().surface, Stroke::new(1.0_f32, pl().card_bd), StrokeKind::Inside);
+        bar.shrink2(vec2(5.0, 0.0))
+    }
+
     /// The bottom bar: Downloads, Browser, Queues, Settings.
     fn phone_nav(&mut self, ui: &mut egui::Ui) {
-        let rect = ui.max_rect();
+        let rect = Self::phone_bar(ui);
         let w = rect.width() / 4.0;
         let items = [(Glyph::Download, "Downloads"), (Glyph::Globe, "Browser"), (Glyph::Queue, "Queues"), (Glyph::Settings, "Settings")];
         for (i, (g, label)) in items.iter().enumerate() {
@@ -1205,13 +1407,13 @@ impl CraftApp {
             let on = (i == 0 && self.phone.tab == PhoneTab::Downloads) || (i == 2 && self.phone.tab == PhoneTab::Queues);
             let p = ui.painter();
             let fg = if on { pl().primary } else { pl().dim };
-            if on {
-                p.rect_filled(Rect::from_center_size(pos2(cell.center().x, cell.top() + 22.0), vec2(56.0, 30.0)), CornerRadius::same(15), with_alpha(pl().primary, 36));
-            } else if r.is_pointer_button_down_on() {
-                p.rect_filled(Rect::from_center_size(pos2(cell.center().x, cell.top() + 22.0), vec2(56.0, 30.0)), CornerRadius::same(15), with_alpha(pl().txt, 20));
+            let press = r.is_pointer_button_down_on();
+            if on || press {
+                let wash = if on { with_alpha(pl().primary, 36) } else { with_alpha(pl().txt, 20) };
+                p.rect_filled(cell.shrink2(vec2(1.0, 5.0)), CornerRadius::same(21), wash);
             }
             glyph(p, Rect::from_center_size(pos2(cell.center().x, cell.top() + 22.0), vec2(22.0, 22.0)), *g, fg);
-            p.text(pos2(cell.center().x, cell.top() + 48.0), Align2::CENTER_CENTER, *label, FontId::proportional(12.0), if on { pl().txt } else { pl().dim });
+            p.text(pos2(cell.center().x, cell.top() + 45.0), Align2::CENTER_CENTER, *label, FontId::proportional(12.0), if on { pl().txt } else { pl().dim });
             if r.clicked() {
                 match i {
                     0 => self.phone.tab = PhoneTab::Downloads,
@@ -1225,7 +1427,7 @@ impl CraftApp {
 
     /// Selecting: Resume, Pause, Delete for the picked downloads.
     fn phone_select_bar(&mut self, ui: &mut egui::Ui) {
-        let rect = ui.max_rect();
+        let rect = Self::phone_bar(ui);
         let w = rect.width() / 3.0;
         let items = [(Glyph::Play, "Resume"), (Glyph::Pause, "Pause"), (Glyph::Trash, "Delete")];
         let none = self.phone.picked.is_empty();
@@ -1238,7 +1440,7 @@ impl CraftApp {
                 p.rect_filled(cell.shrink(6.0), CornerRadius::same(14), with_alpha(pl().txt, 20));
             }
             glyph(p, Rect::from_center_size(pos2(cell.center().x, cell.top() + 22.0), vec2(22.0, 22.0)), *g, fg);
-            p.text(pos2(cell.center().x, cell.top() + 48.0), Align2::CENTER_CENTER, *label, FontId::proportional(12.0), fg);
+            p.text(pos2(cell.center().x, cell.top() + 45.0), Align2::CENTER_CENTER, *label, FontId::proportional(12.0), fg);
             if r.clicked() && !none {
                 let ids: Vec<u64> = self.phone.picked.iter().copied().collect();
                 match i {
@@ -1269,102 +1471,170 @@ impl CraftApp {
         }
     }
 
-    /// The card of how the downloads go: the speed of everything, Pause all
-    /// or Resume all, one bar for all, the counts and the time left.
-    fn phone_transfer_card(&mut self, ui: &mut egui::Ui) {
-        let unfinished: Vec<&DownloadItem> = self
-            .downloads
-            .iter()
-            .filter(|d| !d.prefetch && matches!(d.status, Status::Downloading | Status::Queued | Status::Paused))
-            .collect();
-        if unfinished.is_empty() {
-            return;
+    /// Looks at what the running downloads' connections do, twice a second.
+    fn phone_flows_tick(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        self.phone.flows.retain(|id, _| self.tasks.contains_key(id));
+        for (id, task) in &self.tasks {
+            let flow = self.phone.flows.entry(*id).or_default();
+            if !flow.due(now) {
+                continue;
+            }
+            let sh = &task.shared;
+            let totals = sh.part_total.lock().map(|g| g.clone()).unwrap_or_default();
+            let dones = sh.part_done.lock().map(|g| g.clone()).unwrap_or_default();
+            let parts: Vec<(u64, u64, u64)> = totals.iter().enumerate().map(|(i, (a, b))| (*a, *b, dones.get(i).copied().unwrap_or(0))).collect();
+            let torrent = sh.torrent.lock().ok().and_then(|g| g.clone());
+            let frags = (sh.frag_index.load(Ordering::SeqCst), sh.frag_count.load(Ordering::SeqCst));
+            let speed = self.downloads.iter().find(|d| d.id == *id).map_or(0.0, |d| d.speed_bps);
+            flow.take(now, &parts, frags, torrent.as_ref(), speed);
         }
-        let running = unfinished.iter().filter(|d| matches!(d.status, Status::Downloading)).count();
-        let waiting = unfinished.iter().filter(|d| matches!(d.status, Status::Queued)).count();
-        let paused = unfinished.iter().filter(|d| matches!(d.status, Status::Paused)).count();
-        let speed: f64 = unfinished.iter().filter(|d| matches!(d.status, Status::Downloading)).map(|d| d.speed_bps).sum();
-        let (done, total) = unfinished
-            .iter()
-            .filter_map(|d| d.total_bytes.filter(|t| *t > 0).map(|t| (d.downloaded_bytes.min(t), t)))
-            .fold((0u64, 0u64), |a, b| (a.0 + b.0, a.1 + b.1));
-        let left = if speed > 0.0 && total > done { (total - done) as f64 / speed } else { 0.0 };
+    }
 
-        // Free space and the network, every 5 s.
-        let dir = crate::model::default_download_dir();
-        if self.phone.facts.as_ref().is_none_or(|(t, _, _)| t.elapsed() > std::time::Duration::from_secs(5)) {
-            let (free, net) = os_facts(&dir);
-            self.phone.facts = Some((Instant::now(), free, net));
+    /// The tools under the title: as many as fit, so nothing has to slide.
+    fn phone_tools(&mut self, ui: &mut egui::Ui) {
+        const H: f32 = 40.0;
+        const GAP: f32 = 8.0;
+        const ICON: f32 = 17.0;
+        let now = ui.input(|i| i.time);
+        let has = |f: &dyn Fn(&Status) -> bool| self.downloads.iter().any(|d| !d.prefetch && f(&d.status));
+        let live = has(&|s| matches!(s, Status::Downloading | Status::Queued));
+        let paused = has(&|s| matches!(s, Status::Paused));
+        let finished = has(&|s| matches!(s, Status::Completed));
+        let mut tools = tools_now(live, paused, finished, has(&|_| true), crate::sendto::connected());
+        if self.phone.clear_asked.is_some_and(|t| now - t > 3.0) {
+            self.phone.clear_asked = None;
         }
-        let (free, net) = self.phone.facts.as_ref().map(|(_, f, n)| (*f, n.clone())).unwrap_or((None, String::new()));
-
-        let w = ui.available_width();
-        let h = 132.0;
-        let (outer, _) = ui.allocate_exact_size(vec2(w, h + 8.0), Sense::hover());
-        let card = Rect::from_min_max(pos2(outer.left() + PAD, outer.top() + 4.0), pos2(outer.right() - PAD, outer.top() + 4.0 + h));
-        let p = ui.painter();
-        p.rect_filled(card, CornerRadius::same(CARD_R), pl().surface);
-        p.rect_stroke(card, CornerRadius::same(CARD_R), Stroke::new(1.0_f32, pl().card_bd), StrokeKind::Inside);
-        p.text(pos2(card.left() + 16.0, card.top() + 18.0), Align2::LEFT_CENTER, "Transfer rate", FontId::proportional(12.5), pl().dim);
-        let (num, unit) = speed_parts(speed);
-        let big = p.layout_no_wrap(num, FontId::proportional(32.0), pl().txt);
-        let big_w = big.size().x;
-        put(p, pos2(card.left() + 16.0, card.top() + 28.0), big, pl().txt);
-        p.text(pos2(card.left() + 22.0 + big_w, card.top() + 56.0), Align2::LEFT_BOTTOM, unit, FontId::proportional(14.0), pl().dim);
-
-        let btn = Rect::from_min_size(pos2(card.right() - 16.0 - 120.0, card.top() + 20.0), vec2(120.0, 40.0));
-        let any_live = running + waiting > 0;
-        if pill(ui, btn, egui::Id::new("phone_pause_all"), if any_live { "Pause all" } else { "Resume all" }, !any_live, false) {
-            if any_live {
-                self.stop_all();
+        let asked = self.phone.clear_asked.is_some();
+        if asked {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        }
+        let limit = self.speed_limit_kbps;
+        let face = |t: Tool| match t {
+            Tool::Pause => (Glyph::Pause, "Pause all".to_string()),
+            Tool::Resume => (Glyph::Play, "Resume all".to_string()),
+            Tool::Select => (Glyph::Select, "Select".to_string()),
+            Tool::Limit => (Glyph::Limit, if limit > 0 { limit_text(limit) } else { "Limit".to_string() }),
+            Tool::Remote => (Glyph::Devices, "Remote".to_string()),
+            Tool::Clear => (Glyph::Clear, if asked { "Sure?".to_string() } else { "Clear".to_string() }),
+        };
+        let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), H + 8.0), Sense::hover());
+        let row = Rect::from_min_size(outer.min + vec2(PAD, 4.0), vec2(outer.width() - 2.0 * PAD, H));
+        // Each as wide as its words, the room left shared; a little smaller
+        // on a narrow phone, and one fewer when even that does not fit.
+        let (wide, k) = loop {
+            let wide: Vec<f32> = tools.iter().map(|t| ICON + 6.0 + ui.painter().layout_no_wrap(face(*t).1, FontId::proportional(13.0), pl().txt).size().x).collect();
+            let n = tools.len() as f32;
+            let k = (row.width() - GAP * (n - 1.0) - 14.0 * n) / wide.iter().sum::<f32>();
+            if k >= 0.88 || tools.len() < 3 {
+                break (wide, k.min(1.0));
+            }
+            tools.pop();
+        };
+        let n = tools.len() as f32;
+        let spare = (row.width() - GAP * (n - 1.0) - wide.iter().sum::<f32>() * k) / n;
+        let mut x = row.left();
+        let mut hit = None;
+        for (t, w) in tools.iter().zip(&wide) {
+            let r = Rect::from_min_size(pos2(x, row.top()), vec2(w * k + spare, H));
+            x = r.right() + GAP;
+            let resp = ui.interact(r, egui::Id::new(("phone_tool", *t as u8)), Sense::click());
+            let p = ui.painter();
+            let on = (*t == Tool::Limit && limit > 0) || (*t == Tool::Select && self.phone.selecting);
+            let (fill, edge, ink) = if *t == Tool::Resume {
+                (pl().primary, pl().primary, Color32::WHITE)
+            } else if *t == Tool::Clear && asked {
+                (pl().surface, pl().error, pl().error)
+            } else if on {
+                (super::theme::mix(pl().surface, pl().primary, 0.14), pl().primary, pl().primary)
             } else {
-                self.start_queue();
+                (pl().surface, pl().card_bd, pl().txt)
+            };
+            p.rect(r, CornerRadius::same(10), fill, Stroke::new(1.0_f32, edge), StrokeKind::Inside);
+            if resp.is_pointer_button_down_on() {
+                p.rect_filled(r, CornerRadius::same(10), with_alpha(pl().txt, 24));
+            }
+            let (g, words) = face(*t);
+            let from = r.left() + spare / 2.0;
+            glyph(p, Rect::from_center_size(pos2(from + ICON * k / 2.0, r.center().y), vec2(ICON * k, ICON * k)), g, ink);
+            p.text(pos2(from + (ICON + 6.0) * k, r.center().y), Align2::LEFT_CENTER, words, FontId::proportional(13.0 * k), ink);
+            if *t == Tool::Limit && (resp.long_touched() || resp.secondary_clicked()) {
+                hit = Some((*t, true));
+            } else if resp.clicked() {
+                hit = Some((*t, false));
             }
         }
-        let p = ui.painter();
-        let bar = Rect::from_min_size(pos2(card.left() + 16.0, card.top() + 76.0), vec2(card.width() - 32.0, 6.0));
-        p.rect_filled(bar, CornerRadius::same(3), with_alpha(pl().txt, 22));
-        if total > 0 {
-            let f = (done as f64 / total as f64).clamp(0.0, 1.0) as f32;
-            p.rect_filled(Rect::from_min_size(bar.min, vec2((bar.width() * f).max(6.0), 6.0)), CornerRadius::same(3), if running > 0 { pl().primary } else { pl().dim });
+        let Some((t, long)) = hit else { return };
+        match t {
+            Tool::Pause => self.stop_all(),
+            Tool::Resume => self.resume_all(),
+            Tool::Select => {
+                self.phone.selecting = !self.phone.selecting;
+                self.phone.picked.clear();
+            }
+            Tool::Limit => {
+                let last = crate::model::ui_pref_str("phone_limit", "").parse::<u64>().unwrap_or(0);
+                if long || (limit == 0 && last == 0) {
+                    self.phone.limits = true;
+                    self.phone.sheet_since = now;
+                } else {
+                    self.phone_set_limit(if limit > 0 { 0 } else { last });
+                }
+            }
+            Tool::Remote => {
+                self.phone.pcs = true;
+                self.phone.sheet_since = now;
+            }
+            Tool::Clear if asked => {
+                self.phone.clear_asked = None;
+                let ids: Vec<u64> = self.downloads.iter().filter(|d| matches!(d.status, Status::Completed)).map(|d| d.id).collect();
+                let n = ids.len();
+                for id in ids {
+                    self.do_row_act(RowAct::Remove, id);
+                }
+                self.phone_toast(ui.ctx(), &format!("{n} removed from the list, the files stay"));
+            }
+            Tool::Clear => self.phone.clear_asked = Some(now),
         }
-        let mut parts = Vec::new();
-        if running > 0 {
-            parts.push(format!("{running} downloading"));
+    }
+
+    /// The limit for all downloads together; the number is kept for the next
+    /// tap on Limit.
+    fn phone_set_limit(&mut self, kbps: u64) {
+        let keep = if kbps > 0 { kbps } else { self.speed_limit_kbps };
+        if keep > 0 {
+            crate::model::ui_pref_set_str("phone_limit", &keep.to_string());
         }
-        if waiting > 0 {
-            parts.push(format!("{waiting} waiting"));
+        self.speed_limit_kbps = kbps;
+        self.refresh_speed_limit();
+        self.save_ui_state();
+    }
+
+    /// Choose the speed limit.
+    fn phone_limit_sheet(&mut self, ctx: &egui::Context) {
+        let mut close = false;
+        let keep = self.phone_sheet(ctx, "phone_limits", |app, ui| {
+            ui.label(egui::RichText::new("Speed limit").size(20.0).color(pl().txt));
+            ui.label(egui::RichText::new("For all downloads together. Tap Limit to turn it on or off, hold it to change the number.").size(13.5).color(pl().dim));
+            ui.add_space(8.0);
+            let all = [0u64, 256, 512, 1024, 2048, 3072, 5120, 10240, 20480];
+            for three in all.chunks(3) {
+                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+                let w = (row.width() - 16.0) / 3.0;
+                for (i, k) in three.iter().enumerate() {
+                    let r = Rect::from_min_size(pos2(row.left() + i as f32 * (w + 8.0), row.top()), vec2(w, 44.0));
+                    let name = if *k == 0 { "No limit".to_string() } else { limit_text(*k) };
+                    if pill(ui, r, egui::Id::new(("phone_limit", *k)), &name, app.speed_limit_kbps == *k, false) {
+                        app.phone_set_limit(*k);
+                        close = true;
+                    }
+                }
+                ui.add_space(4.0);
+            }
+        });
+        if !keep || close {
+            self.phone.limits = false;
         }
-        if paused > 0 {
-            parts.push(format!("{paused} paused"));
-        }
-        if total > 0 {
-            parts.push(format!("{} of {}", crate::model::format_bytes(done), crate::model::format_bytes(total)));
-        }
-        let tl = time_left(left);
-        if !tl.is_empty() {
-            parts.push(tl);
-        }
-        let l1 = line(ui, &parts.join(" · "), 13.0, pl().txt, card.width() - 32.0);
-        put(ui.painter(), pos2(card.left() + 16.0, card.top() + 90.0), l1, pl().txt);
-        let mut facts = Vec::new();
-        if let Some((free, _)) = free {
-            facts.push(format!("{} free", crate::model::format_bytes(free)));
-        }
-        if !net.is_empty() {
-            let (kind, metered) = (net.split(',').next().unwrap_or(""), net.contains("metered"));
-            let k = match kind {
-                "wifi" => "Wi-Fi",
-                "mobile" => "Mobile data",
-                "ethernet" => "Ethernet",
-                "none" => "No connection",
-                _ => "Connected",
-            };
-            facts.push(if metered && kind != "mobile" && kind != "none" { format!("{k} (metered)") } else { k.to_string() });
-        }
-        facts.push(format!("saving to {}", short_dir(&dir.to_string_lossy())));
-        let l2 = line(ui, &facts.join(" · "), 12.0, pl().dim, card.width() - 32.0);
-        put(ui.painter(), pos2(card.left() + 16.0, card.top() + 110.0), l2, pl().dim);
     }
 
     /// The list's tabs, with how many downloads each has.
@@ -1541,7 +1811,7 @@ impl CraftApp {
                     _ => ("Nothing here", "Swipe to see the other downloads.".to_string()),
                 }
             } else {
-                ("Your downloads show here", "Tap +, share a link with Download Craft,\nor find a video with the Browser.".to_string())
+                ("Your downloads show here", "Tap the link button, share a link with Download Craft,\nor find a video with the Browser.".to_string())
             };
             p.text(c + vec2(0.0, 66.0), Align2::CENTER_CENTER, head, FontId::proportional(18.0), pl().txt);
             let g = wrapped(ui, &body, 14.0, pl().dim, rect.width() - 2.0 * PAD, 3);
@@ -1551,13 +1821,15 @@ impl CraftApp {
         }
 
         let mut tapped: Option<u64> = None;
+        let mut cancel: Option<u64> = None;
+        let mut open = *self.phone.card_parts.get_or_insert_with(|| crate::model::ui_pref_bool("phone_card_parts", true));
         let mut held: Option<u64> = None;
         let mut act: Option<(RowAct, u64)> = None;
         let selecting = self.phone.selecting;
         if !ui.input(|i| i.pointer.any_down()) && !ui.input(|i| i.pointer.any_released()) {
             self.phone.held_fired = None;
         }
-        egui::ScrollArea::vertical()
+        let list = egui::ScrollArea::vertical()
             .id_salt("phone_list")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1565,7 +1837,10 @@ impl CraftApp {
                 let width = ui.available_width();
                 for d in &rows {
                     let has_bar = matches!(d.status, Status::Downloading | Status::Paused | Status::Queued);
-                    let h = if has_bar { 92.0 } else { 76.0 };
+                    // An unfinished one in the look chosen in Settings.
+                    let look = phone_flow::look();
+                    let live = matches!(d.status, Status::Downloading);
+                    let h = if has_bar { phone_flow::card_height(look, open) } else { 76.0 };
                     let (outer, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
                     let card = Rect::from_min_max(pos2(outer.left() + PAD, outer.top()), pos2(outer.right() - PAD, outer.bottom()));
                     let picked = self.phone.picked.contains(&d.id);
@@ -1578,12 +1853,39 @@ impl CraftApp {
                         pl().surface
                     };
                     p.rect_filled(card, CornerRadius::same(CARD_R), fill);
+                    // PC style has the file's picture and its own words to tap.
+                    let pc = has_bar && look == "pc";
+                    if has_bar {
+                        let finishing = self.finishing(d);
+                        let frac = if finishing.is_some() { self.finishing_share(d.id) } else { fraction(d) };
+                        let (amount, speed, left) = card_facts(d, finishing);
+                        let t = ui.input(|i| i.time) as f32;
+                        let face = phone_flow::Face { name: &d.filename, frac, amount, speed, left, flow: self.phone.flows.get(&d.id), live, paused: matches!(d.status, Status::Paused), t, behind: pl().bg, open };
+                        let taps = phone_flow::card_face(ui, card, look, if selecting && !pc { 40.0 } else { 0.0 }, &face);
+                        if let Some(taps) = taps.filter(|_| !selecting) {
+                            let hit = |r: Rect, key: &str| ui.interact(r.expand2(vec2(9.0, 9.0)), egui::Id::new(("phone_card", key, d.id)), Sense::click()).clicked();
+                            if hit(taps.parts, "parts") {
+                                open = !open;
+                            }
+                            if hit(taps.main, "main") {
+                                act = Some((if face.paused { RowAct::Resume } else { RowAct::Pause }, d.id));
+                            }
+                            if hit(taps.cancel, "cancel") {
+                                cancel = Some(d.id);
+                            }
+                        }
+                        if live {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+                        }
+                    }
+                    let p = ui.painter();
                     let bd = if picked { with_alpha(pl().primary, 160) } else { pl().card_bd };
                     p.rect_stroke(card, CornerRadius::same(CARD_R), Stroke::new(1.0_f32, bd), StrokeKind::Inside);
 
                     // Type tile (a check circle while selecting).
                     let kind = d.category();
                     let tile = Rect::from_min_size(pos2(card.left() + 14.0, card.top() + 16.0), vec2(TILE, TILE));
+                    let tile = if pc { phone_flow::tile_at(card) } else if has_bar { Rect::from_center_size(pos2(card.left() + 28.0, card.center().y), vec2(28.0, 28.0)) } else { tile };
                     if selecting {
                         if picked {
                             p.circle_filled(tile.center(), 14.0, pl().primary);
@@ -1591,10 +1893,9 @@ impl CraftApp {
                         } else {
                             p.circle_stroke(tile.center(), 13.0, Stroke::new(2.0_f32, pl().dim));
                         }
-                    } else {
+                    } else if !has_bar || pc {
                         if !self.paint_thumb(ui.ctx(), p, d, tile) {
-                            p.rect_filled(tile, CornerRadius::same(12), with_alpha(kind_color(kind), 40));
-                            p.text(tile.center(), Align2::CENTER_CENTER, ext_of(&d.filename), FontId::proportional(11.5), kind_color(kind));
+                            file_tile(p, tile, kind);
                         }
                     }
 
@@ -1605,11 +1906,12 @@ impl CraftApp {
                         Status::Failed(_) => Some((Glyph::Retry, RowAct::Resume)),
                         Status::Completed => Some((Glyph::Open, RowAct::OpenFile)),
                     };
-                    let btn = Rect::from_center_size(pos2(card.right() - 14.0 - ACT / 2.0, tile.center().y), vec2(ACT, ACT));
-                    if !selecting {
+                    let btn = if has_bar { phone_flow::button_at(look, card) } else { pos2(card.right() - 14.0 - ACT / 2.0, tile.center().y) };
+                    let btn = Rect::from_center_size(btn, vec2(ACT, ACT));
+                    if !selecting && !pc {
                         if let Some((g, a)) = action {
                             let done = matches!(d.status, Status::Completed);
-                            let (fg, bg) = if done { (pl().success, with_alpha(pl().success, 30)) } else { (pl().primary, with_alpha(pl().primary, 30)) };
+                            let (fg, bg) = if has_bar { (pl().txt, Color32::TRANSPARENT) } else if done { (pl().success, with_alpha(pl().success, 30)) } else { (pl().primary, with_alpha(pl().primary, 30)) };
                             if icon_button(ui, btn, egui::Id::new(("phone_act", d.id)), g, fg, bg) {
                                 act = Some((a, d.id));
                             }
@@ -1617,40 +1919,15 @@ impl CraftApp {
                     }
 
                     // Name and status.
-                    let x = tile.right() + 12.0;
-                    let room = if selecting { card.right() - 14.0 - x } else { btn.left() - 10.0 - x };
-                    let name = line(ui, &d.filename, 15.5, pl().txt, room);
-                    let failed = matches!(d.status, Status::Failed(_));
-                    let st_color = if failed { pl().error } else { pl().dim };
-                    let finishing = self.finishing(d);
-                    let share = self.finishing_share(d.id);
-                    let status = line(ui, &finishing.clone().unwrap_or_else(|| status_line(d)), 13.0, st_color, room);
-                    let p = ui.painter();
-                    put(p, pos2(x, tile.top() + 1.0), name, pl().txt);
-                    put(p, pos2(x, tile.top() + 25.0), status, st_color);
-
-                    if has_bar {
-                        let bar = Rect::from_min_size(pos2(card.left() + 14.0, card.bottom() - 18.0), vec2(card.width() - 28.0, 6.0));
-                        p.rect_filled(bar, CornerRadius::same(3), with_alpha(pl().txt, 22));
-                        let color = match d.status {
-                            Status::Downloading => pl().primary,
-                            _ => pl().dim,
-                        };
-                        match if finishing.is_some() { share } else { fraction(d) } {
-                            Some(f) if f > 0.0 => {
-                                let fill = Rect::from_min_size(bar.min, vec2((bar.width() * f).max(6.0), bar.height()));
-                                p.rect_filled(fill, CornerRadius::same(3), color);
-                            }
-                            // Unknown size: a short block sliding along.
-                            _ if matches!(d.status, Status::Downloading) => {
-                                let t = ui.input(|i| i.time) as f32;
-                                let w = bar.width() * 0.25;
-                                let x0 = bar.left() + (t * 0.6).fract() * (bar.width() - w);
-                                p.rect_filled(Rect::from_min_size(pos2(x0, bar.top()), vec2(w, bar.height())), CornerRadius::same(3), color);
-                                ui.ctx().request_repaint();
-                            }
-                            _ => {}
-                        }
+                    if !has_bar {
+                        let x = tile.right() + 12.0;
+                        let room = if selecting { card.right() - 14.0 - x } else { btn.left() - 10.0 - x };
+                        let name = line(ui, &d.filename, 15.5, pl().txt, room);
+                        let st_color = if matches!(d.status, Status::Failed(_)) { pl().error } else { pl().dim };
+                        let status = line(ui, &status_line(d), 13.0, st_color, room);
+                        let p = ui.painter();
+                        put(p, pos2(x, tile.top() + 1.0), name, pl().txt);
+                        put(p, pos2(x, tile.top() + 25.0), status, st_color);
                     }
                     // A long press: held still on the card for half a second.
                     let long = resp.is_pointer_button_down_on()
@@ -1673,9 +1950,33 @@ impl CraftApp {
                     }
                 }
                 // Room so the last card can scroll above "Add link".
-                ui.add_space(96.0);
+                ui.add_space(76.0);
             });
-        if let Some(id) = held {
+        if filter == self.phone.filter {
+            // Going down the list the Add button is out of the way; going up,
+            // or at either end, it is back.
+            let (at, end) = (list.state.offset.y, list.content_size.y - list.inner_rect.height());
+            if at < 4.0 || at > end - 4.0 || at < self.phone.list_at - 2.0 {
+                self.phone.fab_away = false;
+            } else if at > self.phone.list_at + 2.0 {
+                self.phone.fab_away = true;
+            }
+            self.phone.list_at = at;
+        }
+        if self.phone.card_parts != Some(open) {
+            self.phone.card_parts = Some(open);
+            crate::model::ui_pref_set_bool("phone_card_parts", open);
+        }
+        if let Some(id) = cancel {
+            // Out of the list, after asking about what is downloaded.
+            if self.downloads.iter().any(|d| d.id == id && d.downloaded_bytes > 0) {
+                self.phone.open = Some(id);
+                self.phone.confirm_delete = Some(id);
+                self.phone.sheet_since = ui.input(|i| i.time);
+            } else {
+                self.do_row_act(RowAct::Remove, id);
+            }
+        } else if let Some(id) = held {
             self.phone.selecting = true;
             self.phone.picked.insert(id);
         } else if let Some((a, id)) = act {
@@ -1694,6 +1995,7 @@ impl CraftApp {
                 }
             } else {
                 self.phone.open = Some(id);
+                self.phone.more = false;
                 self.phone.confirm_delete = None;
                 self.phone.sheet_since = ui.input(|i| i.time);
             }
@@ -1714,21 +2016,42 @@ impl CraftApp {
         }
     }
 
-    /// "Add link", floating over the list's bottom right.
+    /// "Add link", floating over the list's bottom right. Its mark moves
+    /// while a copied link waits to be added.
     fn phone_fab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let link = copied_link();
+        let waits = !link.is_empty() && link != self.phone.link_used && !self.downloads.iter().any(|d| d.url == link);
+        let mut t = 1.0;
+        if waits {
+            // Once at once, then again every few seconds.
+            const PLAY: f64 = 1.05;
+            const EVERY: f64 = 3.6;
+            let at = (now - *self.phone.link_since.get_or_insert(now)) % EVERY;
+            if at < PLAY {
+                t = (at / PLAY) as f32;
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(EVERY - at));
+            }
+        } else {
+            self.phone.link_since = None;
+        }
+        let there = ctx.animate_bool_with_time(egui::Id::new("phone_fab_there"), !self.phone.fab_away, 0.18);
+        if there <= 0.01 {
+            return;
+        }
         let full = ui.max_rect();
-        // A round "+": the bar of the plus is drawn, so it is exactly centred.
-        let d = 56.0;
-        let fab = Rect::from_min_size(pos2(full.right() - PAD - d, full.bottom() - PAD - d), vec2(d, d));
+        let d = 48.0;
+        let fab = Rect::from_min_size(pos2(full.right() - PAD - d, full.bottom() - 12.0 - d + (1.0 - there) * 72.0), vec2(d, d));
         let r = ui.interact(fab, egui::Id::new("phone_fab"), Sense::click());
         let p = ui.painter();
-        let fill = if r.is_pointer_button_down_on() { with_alpha(pl().primary, 210) } else { pl().primary };
         let c = fab.center();
-        p.circle_filled(c + vec2(0.0, 2.0), d / 2.0, Color32::from_black_alpha(50));
-        p.circle_filled(c, d / 2.0, fill);
-        for half in [vec2(10.0, 1.25), vec2(1.25, 10.0)] {
-            p.rect_filled(Rect::from_center_size(c, half * 2.0), CornerRadius::same(1), Color32::WHITE);
-        }
+        // A tiny bounce as the halves meet.
+        let hit = (1.0 - (t - 0.44).abs() / 0.07).max(0.0);
+        p.circle_filled(c, d / 2.0 + 2.5, pl().bg);
+        p.circle_filled(c, d / 2.0 * (1.0 + 0.07 * hit), if r.is_pointer_button_down_on() { super::theme::mix(pl().primary, pl().bg, 0.2) } else { pl().primary });
+        link_mark(p, c, 1.0, t, Color32::WHITE);
         if r.clicked() {
             self.phone_open_add(ctx);
         }
@@ -1924,6 +2247,9 @@ impl CraftApp {
         let (mut off, mut speed, mut leaving): (f32, f32, bool) = ctx.data(|d| d.get_temp(off_id)).unwrap_or_default();
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
         let height = last_rect.map_or(400.0, |r| r.height());
+        // A list in the sheet that scrolls by itself (said each frame).
+        let own: Option<Rect> = ctx.data_mut(|d| d.remove_temp::<Option<Rect>>(egui::Id::new("sheet_scrolls"))).flatten();
+        let origin = origin.filter(|o| off > 0.0 || own.is_none_or(|r| !r.contains(*o)));
         match (down, origin, latest, last_rect) {
             // Where the sheet was when the finger came down: `r` moves with it.
             (true, Some(o), Some(l), Some(r)) if !leaving && r.translate(vec2(0.0, -off)).contains(o) => {
@@ -2003,7 +2329,7 @@ impl CraftApp {
                 close = true;
             }
             if menu_row(ui, "resume", Glyph::Play, "Resume all", false) {
-                app.start_queue();
+                app.resume_all();
                 close = true;
             }
             if menu_row(ui, "select", Glyph::Check, "Select downloads", false) {
@@ -2480,7 +2806,8 @@ impl CraftApp {
         });
         // Pickers wait for the user: after the sheet is drawn, not inside it.
         if pick_folder {
-            if let Some(d) = rfd::FileDialog::new().pick_folder() {
+            let now = if self.phone.add_folder.is_empty() { crate::model::default_download_dir() } else { self.phone.add_folder.clone().into() };
+            if let Some(d) = rfd::FileDialog::new().set_directory(now).pick_folder() {
                 self.phone.add_folder = d.to_string_lossy().into_owned();
             }
         }
@@ -2580,18 +2907,306 @@ impl CraftApp {
         self.phone.filter = PhoneFilter::All;
     }
 
+    /// The open download is unfinished: it has the PC's kind of window.
+    fn phone_has_window(&self) -> bool {
+        self.phone.open.and_then(|id| self.downloads.iter().find(|d| d.id == id)).is_some_and(|d| matches!(d.status, Status::Downloading | Status::Queued | Status::Paused))
+    }
+
+    /// An unfinished download, laid out as the PC's progress window: its
+    /// percent and name, four tabs, the whole file's bar, then Part Info
+    /// with the segments and their table. ⋮ has everything else.
+    fn phone_window(&mut self, ctx: &egui::Context, id: u64) {
+        use crate::dm::{dm_icon, DmIcon, DM_OK, DM_YEL};
+        let Some(d) = self.downloads.iter().find(|d| d.id == id).cloned() else { return };
+        let flow = self.phone.flows.get(&id).cloned();
+        let live = matches!(d.status, Status::Downloading);
+        let torrent = crate::torrent::is_torrent(&d.url);
+        let finishing = self.finishing(&d);
+        let share = self.finishing_share(id);
+        let frac = if finishing.is_some() { share } else { fraction(&d) };
+        let phase = self.tasks.get(&id).and_then(|t| t.shared.phase.lock().ok().map(|p| p.clone())).unwrap_or_default();
+        let swarm = self.tasks.get(&id).and_then(|t| t.shared.torrent.lock().ok().and_then(|g| g.clone()));
+        let limit = self.tasks.get(&id).map_or(d.limit_kbps, |t| t.shared.limit_bps.load(Ordering::SeqCst) / 1024);
+        let mut open = *self.phone.parts_open.get_or_insert_with(|| crate::model::ui_pref_bool("phone_parts_open", true));
+        let mut tab = self.phone.win_tab;
+        if tab == 3 && self.phone.log_tail.as_ref().is_none_or(|(i, t, _)| *i != id || t.elapsed().as_millis() > 1000) {
+            let text = crate::engine::job_log_path(&id.to_string()).and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+            let mut last: Vec<String> = text.lines().rev().filter(|l| !l.trim().is_empty()).take(4).map(str::to_string).collect();
+            last.reverse();
+            self.phone.log_tail = Some((id, Instant::now(), last));
+        }
+        let (mut more, mut close, mut act, mut copy_log) = (false, false, None::<RowAct>, false);
+        let (mut new_limit, mut new_conns) = (None::<u64>, None::<usize>);
+
+        let keep = self.phone_sheet(ctx, "phone_window", |app, ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let w = ui.available_width();
+            let t = ui.input(|i| i.time) as f32;
+            // A touch target somewhat larger than what is drawn.
+            let tap = |ui: &mut egui::Ui, r: Rect, key: &str| ui.interact(r.expand2(vec2(6.0, 8.0)), egui::Id::new(("phone_win", key, id)), Sense::click()).clicked();
+
+            // ---- percent-name, more, close ----
+            let (r, _) = ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
+            let y = r.center().y;
+            let p = ui.painter().clone();
+            let c = pos2(r.left() + 9.0, y);
+            let st = Stroke::new(1.8_f32, pl().acc);
+            p.circle_stroke(c, 9.0, st);
+            p.line_segment([c - vec2(0.0, 4.5), c + vec2(0.0, 4.0)], st);
+            p.line_segment([c + vec2(-3.5, 0.8), c + vec2(0.0, 4.3)], st);
+            p.line_segment([c + vec2(3.5, 0.8), c + vec2(0.0, 4.3)], st);
+            let x_btn = Rect::from_center_size(pos2(r.right() - 9.0, y), vec2(20.0, 20.0));
+            let m_btn = x_btn.translate(vec2(-38.0, 0.0));
+            let title = match frac {
+                Some(f) => format!("{}%-{}", (f * 100.0) as u32, d.filename),
+                None => d.filename.clone(),
+            };
+            let g = line(ui, &title, 15.5, pl().dm_txt, m_btn.left() - 12.0 - (r.left() + 27.0));
+            let gh = g.size().y;
+            put(&p, pos2(r.left() + 27.0, y - gh / 2.0), g, pl().dm_txt);
+            dm_icon(&p, x_btn, DmIcon::Close, pl().dm_dim, 2.0);
+            for k in -1..=1 {
+                p.circle_filled(m_btn.center() + vec2(0.0, k as f32 * 5.5), 1.7, pl().dm_dim);
+            }
+            close = tap(ui, x_btn, "close");
+            more = tap(ui, m_btn, "more");
+
+            // ---- the tabs, as on the PC: icon and word, the open one underlined ----
+            let (r, _) = ui.allocate_exact_size(vec2(w, 36.0), Sense::hover());
+            p.line_segment([pos2(r.left() - 20.0, r.bottom()), pos2(r.right() + 20.0, r.bottom())], Stroke::new(1.0_f32, pl().dm_line));
+            for (i, (icon, name)) in [(DmIcon::Info, "Info"), (DmIcon::Chart, "Speed"), (DmIcon::Sliders, "Settings"), (DmIcon::Doc, "Log")].into_iter().enumerate() {
+                let cell = Rect::from_min_size(pos2(r.left() + i as f32 * w / 4.0, r.top()), vec2(w / 4.0, r.height()));
+                let on = tab == i as u8;
+                let color = if on { pl().dm_txt } else { pl().dm_dim };
+                let g = p.layout_no_wrap(name.to_string(), if on { semi(13.0) } else { FontId::proportional(13.0) }, color);
+                let x = cell.center().x - (g.size().x + 20.0) / 2.0;
+                dm_icon(&p, Rect::from_min_size(pos2(x, cell.center().y - 7.5), vec2(15.0, 15.0)), icon, color, 2.0);
+                p.galley(pos2(x + 20.0, cell.center().y - g.size().y / 2.0), g, color);
+                if on {
+                    p.rect_filled(Rect::from_min_max(pos2(cell.left() + 3.0, r.bottom() - 2.0), pos2(cell.right() - 3.0, r.bottom())), CornerRadius::same(1), pl().acc);
+                }
+                if ui.interact(cell, egui::Id::new(("phone_win_tab", i)), Sense::click()).clicked() {
+                    tab = i as u8;
+                }
+            }
+
+            // ---- the tab's page ----
+            ui.add_space(9.0);
+            let (r, _) = ui.allocate_exact_size(vec2(w, 78.0), Sense::hover());
+            let row = |i: usize| r.top() + 26.0 * i as f32 + 13.0;
+            match tab {
+                0 => {
+                    let half = (w - 20.0) / 2.0;
+                    let status = match (&finishing, live) {
+                        (Some(f), _) => f.clone(),
+                        // What it does before the first byte ("Finding peers").
+                        (None, true) if d.downloaded_bytes == 0 && !phase.is_empty() => phase.clone(),
+                        (None, true) => "Downloading".to_string(),
+                        _ if matches!(d.status, Status::Paused) => "Paused".to_string(),
+                        _ => "Waiting".to_string(),
+                    };
+                    let eta = crate::model::format_eta(&d);
+                    let left = if finishing.is_some() {
+                        app.finishing_left(id).map(|t| t.trim_end_matches(" left").to_string()).unwrap_or_else(|| "Almost done".into())
+                    } else if live && !eta.is_empty() {
+                        eta.trim_end_matches(" left").to_string()
+                    } else {
+                        "-".into()
+                    };
+                    let size = d.total_bytes.filter(|t| *t > 0).map(crate::model::format_bytes).unwrap_or_else(|| "Unknown".into());
+                    let speed = if live && finishing.is_none() && d.speed_bps > 0.0 { crate::model::format_speed(d.speed_bps) } else { "-".into() };
+                    let cells = [
+                        ("Status", status, if live { pl().dm_txt } else { DM_YEL }),
+                        ("Speed", speed, pl().dm_txt),
+                        ("Size", size, pl().dm_txt),
+                        ("Time left", left, pl().dm_txt),
+                        ("Downloaded", crate::model::format_bytes(d.downloaded_bytes), pl().dm_txt),
+                        ("Resume", if d.resumable { "Yes".into() } else if d.downloaded_bytes > 0 { "No".into() } else { "-".into() }, if d.resumable { DM_OK } else { pl().dm_lbl }),
+                    ];
+                    for (i, (k, v, color)) in cells.into_iter().enumerate() {
+                        let x = r.left() + (i % 2) as f32 * (half + 20.0);
+                        let kr = p.text(pos2(x, row(i / 2)), Align2::LEFT_CENTER, k, FontId::proportional(13.0), pl().dm_dim);
+                        let g = line(ui, &v, 13.0, color, x + half - kr.right() - 8.0);
+                        let s = g.size();
+                        put(&p, pos2(x + half - s.x, row(i / 2) - s.y / 2.0), g, color);
+                    }
+                }
+                1 => {
+                    let speed = if live { crate::model::format_speed(d.speed_bps) } else { "-".into() };
+                    p.text(pos2(r.left(), r.top() + 9.0), Align2::LEFT_CENTER, speed, semi(14.0), pl().dm_txt);
+                    let n = flow.as_ref().map_or(0, Flow::connected);
+                    let what = if torrent { "peers" } else { "connections" };
+                    p.text(pos2(r.right(), r.top() + 9.0), Align2::RIGHT_CENTER, format!("{n} {what}"), FontId::proportional(13.0), pl().dm_dim);
+                    let none = std::collections::VecDeque::new();
+                    phone_flow::graph(&p, Rect::from_min_max(pos2(r.left(), r.top() + 22.0), r.max), flow.as_ref().map_or(&none, |f| &f.hist), live);
+                }
+                2 => {
+                    let label = |i: usize, t: &str| p.text(pos2(r.left(), row(i)), Align2::LEFT_CENTER, t, FontId::proportional(13.0), pl().dm_dim);
+                    // Speed limit for this download, while it runs.
+                    label(0, "Speed limit");
+                    let mut x = r.right();
+                    for (k, name) in [(5120, "5 MB"), (2048, "2 MB"), (1024, "1 MB"), (512, "512 KB"), (0, "Off")] {
+                        let on = limit == k;
+                        let g = p.layout_no_wrap(name.to_string(), FontId::proportional(12.0), if on { Color32::WHITE } else { pl().dm_dim });
+                        let b = Rect::from_min_max(pos2(x - g.size().x - 14.0, row(0) - 10.0), pos2(x, row(0) + 10.0));
+                        p.rect(b, CornerRadius::same(10), if on { pl().acc } else { Color32::TRANSPARENT }, Stroke::new(1.0_f32, if on { pl().acc } else { pl().dm_box_bd }), StrokeKind::Inside);
+                        p.galley(b.center() - g.size() / 2.0, g, pl().dm_dim);
+                        if ui.interact(b.expand2(vec2(2.0, 3.0)), egui::Id::new(("phone_win_limit", k)), Sense::click()).clicked() {
+                            new_limit = Some(k);
+                        }
+                        x = b.left() - 5.0;
+                    }
+                    // − value + on the two lines below.
+                    let step = |ui: &mut egui::Ui, i: usize, value: &str, wide: f32, key: &str| -> i32 {
+                        let next = Rect::from_center_size(pos2(r.right() - 12.0, row(i)), vec2(24.0, 22.0));
+                        let prev = next.translate(vec2(-wide - 24.0, 0.0));
+                        let mut by = 0;
+                        for (b, sign) in [(prev, -1), (next, 1)] {
+                            p.rect_stroke(b, CornerRadius::same(6), Stroke::new(1.0_f32, pl().dm_box_bd), StrokeKind::Inside);
+                            let st = Stroke::new(1.6_f32, pl().dm_txt);
+                            p.line_segment([b.center() - vec2(4.5, 0.0), b.center() + vec2(4.5, 0.0)], st);
+                            if sign > 0 {
+                                p.line_segment([b.center() - vec2(0.0, 4.5), b.center() + vec2(0.0, 4.5)], st);
+                            }
+                            if ui.interact(b.expand2(vec2(8.0, 2.0)), egui::Id::new(("phone_win_step", key, sign)), Sense::click()).clicked() {
+                                by = sign;
+                            }
+                        }
+                        p.text(pos2((prev.right() + next.left()) / 2.0, row(i)), Align2::CENTER_CENTER, value, FontId::proportional(13.0), pl().dm_txt);
+                        by
+                    };
+                    if torrent {
+                        label(1, "Peers");
+                        p.text(pos2(r.right(), row(1)), Align2::RIGHT_CENTER, "As many as there are", FontId::proportional(13.0), pl().dm_txt);
+                    } else {
+                        label(1, "Connections");
+                        let by = step(ui, 1, &d.connections.to_string(), 44.0, "conns");
+                        if by != 0 {
+                            new_conns = Some((d.connections as i32 + by).clamp(1, 32) as usize);
+                        }
+                    }
+                    label(2, "Bar style");
+                    let styles = crate::bars::STYLES;
+                    let now = crate::bars::current();
+                    let at = styles.iter().position(|(k, _)| *k == now).unwrap_or(0);
+                    let by = step(ui, 2, styles[at].1, 160.0, "bar");
+                    if by != 0 {
+                        crate::bars::set(styles[(at as i32 + by).rem_euclid(styles.len() as i32) as usize].0);
+                    }
+                }
+                _ => {
+                    let lines = app.phone.log_tail.as_ref().map(|t| t.2.clone()).unwrap_or_default();
+                    if lines.is_empty() {
+                        p.text(r.center(), Align2::CENTER_CENTER, "Nothing logged yet", FontId::proportional(13.0), pl().dm_dim);
+                    }
+                    for (i, l) in lines.iter().enumerate() {
+                        let g = line(ui, l, 11.5, pl().dm_dim, w);
+                        put(&p, pos2(r.left(), r.top() + i as f32 * 19.5), g, pl().dm_dim);
+                    }
+                    if ui.interact(r, egui::Id::new("phone_win_log"), Sense::click()).clicked() {
+                        copy_log = !lines.is_empty();
+                    }
+                }
+            }
+
+            // ---- the whole file's bar, in the PC's bar styles ----
+            let style = crate::bars::current();
+            ui.add_space(8.0 + crate::bars::room(&style));
+            let (track, _) = ui.allocate_exact_size(vec2(w, 12.0), Sense::hover());
+            if frac.is_none() && live {
+                phone_flow::whole_bar(&p, track, None, true, true, t);
+            } else {
+                let hist: Vec<f64> = flow.as_ref().map(|f| f.hist.iter().copied().collect()).unwrap_or_default();
+                let best = hist.iter().copied().fold(0.0, f64::max);
+                let speed = if best > 0.0 { (d.speed_bps / best).min(1.0) as f32 } else { 0.0 };
+                crate::bars::paint(&p, track, frac.unwrap_or(0.0), &style, &crate::bars::Ctx { t, live, speed, hist: &hist, parts: None });
+            }
+            ui.add_space(10.0);
+
+            // ---- Part Info ----
+            let (r, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
+            p.line_segment([pos2(r.left() - 20.0, r.top()), pos2(r.right() + 20.0, r.top())], Stroke::new(1.0_f32, pl().dm_line));
+            let y = r.center().y + 1.0;
+            dm_icon(&p, Rect::from_center_size(pos2(r.left() + 6.0, y), vec2(13.0, 13.0)), if open { DmIcon::ChevronUp } else { DmIcon::Chevron }, pl().dm_dim, 2.0);
+            let count = |k: &str| swarm.as_ref().and_then(|s| s.get(k)).and_then(|v| v.as_u64()).unwrap_or(0);
+            let head = if torrent { format!("{} seeds  ·  {} peers", count("seeds"), count("peers")) } else { "Part Info".to_string() };
+            let hr = p.text(pos2(r.left() + 18.0, y), Align2::LEFT_CENTER, head, FontId::proportional(13.0), pl().dm_dim);
+            if tap(ui, Rect::from_min_max(pos2(r.left(), hr.top()), hr.max), "parts") {
+                open = !open;
+                crate::model::ui_pref_set_bool("phone_parts_open", open);
+            }
+            let cancel = p.text(pos2(r.right(), y), Align2::RIGHT_CENTER, "Cancel", FontId::proportional(13.5), pl().dm_dim);
+            let paused = matches!(d.status, Status::Paused);
+            let main = p.text(pos2(cancel.left() - 22.0, y), Align2::RIGHT_CENTER, if paused { "Resume" } else { "Pause" }, FontId::proportional(13.5), pl().dm_txt);
+            let icon = Rect::from_center_size(pos2(main.left() - 10.0, y), vec2(13.0, 13.0));
+            dm_icon(&p, icon, if paused { DmIcon::Play } else { DmIcon::Pause }, pl().dm_txt, 2.0);
+            if tap(ui, main.union(icon), "main") {
+                act = Some(if paused { RowAct::Resume } else { RowAct::Pause });
+            }
+            if tap(ui, cancel, "cancel") {
+                // As on the PC: it stops, what came is kept, the window goes.
+                act = (!paused).then_some(RowAct::Pause);
+                close = true;
+            }
+            let (strip, _) = ui.allocate_exact_size(vec2(w, 6.0), Sense::hover());
+            phone_flow::part_strip(&p, strip, flow.as_ref(), live);
+            if open {
+                ui.add_space(3.0);
+                let (r, _) = ui.allocate_exact_size(vec2(w, phone_flow::ROW * (phone_flow::ROWS + 1) as f32), Sense::hover());
+                if let Some(f) = &flow {
+                    if phone_flow::part_table(ui, r, f, live, id) {
+                        ui.ctx().data_mut(|m| m.insert_temp(egui::Id::new("sheet_scrolls"), Some(r)));
+                    }
+                } else {
+                    p.text(r.center(), Align2::CENTER_CENTER, "Its parts show here while it runs", FontId::proportional(13.0), pl().dm_dim);
+                }
+            }
+            if live {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+            }
+        });
+
+        self.phone.win_tab = tab;
+        self.phone.parts_open = Some(open);
+        if let Some(k) = new_limit {
+            if let Some(t) = self.tasks.get(&id) {
+                t.shared.limit_bps.store(k * 1024, Ordering::SeqCst);
+            }
+            if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
+                d.limit_kbps = k;
+            }
+            self.save_queue();
+        }
+        if let Some(n) = new_conns {
+            if let Some(t) = self.tasks.get(&id) {
+                t.shared.want_conns.store(n as u64, Ordering::SeqCst);
+            }
+            if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
+                d.connections = n;
+            }
+            self.save_queue();
+        }
+        if copy_log {
+            if let Some(text) = crate::engine::job_log_path(&id.to_string()).and_then(|p| std::fs::read_to_string(p).ok()) {
+                clip_set(&text);
+                self.phone_toast(ctx, "Log copied");
+            }
+        }
+        if let Some(a) = act {
+            self.do_row_act(a, id);
+        }
+        if more {
+            self.phone.more = true;
+        }
+        if close || !keep {
+            self.phone.open = None;
+        }
+    }
+
     fn phone_item_sheet(&mut self, ctx: &egui::Context, id: u64) {
         let Some(d) = self.downloads.iter().find(|d| d.id == id).cloned() else { return };
-        // The connections' parts (start, end, done) while it runs.
-        let parts: Vec<(u64, u64, u64)> = self
-            .tasks
-            .get(&id)
-            .map(|t| {
-                let totals = t.shared.part_total.lock().map(|g| g.clone()).unwrap_or_default();
-                let dones = t.shared.part_done.lock().map(|g| g.clone()).unwrap_or_default();
-                totals.into_iter().enumerate().map(|(i, (a, b))| (a, b, dones.get(i).copied().unwrap_or(0))).collect()
-            })
-            .unwrap_or_default();
+        // Its connections, while it runs.
+        let flow = self.phone.flows.get(&id).cloned();
         let file = self.phone_file_of(id);
         let queues: Vec<String> = self.queues.iter().map(|q| q.name.clone()).collect();
         let mut act: Option<RowAct> = None;
@@ -2608,8 +3223,7 @@ impl CraftApp {
             let tile = Rect::from_min_size(head.min, vec2(TILE, TILE));
             let p = ui.painter();
             if !_app.paint_thumb(ui.ctx(), p, &d, tile) {
-                p.rect_filled(tile, CornerRadius::same(12), with_alpha(kind_color(kind), 40));
-                p.text(tile.center(), Align2::CENTER_CENTER, ext_of(&d.filename), FontId::proportional(11.5), kind_color(kind));
+                file_tile(p, tile, kind);
             }
             let name = wrapped(ui, &d.filename, 17.0, pl().txt, w - TILE - 12.0, 2);
             let ny = head.center().y - name.size().y / 2.0;
@@ -2622,26 +3236,13 @@ impl CraftApp {
             let st = wrapped(ui, &finishing.clone().unwrap_or_else(|| status_line(&d)), 14.0, if failed { pl().error } else { pl().dim }, w, 4);
             let (r, _) = ui.allocate_exact_size(st.size(), Sense::hover());
             put(ui.painter(), r.min, st, pl().dim);
-            // The bar: its connections' parts while it runs (the classic
-            // segment bar), else one bar.
             if !matches!(d.status, Status::Completed) {
-                let (bar, _) = ui.allocate_exact_size(vec2(w, 10.0), Sense::hover());
-                ui.painter().rect_filled(bar, CornerRadius::same(4), with_alpha(pl().txt, 22));
-                let total = d.total_bytes.unwrap_or(0);
-                if let Some(f) = share {
-                    ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2((bar.width() * f).max(6.0), 10.0)), CornerRadius::same(4), pl().primary);
-                } else if parts.len() > 1 && total > 0 {
-                    for (a, b, done) in &parts {
-                        let x0 = bar.left() + bar.width() * (*a as f32 / total as f32);
-                        let span = (*b).saturating_sub(*a).max(1);
-                        let x1 = x0 + bar.width() * ((*done).min(span) as f32 / total as f32);
-                        if x1 > x0 {
-                            ui.painter().rect_filled(Rect::from_min_max(pos2(x0, bar.top()), pos2(x1.max(x0 + 1.0), bar.bottom())), CornerRadius::ZERO, pl().primary);
-                        }
-                        ui.painter().line_segment([pos2(x0, bar.top()), pos2(x0, bar.bottom())], Stroke::new(1.0_f32, pl().modal_bg));
-                    }
-                } else if let Some(f) = fraction(&d) {
-                    ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2((bar.width() * f).max(6.0), 10.0)), CornerRadius::same(4), pl().primary);
+                let live = matches!(d.status, Status::Downloading);
+                let (bar, _) = ui.allocate_exact_size(vec2(w, 8.0), Sense::hover());
+                let frac = if finishing.is_some() { share } else { fraction(&d) };
+                phone_flow::whole_bar(ui.painter(), bar, frac, live, true, ui.input(|i| i.time) as f32);
+                if live {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
                 }
             }
             ui.add_space(4.0);
@@ -2655,7 +3256,7 @@ impl CraftApp {
                 figs.push(("Speed", if finishing.is_some() { "All downloaded".into() } else { crate::model::format_speed(d.speed_bps) }));
                 let eta = crate::model::format_eta(&d);
                 figs.push(("Time left", if finishing.is_some() { _app.finishing_left(d.id).map(|t| t.trim_end_matches(" left").to_string()).unwrap_or_else(|| "Almost done".into()) } else if eta.is_empty() { "—".into() } else { eta }));
-                figs.push(("Connections", parts.len().max(1).to_string()));
+                figs.push((if crate::torrent::is_torrent(&d.url) { "Peers" } else { "Connections" }, flow.as_ref().map_or(1, Flow::connected).to_string()));
             }
             figs.push(("Resume", if d.resumable { "Yes".into() } else if d.downloaded_bytes > 0 { "No".into() } else { "Not known yet".into() }));
             figs.push(("Added", d.created_at.format("%b %-d, %H:%M").to_string()));
@@ -3018,6 +3619,13 @@ impl CraftApp {
     }
 
     pub(crate) fn droid_tick(&mut self, ctx: &egui::Context) {
+        // Android's own sheets follow the app's light or dark look.
+        let light = !ctx.style().visuals.dark_mode;
+        if self.phone.told_light != Some(light) {
+            self.phone.told_light = Some(light);
+            #[cfg(target_os = "android")]
+            crate::android::call("pref_set", &["light", if light { "1" } else { "" }]);
+        }
         self.poll_tasks();
         self.poll_verify_jobs();
         self.write_progress_snapshot();
@@ -3271,7 +3879,7 @@ impl CraftApp {
             }
             "cmd" => match f.next().unwrap_or("") {
                 "pauseall" => self.stop_all(),
-                "resumeall" => self.start_queue(),
+                "resumeall" => self.resume_all(),
                 _ => {}
             },
             _ => {}
@@ -3444,15 +4052,6 @@ mod tests {
     }
 
     #[test]
-    fn file_type_tiles() {
-        assert_eq!(ext_of("movie.mp4"), "MP4");
-        assert_eq!(ext_of("archive.tar.gz"), "GZ");
-        assert_eq!(ext_of("README"), "FILE");
-        assert_eq!(ext_of("odd.name with space"), "FILE");
-        assert_eq!(ext_of("x.jpeg"), "JPEG");
-    }
-
-    #[test]
     fn failures_in_plain_words() {
         let tls = "error sending request for url (https://a.b/c): client error (SendRequest): connection error: peer closed connection without sending TLS close_notify: https://docs.rs/x [5 tries: 0 cut, 0 stalled, 0 restarted]";
         assert_eq!(friendly_error(tls), "the connection dropped");
@@ -3460,6 +4059,41 @@ mod tests {
         assert_eq!(friendly_error("HTTP 404 Not Found"), "the file isn't there any more (404)");
         assert_eq!(friendly_error("operation timed out"), "the site stopped answering");
         assert_eq!(short_dir("/storage/emulated/0/Android/data/x/files/Download/Other"), "Download/Other");
+        assert_eq!(short_dir("/storage/0A1B-2C3D/Download/Download Craft"), "SD card: Download/Download Craft");
+        assert_eq!(short_dir("/storage/0A1B-2C3D/Android/data/x/files/Download/Video"), "SD card: Download/Video");
+    }
+
+    /// One button for Pause all and Resume all; Remote only while no PC is
+    /// connected, and never more than four.
+    #[test]
+    fn the_tools_follow_what_is_going_on() {
+        use Tool::*;
+        assert_eq!(tools_now(true, true, true, true, false), [Pause, Select, Limit, Remote]);
+        assert_eq!(tools_now(false, true, true, true, false), [Resume, Select, Limit, Remote]);
+        assert_eq!(tools_now(true, false, true, true, true), [Pause, Select, Limit, Clear]);
+        assert_eq!(tools_now(false, false, true, true, false), [Select, Limit, Remote, Clear]);
+        assert_eq!(tools_now(false, false, false, false, false), [Limit, Remote]);
+        assert_eq!((limit_text(512).as_str(), limit_text(2048).as_str(), limit_text(1536).as_str()), ("512 KB/s", "2 MB/s", "1.5 MB/s"));
+    }
+
+    /// The Add button moves for a link, not for other text.
+    #[test]
+    fn only_a_copied_link_counts() {
+        for l in ["https://www.facebook.com/share/v/1AbC/", " https://youtu.be/abc\n", "https://a.com/file.zip", "magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a"] {
+            assert_eq!(copied_link_in(l), l.trim());
+        }
+        for t in ["", "hello", "see https://a.com/x.zip now", "youtube.com is nice", "12345"] {
+            assert_eq!(copied_link_in(t), "", "{t}");
+        }
+    }
+
+    #[test]
+    fn card_sizes_are_short() {
+        let mb = |v: f64| (v * 1048576.0) as u64;
+        assert_eq!(short_of(mb(79.75), mb(686.65)), "79.8 of 687 MB");
+        assert_eq!(short_of(mb(80.0), mb(1372.0)), "0.08 of 1.34 GB");
+        assert_eq!(short_size(mb(20.57)), "20.6 MB");
+        assert_eq!(short_size(512 * 1024), "512 KB");
     }
 
     #[test]

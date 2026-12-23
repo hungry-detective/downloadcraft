@@ -254,6 +254,82 @@ fn skip_cards<R>(titles: &'static [&'static str], f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// The folder picker, starting in `now` when that folder is there.
+fn folder_dialog(now: &str, title: &str) -> rfd::FileDialog {
+    let mut d = rfd::FileDialog::new();
+    if !now.trim().is_empty() && std::path::Path::new(now).is_dir() {
+        d = d.set_directory(now);
+    }
+    if !title.is_empty() {
+        d = d.set_title(title);
+    }
+    d
+}
+
+/// The phone's download cards: each look shown with a pretend download.
+fn download_cards(ui: &mut Ui) {
+    use crate::app::phone_flow as flow;
+    // One choice: its name, what it is, and where its sample goes.
+    let choice = |ui: &mut Ui, on: bool, name: &str, what: &str, h: f32| -> (Rect, Color32, bool) {
+        let tk = tok();
+        let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h + 56.0), Sense::click());
+        let p = ui.painter();
+        let fill = if on { blend(c_field(), tk.accent, 0.10) } else { c_field() };
+        p.rect(r, 12.0, fill, Stroke::new(if on { 1.5_f32 } else { 1.0 }, if on { tk.accent } else { tk.btn_bd }), StrokeKind::Inside);
+        p.stext(egui::pos2(r.left() + 14.0, r.top() + 16.0), Align2::LEFT_CENTER, crate::i18n::t(name), reg(14.5), if on { tk.accent } else { tk.text });
+        p.with_clip_rect(r.shrink(8.0).intersect(p.clip_rect())).stext(egui::pos2(r.left() + 14.0, r.top() + 34.0), Align2::LEFT_CENTER, crate::i18n::t(what), reg(11.5), tk.muted);
+        let c = Rect::from_min_size(egui::pos2(r.left() + 8.0, r.top() + 48.0), egui::vec2(r.width() - 16.0, h));
+        p.rect_filled(c, 16.0, crate::app::pl().surface);
+        (c, fill, resp.clicked())
+    };
+    let edge = |ui: &Ui, c: Rect| {
+        ui.painter().rect_stroke(c, 16.0, Stroke::new(1.0_f32, crate::app::pl().card_bd), StrokeKind::Inside);
+    };
+    let mut open = true;
+    card(ui, "Download cards", None, &mut open, |ui| {
+        let now = flow::look();
+        let t = ui.input(|i| i.time);
+        // The sample needs a past: its clock starts later.
+        let (sample, frac) = flow::sample(t + 30.0);
+        for (key, name, what) in flow::LOOKS {
+            let tk = tok();
+            let on = now == *key;
+            let (c, fill, picked) = choice(ui, on, name, what, flow::card_height(key, true));
+            let len = 687.0;
+            let face = flow::Face {
+                name: "holiday-video.mp4",
+                frac: Some(frac),
+                amount: format!("{:.0} of {len:.0} MB", len * frac),
+                speed: "20.6 MB/s".into(),
+                left: format!("{:.0} s left", len * (1.0 - frac) / 20.6),
+                flow: Some(&sample),
+                live: true,
+                paused: false,
+                t: (t + 30.0) as f32,
+                behind: fill,
+                open: true,
+            };
+            let pc = flow::card_face(ui, c, key, 0.0, &face).is_some();
+            edge(ui, c);
+            let p = ui.painter();
+            if pc {
+                crate::app::file_tile(p, flow::tile_at(c), "Video");
+            }
+            // The pause mark, only to look at.
+            let m = flow::button_at(key, c);
+            for x in [-3.5, 3.5].into_iter().filter(|_| !pc) {
+                p.line_segment([m + Vec2::new(x, -6.0), m + Vec2::new(x, 6.0)], Stroke::new(2.4_f32, tk.text));
+            }
+            if picked {
+                flow::choose(key);
+            }
+            ui.add_space(8.0);
+        }
+        hint(ui, "How a running download looks in the list. Green is what each connection has. Tap a download to see them all.");
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    });
+}
+
 /// Draw only `titles` of a page's cards while `f` runs.
 fn only_cards<R>(titles: &'static [&'static str], f: impl FnOnce() -> R) -> R {
     let was = CARD_ONLY.with(|c| c.replace(Some(titles)));
@@ -269,10 +345,20 @@ const PHONE_HIDDEN_CARDS: &[&str] = &[
     "Progress windows", "Remote control", "Send to another computer", "AI assistants", "On completion", "From the browser",
 ];
 
-/// Pages a phone shows: Appearance, Download Engine, Proxy / Socks,
+/// Pages a phone shows: Appearance, Layout, Download Engine, Proxy / Socks,
 /// Categories & Rules. (Progress bar and Download complete style desktop
 /// windows; Plugins, Browser Integration, Sounds and Updates are the PC's.)
-const PHONE_PANES: &[usize] = &[0, 3, 6, 7, PANE_REMOTE];
+const PHONE_PANES: &[usize] = &[0, PANE_LAYOUT, 3, 6, 7, PANE_REMOTE];
+
+/// The phone's settings show their list of pages (false: one page).
+static PHONE_LIST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The phone's Layout page takes the place of the PC's Progress bar page.
+const PANE_LAYOUT: usize = 1;
+
+fn phone_pane(i: usize) -> (&'static str, &'static str) {
+    if i == PANE_LAYOUT { (PANES[i].0, "Layout") } else { PANES[i] }
+}
 
 /// The built-in font's name as each system knows it.
 const DEFAULT_FONT_LABEL: &str = if cfg!(windows) { "Default (Segoe UI)" } else { "Default" };
@@ -1218,6 +1304,8 @@ pub fn run() -> eframe::Result<()> {
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|p| *p < PANES.len())
         .unwrap_or(0);
+    // On the phone's settings a page asked for opens past the list.
+    PHONE_LIST.store(!args.iter().any(|a| a == "--pane"), std::sync::atomic::Ordering::Relaxed);
     let app = build_app(pane);
     if let Some(card) = args.iter().position(|a| a == "--card").and_then(|i| args.get(i + 1)) {
         JUMP.with(|j| *j.borrow_mut() = Some((card.clone(), None)));
@@ -1236,6 +1324,9 @@ pub fn run() -> eframe::Result<()> {
     if !crate::platform::system_title_bar() {
         let size = if classic_look() { [452.0 * settings_scale(), CLASSIC_OPTIONS_H * settings_scale() + TITLE_H] } else { [640.0 * settings_scale(), 460.0 * settings_scale() + TITLE_H] };
         viewport = viewport.with_inner_size(size);
+    }
+    if crate::app::phone_mode() {
+        viewport = viewport.with_inner_size([412.0, 860.0]).with_min_inner_size([320.0, 480.0]);
     }
     // Windows 10 (Direct3D, see `framed_direct3d`): the window opens hidden
     // and shows once its first frame is drawn; it flashed white before
@@ -1469,12 +1560,10 @@ impl eframe::App for SettingsApp {
         }
 
         // A phone: its own screen layout (no window title bar or side rail).
-        #[cfg(target_os = "android")]
-        {
+        if crate::app::phone_mode() {
             self.phone_frame(ctx);
             return;
         }
-        #[allow(unreachable_code)]
         if !crate::platform::system_title_bar() {
             own_title_bar(ctx);
         }
@@ -1657,16 +1746,12 @@ impl eframe::App for SettingsApp {
     }
 }
 
-/// The phone's Settings shows its page list (true) or one page.
-#[cfg(target_os = "android")]
-static PHONE_LIST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 impl SettingsApp {
     /// Settings on a phone: a top bar with Back and the page's name, the
     /// list of pages (big rows) or one page across the whole width, and
     /// Save at the bottom. Android's Back goes from a page to the list, then
     /// closes Settings.
-    #[cfg(target_os = "android")]
     fn phone_frame(&mut self, ctx: &egui::Context) {
         use std::sync::atomic::Ordering::Relaxed;
         let t = tok();
@@ -1681,6 +1766,7 @@ impl SettingsApp {
         let mut list = PHONE_LIST.load(Relaxed);
         let back_key = ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::BrowserBack));
         if back_key && !list {
+            #[cfg(target_os = "android")]
             crate::android::back_used();
             PHONE_LIST.store(true, Relaxed);
             list = true;
@@ -1704,7 +1790,7 @@ impl SettingsApp {
                 p.line_segment([c + Vec2::new(8.0, 0.0), c + Vec2::new(-8.0, 0.0)], st);
                 p.line_segment([c + Vec2::new(-8.0, 0.0), c + Vec2::new(-1.0, -7.0)], st);
                 p.line_segment([c + Vec2::new(-8.0, 0.0), c + Vec2::new(-1.0, 7.0)], st);
-                let title = if list { crate::i18n::t("Settings") } else { crate::i18n::t(PANES[self.pane].1) };
+                let title = if list { crate::i18n::t("Settings") } else { crate::i18n::t(phone_pane(self.pane).1) };
                 p.stext(egui::pos2(b.right() + 10.0, r.center().y), Align2::LEFT_CENTER, title, semi(19.0), t.text);
                 if resp.clicked() {
                     go_back = true;
@@ -1748,7 +1834,7 @@ impl SettingsApp {
                     egui::ScrollArea::vertical().id_salt("phone_settings_list").auto_shrink([false, false]).show(ui, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(0.0, 6.0);
                         for &i in PHONE_PANES {
-                            let (glyph, name) = PANES[i];
+                            let (glyph, name) = phone_pane(i);
                             let w = ui.available_width();
                             let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 58.0), Sense::click());
                             let p = ui.painter();
@@ -1783,6 +1869,7 @@ impl SettingsApp {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
                             match pane {
                                 0 => skip_cards(REMOTE_CARDS, || self.pane_appearance(ui)),
+                                PANE_LAYOUT => download_cards(ui),
                                 3 => self.pane_engine(ui),
                                 6 => self.pane_proxy(ui),
                                 PANE_REMOTE => phone_remote_page(ui),
@@ -6007,7 +6094,7 @@ impl SettingsApp {
                 ui.add_space(4.0);
                 wrapped(
                     ui,
-                    "OpenGL uses less memory (about 200 MB a window). Direct3D is Windows' own and steadier with some graphics drivers (older Intel ones above all): pick it if a window freezes, flickers or stays black. After a freeze while drawing, Download Craft switches to Direct3D by itself. Applies when Download Craft starts again.",
+                    "OpenGL uses the least memory (about 40 MB a window; Direct3D about 110 MB). Direct3D is Windows' own and steadier with some graphics drivers (older Intel ones above all): pick it if a window freezes, flickers or stays black. After a freeze while drawing, Download Craft switches to Direct3D by itself. Applies when Download Craft starts again.",
                     reg(9.5),
                     tok().muted,
                 );
@@ -6606,7 +6693,8 @@ impl SettingsApp {
                 .on_hover_text("Browse…")
                 .clicked()
             {
-                if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                let now = if s.save_dir.trim().is_empty() { crate::model::default_download_dir().to_string_lossy().into_owned() } else { s.save_dir.clone() };
+                if let Some(p) = folder_dialog(&now, "").pick_folder() {
                     s.save_dir = p.to_string_lossy().to_string();
                 }
             }
@@ -6615,7 +6703,7 @@ impl SettingsApp {
             input_box(&mut c, "engine_temp_dir", &mut s.temp_dir, iw, true, false, "next to the file");
             c.add_space(6.0);
             if icon_sq(&mut c, "\u{e2c7}", 28.0, 6.0).on_hover_text("Browse…").clicked() {
-                if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                if let Some(p) = folder_dialog(&s.temp_dir, "Temporary folder").pick_folder() {
                     s.temp_dir = p.to_string_lossy().to_string();
                 }
             }
@@ -7918,7 +8006,7 @@ impl SettingsApp {
             let mut c = field_row(ui, "torrent_watch_dir", "Watch a folder", None, Some("Every .torrent file put in this folder is added and started (then renamed \u{2026}.torrent.added). Empty = off."));
             input_box(&mut c, "torrent_watch_in", &mut wd, 220.0, true, false, "Off");
             if c.button("Choose\u{2026}").clicked() {
-                if let Some(f) = rfd::FileDialog::new().pick_folder() {
+                if let Some(f) = folder_dialog(&wd, "Folder to watch").pick_folder() {
                     wd = f.to_string_lossy().to_string();
                 }
             }

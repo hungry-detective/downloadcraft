@@ -574,7 +574,7 @@ impl Run {
         let views: Vec<SegmentView> = m
             .segments()
             .iter()
-            .map(|s| SegmentView { start: s.start, end: s.end, done: s.pos - s.start, active: s.owner.is_some() })
+            .map(|s| SegmentView { start: s.start, end: s.end, done: s.pos - s.start, written: s.written - s.start, active: s.owner.is_some() })
             .collect();
         let done: u64 = views.iter().map(|v| v.done).sum();
         drop(m);

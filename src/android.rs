@@ -29,11 +29,15 @@ use winit::platform::android::activity::input::{TextInputState, TextSpan};
 use winit::platform::android::activity::AndroidApp;
 
 /// The activity, for what winit does not pass on (the soft keyboard's text).
-static ANDROID_APP: OnceLock<AndroidApp> = OnceLock::new();
+static ANDROID_APP: Mutex<Option<AndroidApp>> = Mutex::new(None);
 /// The app, shared by the window and the background thread.
 static APP: OnceLock<Arc<Mutex<AppCell>>> = OnceLock::new();
 /// egui's context, for repaints asked from the background thread.
-static CTX: OnceLock<egui::Context> = OnceLock::new();
+static CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
+
+fn ctx_now() -> Option<egui::Context> {
+    CTX.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 /// When the window last drew (ms since START).
 static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
 static START: OnceLock<Instant> = OnceLock::new();
@@ -314,6 +318,10 @@ pub fn run_js(program: &str) -> anyhow::Result<String> {
 
 #[no_mangle]
 fn android_main(app: AndroidApp) {
+    // One window at a time: Android starts this again for each new screen
+    // of the same run, and the old screen's loop is let to end first.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     android_logger::init_once(
         android_logger::Config::default()
             .with_max_level(log::LevelFilter::Info)
@@ -352,7 +360,7 @@ fn android_main(app: AndroidApp) {
             .expect("tokio runtime"),
     );
 
-    let _ = ANDROID_APP.set(app.clone());
+    *ANDROID_APP.lock().unwrap_or_else(|e| e.into_inner()) = Some(app.clone());
     let options = eframe::NativeOptions {
         android_app: Some(app),
         ..Default::default()
@@ -363,7 +371,7 @@ fn android_main(app: AndroidApp) {
         Box::new(move |cc| {
             crate::app::setup_fonts(cc);
             crate::app::apply_theme(&cc.egui_ctx, &crate::app::stored_theme());
-            let _ = CTX.set(cc.egui_ctx.clone());
+            *CTX.lock().unwrap_or_else(|e| e.into_inner()) = Some(cc.egui_ctx.clone());
             // A second start of the window (Android made the screen again)
             // keeps the app that is already running.
             let shared = APP
@@ -401,14 +409,14 @@ fn background() {
             for line in lines.lines() {
                 g.0.droid_incoming(line);
             }
-            if let Some(ctx) = CTX.get() {
+            if let Some(ctx) = ctx_now() {
                 ctx.request_repaint();
             }
         }
         if idle && last_tick.elapsed() >= Duration::from_millis(900) {
             last_tick = Instant::now();
-            if let Some(ctx) = CTX.get() {
-                g.0.droid_tick(ctx);
+            if let Some(ctx) = ctx_now() {
+                g.0.droid_tick(&ctx);
             }
         }
         if last_notice.elapsed() < Duration::from_millis(950) {
@@ -540,7 +548,8 @@ impl Keyboard {
     }
 
     fn hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        let Some(app) = ANDROID_APP.get() else { return };
+        let Some(app) = ANDROID_APP.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+        let app = &app;
         let typing = ctx.wants_keyboard_input();
         if typing != self.typing {
             // A new text box (or none): the keyboard starts from its text.

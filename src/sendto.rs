@@ -33,15 +33,12 @@ fn path() -> Option<std::path::PathBuf> {
 }
 
 pub fn computers() -> Vec<Computer> {
-    path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-        .unwrap_or_default()
+    path().and_then(|p| crate::model::read_kept(&p)).unwrap_or_default()
 }
 
 fn save(v: &[Computer]) {
-    if let (Some(p), Ok(json)) = (path(), serde_json::to_string_pretty(v)) {
-        let _ = crate::model::atomic_write(&p, json.as_bytes());
+    if let Some(p) = path() {
+        crate::model::write_kept(&p, &v);
     }
 }
 
@@ -145,6 +142,7 @@ pub fn offer_link(url: String) {
         return;
     }
     std::thread::spawn(move || {
+        let to: Vec<Computer> = to.iter().map(reach).collect();
         let _ = block(async {
             let c = reqwest::Client::builder().danger_accept_invalid_certs(true).connect_timeout(std::time::Duration::from_secs(3)).timeout(std::time::Duration::from_secs(6)).build()?;
             for d in &to {
@@ -202,6 +200,102 @@ pub fn discover() -> Vec<(String, String)> {
     found
 }
 
+/// What answers at an address.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum There {
+    /// The paired device: it proved that it knows our key.
+    Ours,
+    /// A version before 0.12.4, which cannot prove it.
+    Older,
+    /// Something else, or a device that forgot this one.
+    Other,
+    Nobody,
+}
+
+/// Who is at `address`? The key itself is not sent.
+fn there(address: &str, token: &str) -> There {
+    let nonce = format!("{:032x}", rand::random::<u128>());
+    block(async {
+        let c = reqwest::Client::builder().danger_accept_invalid_certs(true).connect_timeout(std::time::Duration::from_secs(3)).timeout(std::time::Duration::from_secs(5)).build()?;
+        let Ok(r) = c.get(format!("{address}/api/who?n={nonce}")).send().await else { return Ok(There::Nobody) };
+        if r.status().as_u16() == 404 {
+            return Ok(There::Older);
+        }
+        let v: serde_json::Value = r.json().await.unwrap_or_default();
+        let mine = crate::remote::proof_of(token, &nonce);
+        let known = v["proofs"].as_array().is_some_and(|p| p.iter().any(|x| x.as_str() == Some(mine.as_str())));
+        Ok(if known { There::Ours } else { There::Other })
+    })
+    .unwrap_or(There::Nobody)
+}
+
+/// A paired device where it is now: routers hand out new addresses, so one
+/// that is not at its saved address is looked for on the network, and the
+/// new address is saved. Takes about 2 s when it has to look.
+pub fn reach(to: &Computer) -> Computer {
+    reach_among(to, discover, there, |old, new| {
+        let mut v = computers();
+        if let Some(c) = v.iter_mut().find(|c| c.address == old && c.token == to.token) {
+            c.address = new.to_string();
+            save(&v);
+        }
+    })
+}
+
+fn reach_among(to: &Computer, find: impl FnOnce() -> Vec<(String, String)>, there: impl Fn(&str, &str) -> There, moved: impl FnOnce(&str, &str)) -> Computer {
+    if matches!(there(&to.address, &to.token), There::Ours | There::Older) {
+        return to.clone();
+    }
+    // Only one that proves it knows our key: a name can be anyone's.
+    match find().into_iter().find(|(_, a)| *a != to.address && there(a, &to.token) == There::Ours) {
+        Some((_, address)) => {
+            moved(&to.address, &address);
+            Computer { address, ..to.clone() }
+        }
+        None => to.clone(),
+    }
+}
+
+/// Keeps the saved addresses right: a little after the start, then now and
+/// then (the phone's browser offers only a PC that answers at its address).
+pub fn keep_addresses() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            loop {
+                for c in computers() {
+                    reach(&c);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(600));
+            }
+        });
+    });
+}
+
+/// When `connected` looks again, and what it saw (None = not looked yet).
+static CONNECTED: std::sync::Mutex<(Option<std::time::Instant>, Option<bool>)> = std::sync::Mutex::new((None, None));
+
+/// Whether a paired device answers now. Looked at in the background, every
+/// 20 s at most and only while something asks; a paired device counts as
+/// connected until the first look.
+pub fn connected() -> bool {
+    let Ok(mut g) = CONNECTED.lock() else { return false };
+    if g.0.is_none_or(|t| t.elapsed().as_secs() >= 20) {
+        g.0 = Some(std::time::Instant::now());
+        std::thread::spawn(|| {
+            let yes = computers().iter().any(|c| matches!(there(&c.address, &c.token), There::Ours | There::Older));
+            if let Ok(mut g) = CONNECTED.lock() {
+                g.1 = Some(yes);
+            }
+        });
+        if g.1.is_none() {
+            g.1 = Some(!computers().is_empty());
+        }
+    }
+    g.1.unwrap_or(false)
+}
+
 /// Gives a paired device another name (only here).
 pub fn rename(address: &str, name: &str) {
     let mut v = computers();
@@ -210,9 +304,7 @@ pub fn rename(address: &str, name: &str) {
             c.name = name.trim().to_string();
         }
     }
-    if let (Some(p), Ok(s)) = (path(), serde_json::to_string_pretty(&v)) {
-        let _ = std::fs::write(p, s);
-    }
+    save(&v);
 }
 
 /// Adds (or replaces, by address) a paired device.
@@ -221,6 +313,9 @@ pub fn remember(c: Computer) {
     v.retain(|x| x.address != c.address);
     v.push(c);
     save(&v);
+    if let Ok(mut g) = CONNECTED.lock() {
+        *g = (None, None);
+    }
 }
 
 pub fn news_pub(s: String) {
@@ -363,6 +458,7 @@ pub fn send_script(name: String, text: String) {
         for d in &to {
             let key = format!("script-{:x}", rand::random::<u64>());
             transfer_begin(&key, &name, &d.name, true, 0);
+            let d = &reach(d);
             let r = block(async {
                 let r = client()?
                     .post(format!("{}/api/script", d.address))
@@ -446,6 +542,9 @@ pub fn pack_paths(item: &DownloadItem) -> Vec<std::path::PathBuf> {
     if crate::torrent::is_torrent(&item.url) {
         return if dest.exists() { vec![dest] } else { Vec::new() };
     }
+    // The joined file being made is a copy of what is sent anyway, and the
+    // other device makes its own.
+    let _ = std::fs::remove_file(crate::engine::adaptive_video_leg(&dest).with_file_name("joined"));
     crate::engine::work_paths(&dest)
 }
 
@@ -769,6 +868,7 @@ async fn put_upload(c: &reqwest::Client, to: &Computer, auth: &str, stage: &str,
 
 /// A finished file, uploaded whole, then its row (`file: true`).
 fn send_file(item: &DownloadItem, to: &Computer) -> Result<()> {
+    let to = &reach(to);
     let path = item.dest_path();
     let stage: String = (0..16).map(|_| format!("{:02x}", rand::random::<u8>())).collect();
     let r = block(async {
@@ -808,6 +908,7 @@ fn send_parts(
     packed: Option<&(std::path::PathBuf, u64)>,
     old_stem: &str,
 ) -> Result<bool> {
+    let to = &reach(to);
     let carried = partial.is_some() || packed.is_some();
     // A torrent from a .torrent file on this computer: the file goes along.
     let torrent_file = local_torrent_file(&item.url);
@@ -873,6 +974,36 @@ fn send_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_with_a_new_address_is_found_by_its_key() {
+        let to = Computer { name: "PC".into(), address: "http://10.0.0.5:8765".into(), token: "t".repeat(64) };
+        let near = || vec![("PC".to_string(), "http://10.0.0.8:8765".to_string()), ("PC".to_string(), "http://10.0.0.9:8765".to_string())];
+        // It moved to .9; .8 has the same name but not our key.
+        let saved = std::cell::RefCell::new(String::new());
+        let now = reach_among(&to, near, |a, _| if a.contains("0.9:") { There::Ours } else if a.contains("0.8:") { There::Other } else { There::Nobody }, |_, a| *saved.borrow_mut() = a.to_string());
+        assert_eq!((now.address.as_str(), saved.borrow().as_str()), ("http://10.0.0.9:8765", "http://10.0.0.9:8765"));
+        assert_eq!(now.token, to.token);
+        // Still where it was, or an older version there: nothing is looked for.
+        for t in [There::Ours, There::Older] {
+            assert_eq!(reach_among(&to, || unreachable!(), |_, _| t, |_, _| unreachable!()), to);
+        }
+        // Not on this network: the pairing stays as it is.
+        assert_eq!(reach_among(&to, near, |_, _| There::Nobody, |_, _| unreachable!()), to);
+    }
+
+    #[test]
+    fn a_damaged_pairing_file_comes_from_its_copy() {
+        let dir = std::env::temp_dir().join(format!("dc-kept-{}", std::process::id()));
+        let p = dir.join("computers.json");
+        let v = vec![Computer { name: "PC".into(), address: "http://a:1".into(), token: "t".into() }];
+        crate::model::write_kept(&p, &v);
+        std::fs::write(&p, "[{ \"name\": ").unwrap();
+        assert_eq!(crate::model::read_kept::<Vec<Computer>>(&p).unwrap(), v);
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(crate::model::read_kept::<Vec<Computer>>(&p).unwrap(), v);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn addresses_are_completed() {

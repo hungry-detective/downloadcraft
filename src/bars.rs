@@ -45,12 +45,19 @@ pub const STYLES: &[(&str, &str)] = &[
 /// How much room a style needs above the track (the character styles).
 pub const ART_H: f32 = 26.0;
 
+thread_local! {
+    static SEEN: std::cell::RefCell<Option<(std::time::Instant, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Room a style draws in above its track, where space is short (the phone).
+pub fn room(style: &str) -> f32 {
+    let flat = ["classic", "stripes", "sweep", "head", "speedlines", "parts", "particles", "chevrons", "graph", "bubbles", "pulse"];
+    if flat.contains(&style) { 0.0 } else { ART_H - 4.0 }
+}
+
 /// The style chosen in Settings, read at most once a second (every
 /// progress window asks each frame; Settings writes ui.json).
 pub fn current() -> String {
-    thread_local! {
-        static SEEN: std::cell::RefCell<Option<(std::time::Instant, String)>> = const { std::cell::RefCell::new(None) };
-    }
     if let Some(v) = SEEN.with(|s| s.borrow().as_ref().filter(|(t, _)| t.elapsed().as_millis() < 700).map(|x| x.1.clone())) {
         return v;
     }
@@ -62,6 +69,7 @@ pub fn current() -> String {
 
 pub fn set(style: &str) {
     crate::model::ui_pref_set_str("bar_style", style);
+    SEEN.with(|s| *s.borrow_mut() = Some((std::time::Instant::now(), style.to_string())));
 }
 
 /// What a style may use besides the progress.

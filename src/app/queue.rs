@@ -428,7 +428,9 @@ impl CraftApp {
         let handle = self.rt.spawn(async move {
             let r = match pair {
                 Some(a) => {
-                    crate::engine::download_adaptive(url, Some(a), dest, conns, opts, shared2.clone()).await
+                    let (d, s, log) = (dest.clone(), shared2.clone(), opts.log_key.clone());
+                    let job = crate::engine::download_adaptive(url, Some(a), dest, conns, opts, shared2.clone());
+                    crate::engine::space::with_room(d, s, log, job).await
                 }
                 None => download(url, dest, conns, opts, shared2.clone()).await,
             };
@@ -806,10 +808,31 @@ impl CraftApp {
         }
     }
 
+    /// Pause pressed for this download itself: it waits until Resume, also
+    /// when the queue starts.
+    pub(crate) fn pause_by_hand(&mut self, id: u64) {
+        if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
+            d.held = true;
+        }
+        self.pause(id);
+        self.save_queue();
+    }
+
+    /// Resume all: the ones paused by hand too.
+    pub(crate) fn resume_all(&mut self) {
+        for d in &mut self.downloads {
+            d.held = false;
+        }
+        self.start_queue();
+    }
+
     pub(crate) fn resume(&mut self, id: u64) {
         // A row another process just added (aria2 RPC, `add`): read it in.
         if !self.downloads.iter().any(|d| d.id == id) {
             self.merge_queue_from_disk();
+        }
+        if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
+            d.held = false;
         }
         if let Some(t) = self.tasks.get(&id) {
             t.shared.paused.store(false, Ordering::SeqCst);
@@ -1326,7 +1349,7 @@ impl CraftApp {
         let ids: Vec<u64> = self
             .downloads
             .iter()
-            .filter(|d| matches!(d.status, Status::Paused))
+            .filter(|d| matches!(d.status, Status::Paused) && !d.held)
             .map(|d| d.id)
             .collect();
         // A paused row whose task is alive already holds its slot: resuming
@@ -1382,5 +1405,20 @@ mod drive_tests {
         use std::path::Path;
         assert!(super::same_drive(Path::new(r"C:\Users\a\x.bin"), Path::new(r"c:\Downloads\x.bin")));
         assert!(!super::same_drive(Path::new(r"C:\Users\a\x.bin"), Path::new(r"D:\Downloads\x.bin")));
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    /// Old lists have no `held`; one paused by hand keeps it in the file.
+    #[test]
+    fn paused_by_hand_is_kept_in_the_list() {
+        let mut d = crate::model::DownloadItem::new(1, "https://x.test/a.zip".into(), "a.zip".into(), "C:/d".into(), 8);
+        let old = serde_json::to_string(&d).unwrap();
+        assert!(!old.contains("held"));
+        assert!(!serde_json::from_str::<crate::model::DownloadItem>(&old).unwrap().held);
+        d.held = true;
+        let new = serde_json::to_string(&d).unwrap();
+        assert!(serde_json::from_str::<crate::model::DownloadItem>(&new).unwrap().held);
     }
 }

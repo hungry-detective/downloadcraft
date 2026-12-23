@@ -653,7 +653,8 @@ impl CrashApp {
         let ctx = ui.ctx().clone();
         let full = ui.max_rect();
         let p = ui.painter().clone();
-        p.rect(full.shrink(0.5), 14.0, t.modal_bg, egui::Stroke::new(1.0_f32, t.card_bd), egui::StrokeKind::Inside);
+        let (shape, round) = crate::platform::window_shape(full, 14.0);
+        p.rect(shape, round, t.modal_bg, egui::Stroke::new(1.0_f32, t.card_bd), egui::StrokeKind::Inside);
         let o = full.min;
         let x0 = o.x + 24.0;
         let w = full.width() - 48.0;

@@ -25,6 +25,10 @@ pub fn native_options(viewport: egui::ViewportBuilder) -> eframe::NativeOptions 
     // frame (graphics driver)") and made dragging lag. `frame_cap` keeps
     // the frame rate sane instead.
     options.vsync = false;
+    // Named, not left to the default: with both renderers built in, eframe's
+    // default is wgpu, which took Vulkan here (and loaded Direct3D as well):
+    // every window meant for OpenGL used about 160 MB more.
+    options.renderer = eframe::Renderer::Glow;
     #[cfg(windows)]
     if software_renderer() || framed_direct3d() {
         use_direct3d(&mut options);
@@ -49,10 +53,27 @@ static SHOW_WHEN_DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// allows. It also shows a window opened by [`native_options_drawn_first`]
 /// on its third frame.
 pub fn frame_cap(ctx: &egui::Context) {
+    fill_corners(ctx);
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     static FRAMES: AtomicU32 = AtomicU32::new(0);
+    // Starting the graphics card can take seconds on a busy PC, and a window
+    // shown right after counted as "Not Responding" (a white box with
+    // Windows' own title bar). Asking for messages once clears that before
+    // the first frame puts the window on the screen.
+    #[cfg(windows)]
+    {
+        static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        if FIRST.swap(false, Ordering::Relaxed) {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_NOREMOVE};
+            // SAFETY: only looks at this thread's queue.
+            unsafe {
+                let mut m: MSG = std::mem::zeroed();
+                PeekMessageW(&mut m, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+            }
+        }
+    }
     if SHOW_WHEN_DRAWN.load(Ordering::Relaxed) {
         let n = FRAMES.fetch_add(1, Ordering::Relaxed);
         if n >= 2 {
@@ -72,6 +93,72 @@ pub fn frame_cap(ctx: &egui::Context) {
         }
     }
     *last = Some(Instant::now());
+}
+
+/// Set when the windows are drawn with Direct3D: they cannot be see-through.
+#[cfg(windows)]
+static OPAQUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The app's small windows paint their own rounded shape and leave the
+/// corners see-through. Direct3D shows see-through as black: there the
+/// window's own colour goes under everything, up to the corners, and
+/// Windows 11 rounds the window itself (on Windows 10 they are square).
+/// Called first in each window's frame, before anything is painted.
+pub fn fill_corners(ctx: &egui::Context) {
+    #[cfg(windows)]
+    {
+        if !OPAQUE.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        ctx.layer_painter(egui::LayerId::background()).rect_filled(ctx.screen_rect(), 0.0, crate::app::pl().dm_card);
+        if windows_build() >= 22000 && !system_title_bar() {
+            round_windows();
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = ctx;
+}
+
+/// The shape a window paints for itself, with corners of `round`. Where
+/// [`fill_corners`] is at work the window's own edge is the shape: Windows
+/// 11's own rounding, or square on Windows 10.
+pub fn window_shape(full: egui::Rect, round: f32) -> (egui::Rect, f32) {
+    #[cfg(windows)]
+    if OPAQUE.load(std::sync::atomic::Ordering::Relaxed) {
+        return (full, if windows_build() >= 22000 { 8.0 } else { 0.0 });
+    }
+    (full.shrink(0.5), round)
+}
+
+/// Asks Windows 11 to round this thread's windows (once for each).
+#[cfg(windows)]
+fn round_windows() {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW, IsZoomed, GWL_STYLE, WS_SYSMENU};
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(hwnd: HWND, attr: u32, value: *const core::ffi::c_void, size: u32) -> i32;
+    }
+    unsafe extern "system" fn each(hwnd: HWND, list: LPARAM) -> i32 {
+        // SAFETY: `list` is the Vec below, alive for the whole call.
+        if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_SYSMENU != 0 && IsZoomed(hwnd) == 0 {
+            (*(list as *mut Vec<usize>)).push(hwnd as usize);
+        }
+        1
+    }
+    static DONE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let mut now: Vec<usize> = Vec::new();
+    // SAFETY: plain calls on this thread's own windows.
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), &mut now as *mut Vec<usize> as LPARAM) };
+    let Ok(mut done) = DONE.lock() else { return };
+    for w in now.iter().filter(|w| !done.contains(w)) {
+        // DWMWA_WINDOW_CORNER_PREFERENCE (33): DWMWCP_ROUND.
+        let round = 2u32;
+        // SAFETY: a value of the size told.
+        unsafe { DwmSetWindowAttribute(*w as HWND, 33, &round as *const u32 as *const _, 4) };
+    }
+    *done = now;
 }
 
 /// The processes whose window keeps Windows' own title bar and frame.
@@ -147,8 +234,16 @@ pub fn use_direct3d(options: &mut eframe::NativeOptions) {
     use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
     use eframe::wgpu;
     options.renderer = eframe::Renderer::Wgpu;
+    OPAQUE.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut setup = WgpuSetupCreateNew::default();
     setup.instance_descriptor.backends = wgpu::Backends::DX12;
+    // Small blocks of graphics memory: by default wgpu sets 320 MB aside in
+    // every window's process, of which a window here uses about 1 MB.
+    let describe = setup.device_descriptor.clone();
+    setup.device_descriptor = std::sync::Arc::new(move |adapter: &wgpu::Adapter| wgpu::DeviceDescriptor {
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        ..describe(adapter)
+    });
     // `DOWNLOAD_CRAFT_RENDERER=warp` takes the software rasterizer even with
     // a capable GPU (to check that path on any PC).
     let warp = std::env::var("DOWNLOAD_CRAFT_RENDERER").is_ok_and(|v| v.eq_ignore_ascii_case("warp"));
@@ -166,9 +261,23 @@ pub fn use_direct3d(options: &mut eframe::NativeOptions) {
         wgpu_setup: WgpuSetup::CreateNew(setup),
         present_mode: wgpu::PresentMode::AutoNoVsync,
         desired_maximum_frame_latency: Some(1),
-        ..Default::default()
+        // A resize put off while the graphics card was busy (see
+        // crates/wgpu-hal) is made again here, and the frame after it drawn.
+        on_surface_error: std::sync::Arc::new(|e| {
+            if let Some(ctx) = SURFACE_CTX.get() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            match e {
+                wgpu::SurfaceError::Timeout => eframe::egui_wgpu::SurfaceErrorAction::SkipFrame,
+                _ => eframe::egui_wgpu::SurfaceErrorAction::RecreateSurface,
+            }
+        }),
     };
 }
+
+/// The window to draw again after a frame the graphics card had no time for.
+#[cfg(windows)]
+static SURFACE_CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
 
 static GPU_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -180,6 +289,7 @@ static GPU_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 #[cfg(windows)]
 pub fn guard_gpu(cc: &eframe::CreationContext<'_>) {
     let Some(rs) = cc.wgpu_render_state.as_ref() else { return };
+    let _ = SURFACE_CTX.set(cc.egui_ctx.clone());
     let ctx = cc.egui_ctx.clone();
     rs.device.on_uncaptured_error(Box::new(move |e| {
         let text = e.to_string();

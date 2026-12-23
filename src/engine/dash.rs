@@ -452,6 +452,7 @@ pub(crate) async fn dash_fetch_blob(
     url: String,
     shared: &Arc<SharedState>,
     max_retries: u32,
+    missing: Option<&Missing>,
 ) -> Result<Vec<u8>> {
     let _host_slot = host_slot(&url, opts.per_host_conns).await;
     let mut attempt = 0u32;
@@ -462,6 +463,12 @@ pub(crate) async fn dash_fetch_blob(
             return Err(anyhow!("cancelled"));
         }
         match opts.get(client, &url).send().await {
+            // Gone from the server: asked once more, then left out.
+            Ok(resp) if missing.is_some() && is_gone(resp.status()) && attempt < 2 => {}
+            Ok(resp) if is_gone(resp.status()) && missing.is_some_and(|m| m.skip()) => {
+                job_log(&opts.log_key, format!("a piece is not on the server ({}): left out", resp.status()));
+                return Ok(Vec::new());
+            }
             Ok(resp) => match resp.error_for_status() {
                 Ok(r) => {
                     let expect = r.content_length();
@@ -535,7 +542,7 @@ pub(crate) async fn dash_rep_download(
             } else {
                 hls_abs(mpd_url, &init)
             };
-            let blob = dash_fetch_blob(client, opts, u, shared, max_retries).await?;
+            let blob = dash_fetch_blob(client, opts, u, shared, max_retries, None).await?;
             out.write_all(&blob).await.map_err(|e| anyhow!(io_message(&e)))?;
             shared.downloaded.fetch_add(blob.len() as u64, Ordering::SeqCst);
             limiter.consume(blob.len() as u64).await;
@@ -550,6 +557,8 @@ pub(crate) async fn dash_rep_download(
         let slots = parallel.clamp(2, 8);
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(slots));
         let mut handles = Vec::with_capacity(n);
+        let missing = Missing::of(n);
+        let told = missing.clone();
         for i in 0..n {
             let num = rep.start_number.saturating_add(i as u64);
             let time = rep.timeline_origin.map(|(t0, d)| t0.saturating_add(d.saturating_mul(i as u64)));
@@ -561,12 +570,13 @@ pub(crate) async fn dash_rep_download(
             let shared = shared.clone();
             let limiter = limiter.clone();
             let sem = sem.clone();
+            let missing = missing.clone();
             handles.push(tokio::spawn(async move {
                 let _permit = sem.acquire_owned().await.map_err(|e| anyhow!("semaphore: {e}"))?;
                 if shared.cancelled.load(Ordering::SeqCst) {
                     return Err(anyhow!("cancelled"));
                 }
-                let blob = dash_fetch_blob(&client, &opts, u, &shared, max_retries).await?;
+                let blob = dash_fetch_blob(&client, &opts, u, &shared, max_retries, Some(&missing)).await?;
                 tokio::fs::write(&part, &blob).await.map_err(|e| anyhow!(io_message(&e)))?;
                 shared.downloaded.fetch_add(blob.len() as u64, Ordering::SeqCst);
                 limiter.consume(blob.len() as u64).await;
@@ -595,6 +605,7 @@ pub(crate) async fn dash_rep_download(
             }
             return Err(e);
         }
+        told.tell(shared, &opts.log_key);
         for i in 0..n {
             let part = dest.with_extension(format!("dashpart{i}"));
             let mut f = tokio::fs::File::open(&part).await.map_err(|_| {
@@ -606,7 +617,7 @@ pub(crate) async fn dash_rep_download(
     } else if let Some(b) = rep.base_url.clone() {
         // Single-file representation.
         let u = if b.starts_with("http") { b } else { hls_abs(mpd_url, &b) };
-        let blob = dash_fetch_blob(client, opts, u, shared, max_retries).await?;
+        let blob = dash_fetch_blob(client, opts, u, shared, max_retries, None).await?;
         out.write_all(&blob).await.map_err(|e| anyhow!(io_message(&e)))?;
         shared.downloaded.fetch_add(blob.len() as u64, Ordering::SeqCst);
         limiter.consume(blob.len() as u64).await;
@@ -639,10 +650,8 @@ pub async fn download_dash(
         .await
         .map_err(|e| anyhow!("manifest fetch: {e}"))?
         .error_for_status()
-        .map_err(|e| http_status_err(manifest_url, e))?
-        .text()
-        .await
-        .map_err(|e| anyhow!("manifest read: {e}"))?;
+        .map_err(|e| http_status_err(manifest_url, e))?;
+    let xml = plain_text(xml).await.map_err(|e| anyhow!("manifest read: {e}"))?;
     if xml.contains("<ContentProtection") {
         return Err(anyhow!(
             "this DASH stream is DRM-protected (ContentProtection) — protected streams are never downloaded"

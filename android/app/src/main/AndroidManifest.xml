@@ -30,7 +30,7 @@
             android:exported="true"
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|density|uiMode|smallestScreenSize">
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|density|uiMode|smallestScreenSize|fontScale|locale|layoutDirection|mcc|mnc|navigation|touchscreen|colorMode|fontWeightAdjustment">
             <!-- The library GameActivity loads (libdownloadcraft.so). -->
             <meta-data android:name="android.app.lib_name" android:value="downloadcraft" />
             <intent-filter>

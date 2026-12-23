@@ -172,6 +172,7 @@ public final class Platform {
                     return m.toLowerCase(java.util.Locale.ROOT).startsWith(b.toLowerCase(java.util.Locale.ROOT)) ? m : (b.isEmpty() ? m : Character.toUpperCase(b.charAt(0)) + b.substring(1) + " " + m);
                 }
                 case "clip_get": return clipGet(ctx);
+                case "clip_link": return clipLink(ctx);
                 case "clip_set": return clipSet(ctx, a[0]);
                 case "notify": return notifyNews(ctx, a[0], a[1]);
                 case "open_file": return openFile(ctx, a[0], false);
@@ -192,7 +193,7 @@ public final class Platform {
                     return "";
                 }
                 case "take_incoming": return takeIncoming();
-                case "pick_folder": return pickFolder(ctx);
+                case "pick_folder": return pickFolder(ctx, a.length > 0 ? a[0] : "", a.length > 1 ? a[1] : "");
                 case "pick_file": return pickFile(ctx);
                 case "save_path": return savePath(ctx, a[0]);
                 case "downloads_dir": return downloadsDir(ctx);
@@ -236,6 +237,40 @@ public final class Platform {
                 } else {
                     out[0] = "";
                 }
+            } finally {
+                done.countDown();
+            }
+        });
+        done.await(2, TimeUnit.SECONDS);
+        return out[0];
+    }
+
+    /**
+     * Is a link copied? "id:..." (another one for every copy) where Android
+     * says so without the text being read: reading shows "pasted from your
+     * clipboard" on Android 12 and newer. Before that "text:" and the text.
+     */
+    private static String clipLink(Context ctx) throws Exception {
+        String[] out = {""};
+        CountDownLatch done = new CountDownLatch(1);
+        main.post(() -> {
+            try {
+                ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+                android.content.ClipDescription d = cm.getPrimaryClipDescription();
+                // A link copied in this app is in the list already.
+                if (d == null || !d.hasMimeType("text/*") || "Download Craft".contentEquals(d.getLabel() == null ? "" : d.getLabel())) return;
+                if (Build.VERSION.SDK_INT >= 31) {
+                    if (d.getClassificationStatus() == android.content.ClipDescription.CLASSIFICATION_COMPLETE
+                            && d.getConfidenceScore(android.view.textclassifier.TextClassifier.TYPE_URL) >= 0.7f) {
+                        out[0] = "id:" + d.getTimestamp();
+                    }
+                } else {
+                    ClipData clip = cm.getPrimaryClip();
+                    CharSequence t = clip == null || clip.getItemCount() == 0 ? null : clip.getItemAt(0).getText();
+                    if (t != null && t.length() < 8192) out[0] = "text:" + t;
+                }
+            } catch (Throwable ignored) {
+                // No clipboard for us now: no link.
             } finally {
                 done.countDown();
             }
@@ -506,7 +541,88 @@ public final class Platform {
         return pickResult;
     }
 
-    private static String pickFolder(Context ctx) throws Exception {
+    /** A place on a memory card the app may write to without asking. */
+    private static final class Card {
+        final String volume, name;
+        final File dir;
+        final boolean own;
+
+        Card(String volume, String name, File dir, boolean own) {
+            this.volume = volume;
+            this.name = name;
+            this.dir = dir;
+            this.own = own;
+        }
+    }
+
+    /**
+     * The memory cards in the phone. Android lets apps write to a card's
+     * Download folder (Android 11 on); on older phones only to the app's own
+     * folder there, which goes away with the app.
+     */
+    private static List<Card> cards(Context ctx) {
+        List<Card> out = new ArrayList<>();
+        for (File own : ctx.getExternalFilesDirs(null)) {
+            if (own == null) continue;
+            String path = own.getPath();
+            int at = path.indexOf("/Android/");
+            if (at < 0 || !path.startsWith("/storage/") || path.startsWith("/storage/emulated/")) continue;
+            if (!Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState(own))) continue;
+            String root = path.substring(0, at), volume = root.substring("/storage/".length()), name = "SD card";
+            android.os.storage.StorageVolume v = ctx.getSystemService(android.os.storage.StorageManager.class).getStorageVolume(own);
+            if (v != null && v.getDescription(ctx) != null) name = v.getDescription(ctx);
+            File dl = new File(root, "Download/Download Craft");
+            if (writable(dl)) out.add(new Card(volume, name, dl, false));
+            else if (writable(own)) out.add(new Card(volume, name, own, true));
+        }
+        return out;
+    }
+
+    /** Which storage: 0 the phone's, 1.. a card, the last a folder; -1 closed. {@code now}: the folder in use. */
+    private static int askStorage(Context ctx, List<Card> cards, String now, String title) throws Exception {
+        Activity a = activity.get();
+        if (a == null) return -1;
+        int[] picked = {-1};
+        CountDownLatch done = new CountDownLatch(1);
+        String own = downloadsDir(ctx);
+        main.post(() -> {
+            try {
+                StorageSheet s = new StorageSheet(a, title, "1".equals(prefs(ctx).getString("light", "")), w -> picked[0] = w);
+                boolean phone = !own.isEmpty() && now.equals(own), known = phone;
+                s.storage(R.drawable.ic_b_phone, "Phone storage", Environment.getExternalStorageDirectory(), phone);
+                for (Card c : cards) {
+                    boolean on = now.equals(c.dir.getPath());
+                    known |= on;
+                    s.storage(R.drawable.ic_b_card, c.name, c.dir, on);
+                }
+                String root = Environment.getExternalStorageDirectory().getPath() + "/";
+                s.folder(known || now.isEmpty() ? "" : now.startsWith(root) ? now.substring(root.length()) : now);
+                s.show(done::countDown);
+            } catch (Exception e) {
+                done.countDown();
+            }
+        });
+        done.await(15, TimeUnit.MINUTES);
+        return picked[0];
+    }
+
+    private static String useCard(Context ctx, Card c) {
+        if (c.own) {
+            main.post(() -> Toast.makeText(ctx, "On this Android version, files on the card are deleted if you uninstall Download Craft.", Toast.LENGTH_LONG).show());
+        }
+        return c.dir.getPath();
+    }
+
+    private static String pickFolder(Context ctx, String now, String title) throws Exception {
+        List<Card> cards = cards(ctx);
+        int which = askStorage(ctx, cards, now, title.isEmpty() ? "Save downloads to" : title);
+        if (which < 0) return null;
+        if (which == 0) {
+            String dir = downloadsDir(ctx);
+            if (!dir.isEmpty()) return dir;
+        } else if (which <= cards.size()) {
+            return useCard(ctx, cards.get(which - 1));
+        }
         Intent ask = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
         Intent got = waitForPick(ask, REQ_FOLDER);
         if (got == null || got.getData() == null) return null;
@@ -523,6 +639,11 @@ public final class Platform {
         String base = vol.equals("primary") ? Environment.getExternalStorageDirectory().getPath() : "/storage/" + vol;
         File dir = rel.isEmpty() ? new File(base) : new File(base, rel);
         if (!writable(dir)) {
+            for (Card c : cards) {
+                if (!c.volume.equals(vol)) continue;
+                main.post(() -> Toast.makeText(ctx, "Android doesn't let apps save into that folder. Saving to " + c.dir.getPath() + " instead.", Toast.LENGTH_LONG).show());
+                return c.dir.getPath();
+            }
             main.post(() -> Toast.makeText(ctx, "Android doesn't let apps save into that folder. Pick Download or a folder inside it.", Toast.LENGTH_LONG).show());
             return null;
         }

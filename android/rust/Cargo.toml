@@ -11,7 +11,7 @@
 
 [package]
 name = "downloadcraft-android"
-version = "0.12.3"
+version = "0.12.4"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -70,6 +70,8 @@ chrono = { version = "0.4", features = ["serde", "clock"] }
 dirs = "5"
 url = "2"
 anyhow = "1"
+memmap2 = "0.9"
+libc = "0.2"
 ab_glyph = "0.2"
 clap = { version = "4", features = ["derive"] }
 raw-window-handle = "0.6"
@@ -101,3 +103,8 @@ android_logger = "0.15"
 mp3lame-encoder = "0.3"
 # Reads the AAC for it, ~30 times quicker than Android's own decoder.
 symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4"] }
+
+# winit 0.30.13 with one change ("Download Craft" in it): its loop ends when
+# Android closes the screen, so the next screen can start one.
+[patch.crates-io]
+winit = { path = "stubs/winit" }

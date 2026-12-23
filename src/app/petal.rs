@@ -39,6 +39,7 @@ impl CraftApp {
             .filter(|p| *p >= 1024)
             .unwrap_or(crate::remote::DEFAULT_PORT);
         let https = crate::remote::https_on();
+        crate::sendto::keep_addresses();
         match (&self.remote, on) {
             (Some(h), true) if h.port == port && h.https == https => {}
             (_, true) => {

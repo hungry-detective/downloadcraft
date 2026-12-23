@@ -261,6 +261,7 @@ impl CraftApp {
             }
             let main_hits = std::mem::take(&mut self.hits);
             ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("add_download_window"), vb, |wctx, _| {
+                crate::platform::fill_corners(wctx);
                 // Its own pointer routing: the window's input, its hits.
                 std::mem::swap(&mut self.man, &mut self.add_man);
                 self.man.begin(wctx);

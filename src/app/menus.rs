@@ -128,7 +128,7 @@ impl CraftApp {
             }
             5 => {
                 for id in self.selected_ids() {
-                    self.pause(id);
+                    self.pause_by_hand(id);
                 }
             }
             6 => {
@@ -327,10 +327,10 @@ impl CraftApp {
             RowAct::Pause => {
                 if bulk {
                     for i in sel {
-                        self.pause(i);
+                        self.pause_by_hand(i);
                     }
                 } else {
-                    self.pause(id)
+                    self.pause_by_hand(id)
                 }
             }
             RowAct::Details => {

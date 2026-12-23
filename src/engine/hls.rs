@@ -291,7 +291,7 @@ pub(crate) async fn download_hls(
     opts: &EngineOpts,
     shared: &Arc<SharedState>,
 ) -> Result<()> {
-    const MAX_SEGS: usize = 2000;
+    const MAX_SEGS: usize = 20_000; // 22 hours of 4-second pieces
     // An existing file is kept (numbered copy) unless overwrite was chosen,
     // as on the progressive path; the final rename used to replace it
     // silently. A resumable job (segment map or parts at this name) stays.
@@ -350,16 +350,14 @@ pub(crate) async fn download_hls(
         pl_url = hls_pick_variant(&text, &pl_url).ok_or_else(|| {
             anyhow!("could not pick a variant from this master playlist — use the extension MP4 qualities")
         })?;
-        text = opts
+        let r = opts
             .get(&client, &pl_url)
             .send()
             .await
             .map_err(|e| anyhow!("variant fetch: {e}"))?
             .error_for_status()
-            .map_err(|e| anyhow!("variant HTTP: {e}"))?
-            .text()
-            .await
-            .map_err(|e| anyhow!("variant read: {e}"))?;
+            .map_err(|e| anyhow!("variant HTTP: {e}"))?;
+        text = plain_text(r).await.map_err(|e| anyhow!("variant read: {e}"))?;
     }
     if text.contains("#EXT-X-ENDLIST") {
         let seconds: f64 = text.lines().filter_map(|l| l.trim().strip_prefix("#EXTINF:")
@@ -415,11 +413,7 @@ pub(crate) async fn download_hls(
             .bytes()
             .await
             .map_err(|e| anyhow!("key read: {e}"))?;
-        if kb.len() != 16 {
-            return Err(anyhow!("HLS key is not 16 bytes — refusing"));
-        }
-        let mut k = [0u8; 16];
-        k.copy_from_slice(&kb);
+        let k = key_from(&kb)?;
         key_map.insert(uri.clone(), k);
     }
     let key_map = std::sync::Arc::new(key_map);
@@ -589,6 +583,7 @@ pub(crate) async fn download_hls(
     );
     let abort = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let max_retries = opts.max_retries.max(1);
+    let missing = Missing::of(segs.len());
     let mut handles = Vec::new();
     for (idx, seg_url) in segs.iter().enumerate() {
         if done.contains(&idx) {
@@ -604,6 +599,8 @@ pub(crate) async fn download_hls(
         let sem = sem.clone();
         let seg_key = schedule.get(idx).cloned().flatten();
         let key_map = key_map.clone();
+        let missing = missing.clone();
+        let log = opts.log_key.clone();
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await.map_err(|e| anyhow!("semaphore: {e}"))?;
             let _host_slot = host_slot(&url, opts.per_host_conns).await;
@@ -641,6 +638,20 @@ pub(crate) async fn download_hls(
                 let got = opts.get(&client, &url).send().await;
                 let data: Vec<u8> = match got {
                     Ok(resp) => {
+                        // Gone from the server: asked once more (another
+                        // cache may have it), then left out.
+                        if is_gone(resp.status()) {
+                            if attempt < 2 {
+                                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                                continue;
+                            }
+                            if missing.skip() {
+                                job_log(&log, format!("piece {idx} is not on the server ({}): left out", resp.status()));
+                                tokio::fs::write(&part, b"").await.map_err(|e| anyhow!(io_message(&e)))?;
+                                set_segment_progress(&shared, idx, 1, Some(1));
+                                return Ok(());
+                            }
+                        }
                         let resp = match resp.error_for_status() {
                             Ok(r) => r,
                             Err(e) => {
@@ -773,6 +784,7 @@ pub(crate) async fn download_hls(
     if let Some(e) = first_err {
         return Err(e);
     }
+    missing.tell(shared, &opts.log_key);
     // Rebuild the full done set, merge in order, clean up.
     for i in 0..segs.len() {
         done.insert(i);
@@ -1075,15 +1087,99 @@ pub(crate) async fn fetch_playlist_text(
     opts: &EngineOpts,
     url: &str,
 ) -> Result<String> {
-    opts.get(client, url)
+    let r = opts
+        .get(client, url)
         .send()
         .await
         .map_err(|e| anyhow!("playlist fetch: {e}"))?
         .error_for_status()
-        .map_err(|e| anyhow!("playlist HTTP: {e}"))?
-        .text()
-        .await
-        .map_err(|e| anyhow!("playlist read: {e}"))
+        .map_err(|e| anyhow!("playlist HTTP: {e}"))?;
+    plain_text(r).await.map_err(|e| anyhow!("playlist read: {e}"))
+}
+
+/// `body` unpacked when a server sent it compressed (gzip or zlib) without
+/// being asked to: some do that to every small answer, keys and playlists
+/// included. `None`: it is not compressed.
+fn unpacked(body: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    // A playlist or key is small: a body that grows past this is not one.
+    const MOST: u64 = 64 << 20;
+    let mut out = Vec::new();
+    let ok = match body {
+        [0x1f, 0x8b, ..] => flate2::read::GzDecoder::new(body).take(MOST).read_to_end(&mut out).is_ok(),
+        [a, b, ..] if a & 0x0f == 8 && u16::from_be_bytes([*a, *b]) % 31 == 0 => {
+            flate2::read::ZlibDecoder::new(body).take(MOST).read_to_end(&mut out).is_ok()
+        }
+        _ => false,
+    };
+    (ok && !out.is_empty()).then_some(out)
+}
+
+/// A text answer (a playlist, a manifest), unpacked when it came compressed.
+pub(crate) async fn plain_text(r: reqwest::Response) -> reqwest::Result<String> {
+    let body = r.bytes().await?;
+    let body = unpacked(&body).unwrap_or_else(|| body.to_vec());
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// The 16 bytes of an AES-128 key: as they are (also when they happen to
+/// start like a gzip file), out of a compressed answer, or written as 32
+/// hexadecimal digits.
+fn key_from(body: &[u8]) -> Result<[u8; 16]> {
+    if let Ok(k) = <[u8; 16]>::try_from(body) {
+        return Ok(k);
+    }
+    let open = unpacked(body);
+    let body = open.as_deref().unwrap_or(body);
+    if let Ok(k) = <[u8; 16]>::try_from(body) {
+        return Ok(k);
+    }
+    let text = std::str::from_utf8(body).map(str::trim).unwrap_or("");
+    if text.len() == 32 {
+        if let Some(k) = parse_hex_iv(text) {
+            return Ok(k);
+        }
+    }
+    Err(anyhow!("HLS key is not 16 bytes — refusing"))
+}
+
+/// Pieces a finished stream may lack: gone from the server (404, 410) while
+/// the rest is there, they are left out as a player skips them. More than
+/// one in fifty is a broken or expired stream, and fails.
+pub(crate) struct Missing {
+    count: std::sync::atomic::AtomicUsize,
+    most: usize,
+    pieces: usize,
+}
+
+impl Missing {
+    pub(crate) fn of(pieces: usize) -> Arc<Self> {
+        let most = if pieces < 4 { 0 } else { (pieces / 50).max(1) };
+        Arc::new(Self { count: Default::default(), most, pieces })
+    }
+
+    /// One more piece is gone: whether the stream may do without it.
+    pub(crate) fn skip(&self) -> bool {
+        self.count.fetch_add(1, Ordering::SeqCst) < self.most
+    }
+
+    /// Say it on the download, and expect that much less of the video.
+    pub(crate) fn tell(&self, shared: &SharedState, log: &str) {
+        let n = self.count.load(Ordering::SeqCst).min(self.most);
+        if n == 0 {
+            return;
+        }
+        let text = format!("{n} of {} pieces are missing on the server: the video jumps there", self.pieces);
+        job_log(log, &text);
+        shared.set_note(text);
+        let whole = shared.expected_duration.load(Ordering::SeqCst);
+        let gone = (whole as f64 * n as f64 / self.pieces as f64).ceil() as u64;
+        shared.expected_duration.store(whole.saturating_sub(gone).max(whole.min(1)), Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn is_gone(status: reqwest::StatusCode) -> bool {
+    matches!(status, reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE)
 }
 
 /// AES-128 key for a live segment, fetched once per distinct URI.
@@ -1106,11 +1202,7 @@ pub(crate) async fn hls_key_bytes(
         .bytes()
         .await
         .map_err(|e| anyhow!("key read: {e}"))?;
-    if kb.len() != 16 {
-        return Err(anyhow!("HLS key is not 16 bytes — refusing"));
-    }
-    let mut k = [0u8; 16];
-    k.copy_from_slice(&kb);
+    let k = key_from(&kb)?;
     cache.insert(uri.to_string(), k);
     Ok(k)
 }
@@ -1188,5 +1280,98 @@ pub(crate) async fn sleep_live(shared: &Arc<SharedState>, secs: u64) -> Result<(
         }
         let left = end.saturating_duration_since(now);
         tokio::time::sleep(left.min(std::time::Duration::from_millis(200))).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn keys_come_in_many_wrappings() {
+        let key = *b"0123456789abcdef";
+        assert_eq!(key_from(&key).unwrap(), key);
+        let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&key).unwrap();
+        assert_eq!(key_from(&z.finish().unwrap()).unwrap(), key);
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&key).unwrap();
+        assert_eq!(key_from(&z.finish().unwrap()).unwrap(), key);
+        assert_eq!(key_from(b"30313233343536373839616263646566\n").unwrap(), key);
+        // A key that starts like a gzip file is still that key.
+        let odd = [0x1f, 0x8b, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        assert_eq!(key_from(&odd).unwrap(), odd);
+        assert!(key_from(b"<html>sign in</html>").is_err());
+        assert!(key_from(b"").is_err());
+    }
+
+    #[test]
+    fn a_few_pieces_may_be_missing() {
+        let short = Missing::of(3);
+        assert!(!short.skip());
+        let m = Missing::of(200);
+        assert_eq!((0..6).filter(|_| m.skip()).count(), 4);
+        let shared = SharedState::new();
+        shared.expected_duration.store(1000, Ordering::SeqCst);
+        m.tell(&shared, "");
+        assert_eq!(shared.expected_duration.load(Ordering::SeqCst), 980);
+        assert!(mutex_guard(&shared.note).clone().unwrap().starts_with("4 of 200 pieces"));
+    }
+
+    /// Sixty pieces, one of them gone, playlist and key sent as gzip: the
+    /// video is whole but for that piece. With four gone it fails.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stream_with_a_missing_piece_finishes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let gz = |b: &[u8]| {
+            let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            z.write_all(b).unwrap();
+            z.finish().unwrap()
+        };
+        let mut list = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n");
+        for i in 0..60 {
+            list.push_str(&format!("#EXTINF:4,\np{i}.ts\n"));
+        }
+        list.push_str("#EXT-X-ENDLIST\n");
+        let list = gz(list.as_bytes());
+        let gone = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let g = gone.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let (list, g) = (list.clone(), g.load(Ordering::SeqCst));
+                tokio::spawn(async move {
+                    let mut raw = vec![0u8; 8192];
+                    let n = s.read(&mut raw).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&raw[..n]).to_string();
+                    let path = head.split(' ').nth(1).unwrap_or("").to_string();
+                    let piece = path.strip_prefix("/p").and_then(|p| p.strip_suffix(".ts")).and_then(|p| p.parse::<usize>().ok());
+                    let (status, body) = match piece {
+                        Some(i) if (30..30 + g).contains(&i) => ("404 Not Found", Vec::new()),
+                        Some(i) => ("200 OK", format!("<{i}>").into_bytes()),
+                        None => ("200 OK", list),
+                    };
+                    let h = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = s.write_all(h.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("dc_hls_gone_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = Arc::new(SharedState::new());
+        let dest = dir.join("a.ts");
+        download_hls(&format!("{base}/list.m3u8"), &dest, 8, &EngineOpts::default(), &shared).await.unwrap();
+        let want: String = (0..60).filter(|i| *i != 30).map(|i| format!("<{i}>")).collect();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), want);
+        assert!(mutex_guard(&shared.note).clone().unwrap().starts_with("1 of 60 pieces"));
+        gone.store(4, Ordering::SeqCst);
+        let r = download_hls(&format!("{base}/list.m3u8"), &dir.join("b.ts"), 8, &EngineOpts::default(), &Arc::new(SharedState::new())).await;
+        assert!(r.unwrap_err().to_string().contains("404"));
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

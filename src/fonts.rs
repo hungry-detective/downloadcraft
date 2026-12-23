@@ -144,6 +144,19 @@ pub(crate) fn font_dirs() -> Vec<std::path::PathBuf> {
     paths
 }
 
+/// A font file mapped into memory for the life of the process. Every window
+/// is its own process: mapped, they all share the one copy Windows keeps of
+/// the file (Microsoft YaHei is 20 MB), and only the pages with glyphs really
+/// drawn are read. As a `Vec`, each window held the file twice (egui copies
+/// the bytes it owns).
+pub(crate) fn map_font(path: &std::path::Path) -> Option<&'static [u8]> {
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: the map is never written and never unmapped; font files are
+    // replaced (a new file), not cut short in place, while they are in use.
+    let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    Some(&*Box::leak(Box::new(map)))
+}
+
 /// Read one system font and register it under `key`.
 ///
 /// Returns whether it was registered. epaint *panics* on a font it cannot
@@ -159,14 +172,14 @@ fn load_system(
     {
         let bytes = font_dirs()
             .into_iter()
-            .find_map(|dir| std::fs::read(dir.join(file)).ok());
+            .find_map(|dir| map_font(&dir.join(file)));
         let Some(bytes) = bytes else {
             return false;
         };
-        if ab_glyph::FontVec::try_from_vec_and_index(bytes.clone(), index).is_err() {
+        if ab_glyph::FontRef::try_from_slice_and_index(bytes, index).is_err() {
             return false;
         }
-        let mut data = egui::FontData::from_owned(bytes);
+        let mut data = egui::FontData::from_static(bytes);
         data.index = index;
         fonts.font_data.insert(key.to_owned(), std::sync::Arc::new(data));
         true

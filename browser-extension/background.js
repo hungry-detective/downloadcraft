@@ -11,7 +11,7 @@ let lastFallbackError = "";
 // Must match manifest version + content.js EXT_VER. Tabs running an older
 // content script are rejected with a "reload the tab" error instead of
 // failing mysteriously (their extension APIs are gone after a reload).
-const EXT_VER = "0.11.50";
+const EXT_VER = "0.11.51";
 
 // Promise-style calls (the `await api.*` ones below) go through this handle so
 // one file serves both engines: Firefox exposes the promise-returning
@@ -1278,6 +1278,7 @@ async function performBrowserCapture(item) {
   const ctx = typeof DCBridge !== "undefined" ? DCBridge.browserContext(url) : {};
   const post = ctx._post || nonReplayableDownload(item.url) || nonReplayableDownload(url);
   if (post && ctx.method !== "POST") return;
+  if (onlyBrowserProxy(ctx.proxy)) return; // the app cannot use this VPN
   if (hostBlocked(url, cfg.blockHosts)) return; // P0.1 site filter
   if (!typeAllowed(cfg, item.filename, url)) return; // the app's file types
   if (freshSeen(url, item.filename)) return; // our own fallback re-download
@@ -1413,6 +1414,7 @@ async function captureAttachmentResponse(details) {
   try {
     const file = DCRank.attachmentDownload(details);
     if (!file || freshSeen(details.url, file.filename)) return {};
+    if (typeof DCBridge !== "undefined" && onlyBrowserProxy(DCBridge.browserContext(details.url).proxy)) return {};
     const cfg = await settings();
     const minBytes = Math.max(0, Number(cfg.minSizeKB) || 0) * 1024;
     if (!cfg.autoCapture || hostBlocked(details.url, cfg.blockHosts)
@@ -2107,6 +2109,21 @@ function notifyUser(id, title, message) {
   } catch (e) { /* notifications not allowed */ }
 }
 
+// ---- a proxy only the browser may use (issue #60) ----
+// A VPN add-on signs in to its proxy inside the browser; the app is turned
+// away there. The browser downloads such files itself, and later ones stay
+// with it while that proxy is in use.
+const signInProxies = new Map(); // proxy -> when the app was turned away
+const SIGN_IN_MS = 6 * 3600 * 1000;
+function proxySignIn(error) {
+  return /proxy asks for a sign-in|proxy auth(orization|entication) required/i.test(String(error || ""));
+}
+function onlyBrowserProxy(proxy) {
+  const at = proxy ? signInProxies.get(proxy) : 0;
+  return !!at && Date.now() - at < SIGN_IN_MS;
+}
+// ---- end: a proxy only the browser may use ----
+
 // A media URL the extension can download by itself (not a web page).
 function browserCanTake(c) {
   if (!c || !/^https?:\/\//i.test(c.url)) return false;
@@ -2135,11 +2152,14 @@ if (typeof DCBridge !== "undefined") {
     if (m.event === "done") return;
     if (m.event !== "failed") return;
     const c = sentCaptures.get(m.url);
-    if (cfg.browserFallback && browserCanTake(c) && !String(m.error || "").includes("cancelled")) {
+    const ctx = DCBridge.browserContext(m.url) || {};
+    const vpn = proxySignIn(m.error);
+    if (vpn && ctx.proxy) signInProxies.set(ctx.proxy, Date.now());
+    if (cfg.browserFallback && (browserCanTake(c) || (vpn && !ctx._post)) && !String(m.error || "").includes("cancelled")) {
       const r = await startBrowserDownload({ url: c.url, pairUrl: c.pairUrl, mime: c.mime, quality: c.quality,
         filename: c.filename || name, title: c.title, pageUrl: c.pageUrl });
       if (cfg.notify) notifyUser(`dc-${m.id}`, r && r.ok ? "Downloading in the browser instead" : "Download failed",
-        r && r.ok ? `The app could not download ${name}: the browser is downloading it now.` : `${name}: ${m.error || "failed"}`);
+        r && r.ok ? vpn ? `${name}: your VPN add-on works only inside the browser, so the browser downloads this file.` : `The app could not download ${name}: the browser is downloading it now.` : `${name}: ${m.error || "failed"}`);
       return;
     }
     if (cfg.notify) notifyUser(`dc-${m.id}`, "Download failed", `${name}: ${m.error || "failed"}`);

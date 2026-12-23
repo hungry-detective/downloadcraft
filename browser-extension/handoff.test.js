@@ -20,7 +20,7 @@ function harness(accept=true, cancelFails=false, cfg={autoCapture:true,minSizeKB
     chrome:{downloads:{download:(x,cb)=>{calls.push(['fallback',x]);cb();},
       onCreated:{addListener:f=>handlers.created=f},onDeterminingFilename:{addListener:f=>handlers.filename=f}},runtime:{}}
   };
-  vm.createContext(context);
+  context.onlyBrowserProxy=(p)=>p==="https://vpn.example:89";vm.createContext(context);
   vm.runInContext(source.slice(source.indexOf('async function performBrowserCapture('),source.indexOf('// ---- popup / content-script messages ----')),context);
   return {calls,handlers,context,skips};
 }
@@ -150,4 +150,9 @@ test('GET requests remain eligible for automatic takeover',async()=>{
   vm.runInContext('rememberDownloadRequest({url:"https://example.com/file.zip",method:"GET"})',h.context);
   await vm.runInContext('captureBrowserDownload('+JSON.stringify(item)+')',h.context);
   assert.equal(h.calls.filter(x=>x[0]==='host').length,1);
+});
+test('a proxy that turns the app away: the browser keeps its download',async()=>{
+  const h=harness(true,false,{autoCapture:true,minSizeKB:0},false,{proxy:'https://vpn.example:89'});
+  await vm.runInContext('captureBrowserDownload('+JSON.stringify(item)+')',h.context);
+  assert.equal(h.calls.length,0);
 });

@@ -546,6 +546,14 @@ struct ProgressApp {
     /// The transfer finished and the "Download complete" dialog took over:
     /// this window closes itself.
     handoff: bool,
+    /// Whether the app still runs: when it was last looked for, and how
+    /// often in a row it was missing.
+    app_check: Instant,
+    app_missed: u8,
+    /// The height the window was made with.
+    open_h: f32,
+    /// Frames drawn since it is on screen.
+    seen_frames: u8,
     /// Theme key last applied: a switch in the main app repaints this window
     /// while it stays open (separate process, so ui.json is the channel).
     theme_seen: String,
@@ -557,6 +565,22 @@ impl ProgressApp {
         let items = read_queue();
         self.item = items.into_iter().find(|d| d.id == self.id);
         self.snap = read_snap(self.id);
+        // The app was closed by force: its last figures would stay here for
+        // good ("Downloading", with a speed). Two looks 1.5 s apart, so a
+        // restart of the app does not show.
+        if self.snap.live {
+            if self.app_check.elapsed() >= Duration::from_millis(1500) {
+                self.app_check = Instant::now();
+                self.app_missed = if crate::model::is_main_live() { 0 } else { self.app_missed.saturating_add(1) };
+            }
+            if self.app_missed >= 2 {
+                self.snap = Snap::default();
+                if let Some(it) = self.item.as_mut().filter(|d| !matches!(d.status, Status::Completed)) {
+                    it.status = Status::Paused;
+                    it.speed_bps = 0.0;
+                }
+            }
+        }
         if self.engine_seen.is_none()
             && (self.snap.phase == crate::engine::PHASE_APP_ENGINE || self.snap.phase == crate::engine::PHASE_YTDLP)
         {
@@ -851,6 +875,10 @@ fn new_window(id: u64, cascade: f32) -> Option<ProgressApp> {
         engine_seen: None,
         scroll: 0.0,
         handoff: false,
+        app_check: Instant::now(),
+        app_missed: 0,
+        open_h: 0.0,
+        seen_frames: 0,
         theme_seen: String::new(),
         theme_check: Instant::now(),
     };
@@ -922,11 +950,27 @@ impl eframe::App for Host {
         }
         let system_bar = crate::platform::system_title_bar();
         for w in self.windows.iter_mut().filter(|w| !w.closed) {
+            // Made only once its height is known (a live download's parts are
+            // waited for, 0.3 s at most): with Direct3D, a window resized
+            // while hidden came up with its first, smaller picture stretched
+            // over it for half a second.
+            let opened = *w.opened_at.get_or_insert_with(Instant::now);
+            if w.open_h == 0.0 {
+                if !w.parts_known() && opened.elapsed() < Duration::from_millis(300) {
+                    if w.last_poll.elapsed() >= Duration::from_millis(30) {
+                        w.refresh();
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                    continue;
+                }
+                w.open_h = w.wanted_h(ctx);
+                w.win_h = w.open_h;
+            }
             let title = w.item.as_ref().map(|d| d.filename.clone()).unwrap_or_else(|| format!("Download #{}", w.id));
             let mut vb = egui::ViewportBuilder::default()
                 .with_app_id(crate::platform::app_id())
                 .with_title(title)
-                .with_inner_size([PG_W, PG_MIN_H - os_hdr()])
+                .with_inner_size([PG_W, w.open_h])
                 .with_resizable(false)
                 .with_decorations(system_bar)
                 .with_transparent(!system_bar)
@@ -948,20 +992,20 @@ impl eframe::App for Host {
             let vid = egui::ViewportId::from_hash_of(("progress_window", w.id));
             // Shown once drawn, at a size that has held for two frames (see
             // `since_resize`); at most 30 frames late if it keeps changing.
-            // A live download also waits (0.3 s at most) for its parts, so
-            // the window usually appears at the height it keeps; Start must
-            // feel instant, so not longer (it waited 0.7 s).
-            let opened = *w.opened_at.get_or_insert_with(Instant::now);
-            let settled = w.since_resize >= 2 && (w.parts_known() || opened.elapsed() >= Duration::from_millis(300));
+            let settled = w.since_resize >= 2;
             let show_now = !w.shown && w.frames >= 2 && (settled || opened.elapsed() >= Duration::from_millis(800));
             if show_now {
                 w.shown = true;
             }
             w.frames_total = w.frames_total.saturating_add(1);
-            if !w.shown {
+            // And drawn again right after it shows: a picture given to a
+            // hidden window may not be the one Windows puts up.
+            if !w.shown || w.seen_frames < 4 {
+                w.seen_frames += u8::from(w.shown);
                 ctx.request_repaint();
             }
             ctx.show_viewport_immediate(vid, vb, |wctx, _| {
+                crate::platform::fill_corners(wctx);
                 if show_now {
                     wctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 }
@@ -992,6 +1036,38 @@ impl eframe::App for Host {
 }
 
 impl ProgressApp {
+    /// The height its content asks for.
+    fn wanted_h(&self, ctx: &egui::Context) -> f32 {
+        // The card follows the concept's own rules: one 25px row per part,
+        // everything else fixed. A monitor-sized cap keeps a 32-connection
+        // list usable — the table scrolls instead of leaving the screen.
+        //
+        // Every tab carries the part section (its header row holds the state
+        // actions), so the height no longer depends on the tab.
+        // A fragmented stream shows one row (see `fragment_parts`).
+        let parts = self
+            .snap
+            .parts
+            .len()
+            .max(self.snap.fragments.map_or(0, |_| 1))
+            .max(self.snap.torrent.as_ref().map_or(0, TorrentSnap::rows));
+        let want_h = match &self.item {
+            None => PG_DEAD_H,
+            // The header row is always there: it carries the state actions
+            // (Pause/Resume/Cancel, and Open file/folder + Close once the
+            // transfer is done), so a finished download is not a dead end
+            // even though the engine drops the part snapshot at the end.
+            // Six rows at most: more connections scroll inside the table
+            // instead of making the window taller.
+            Some(_) if parts > 0 && self.parts_open => card_h(parts.min(MAX_PART_ROWS)),
+            Some(_) => PG_PART_HEAD_H,
+        };
+        (match crate::model::work_area_rect(ctx) {
+            Some(w) => want_h.min((w.height() - 40.0).max(PG_MIN_H)),
+            None => want_h,
+        }) - os_hdr()
+    }
+
     /// One frame of this download's window (`ctx` is its own viewport).
     fn frame_ui(&mut self, ctx: &egui::Context) {
         if let Some(text) = crate::i18n::take_font_text() {
@@ -1044,34 +1120,7 @@ impl ProgressApp {
         // sizes follow it as IDM's do (the bar's glide redraws on its own).
         ctx.request_repaint_after(Duration::from_millis(100));
 
-        // The card follows the concept's own rules: one 25px row per part,
-        // everything else fixed. A monitor-sized cap keeps a 32-connection
-        // list usable — the table scrolls instead of leaving the screen.
-        //
-        // Every tab carries the part section (its header row holds the state
-        // actions), so the height no longer depends on the tab.
-        // A fragmented stream shows one row (see `fragment_parts`).
-        let parts = self
-            .snap
-            .parts
-            .len()
-            .max(self.snap.fragments.map_or(0, |_| 1))
-            .max(self.snap.torrent.as_ref().map_or(0, TorrentSnap::rows));
-        let want_h = match &self.item {
-            None => PG_DEAD_H,
-            // The header row is always there: it carries the state actions
-            // (Pause/Resume/Cancel, and Open file/folder + Close once the
-            // transfer is done), so a finished download is not a dead end
-            // even though the engine drops the part snapshot at the end.
-            // Six rows at most: more connections scroll inside the table
-            // instead of making the window taller.
-            Some(_) if parts > 0 && self.parts_open => card_h(parts.min(MAX_PART_ROWS)),
-            Some(_) => PG_PART_HEAD_H,
-        };
-        let want_h = match crate::model::work_area_rect(ctx) {
-            Some(w) => want_h.min((w.height() - 40.0).max(PG_MIN_H)),
-            None => want_h,
-        } - os_hdr();
+        let want_h = self.wanted_h(ctx);
         if (self.win_h - want_h).abs() > 0.5 {
             self.win_h = want_h;
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(PG_W, want_h)));

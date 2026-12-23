@@ -55,6 +55,11 @@ fn tools() -> Vec<(&'static str, &'static str, Level, Value)> {
         ("get_download", "One download's details: address, folder, status, error.", Level::Read, id.clone()),
         ("add_download", "Add a download and start it: an http(s) or FTP link, a magnet link or a .torrent link.", Level::Standard,
             json!({ "type": "object", "properties": { "url": { "type": "string" } }, "required": ["url"], "additionalProperties": false })),
+        ("download_video", "Download the video (or only its sound) from a video page such as YouTube, TikTok, X or Facebook.", Level::Standard,
+            json!({ "type": "object", "properties": {
+                "url": { "type": "string", "description": "The video's page" },
+                "quality": { "type": "string", "enum": ["best", "2160p", "1440p", "1080p", "720p", "480p", "360p", "mp3", "aac"], "description": "Highest picture quality, or mp3 / aac for the sound alone (default best)" }
+            }, "required": ["url"], "additionalProperties": false })),
         ("add_downloads", "Add several downloads at once (up to 200) and start them.", Level::Standard,
             json!({ "type": "object", "properties": { "urls": { "type": "array", "items": { "type": "string" }, "maxItems": 200 } }, "required": ["urls"], "additionalProperties": false })),
         ("pause_download", "Pause one download (it can be resumed).", Level::Standard, id.clone()),
@@ -95,7 +100,7 @@ fn queue() -> Vec<DownloadItem> {
         .unwrap_or_default()
 }
 
-fn add_one(url: &str) -> Result<u64, String> {
+fn add_one(url: &str, quality: &str) -> Result<u64, String> {
     let url = url.trim();
     if !crate::model::is_download_url(url) {
         return Err(format!("not a download link or magnet: {url}"));
@@ -103,6 +108,7 @@ fn add_one(url: &str) -> Result<u64, String> {
     let prefs = crate::confirm::load_prefs();
     let name = crate::model::filename_from_url(url);
     let mut item = DownloadItem::new(0, url.to_string(), crate::engine::sanitize_filename(&name), prefs.save_dir.clone(), prefs.connections);
+    item.quality_pref = quality.to_string();
     match crate::model::append_to_queue(&mut item) {
         crate::model::AppendResult::Added(id) | crate::model::AppendResult::AlreadyQueued(id) => Ok(id),
         crate::model::AppendResult::Error(e) => Err(e),
@@ -154,7 +160,18 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
         }
         "add_download" => {
             let url = args.get("url").and_then(Value::as_str).ok_or("missing url")?;
-            let id = add_one(url)?;
+            let id = add_one(url, "")?;
+            crate::confirm::wake_ids(&[id]);
+            Ok(json!({ "id": id, "started": true }))
+        }
+        "download_video" => {
+            let url = args.get("url").and_then(Value::as_str).ok_or("missing url")?;
+            let quality = match args.get("quality").and_then(Value::as_str).unwrap_or("best") {
+                "best" => "",
+                q @ ("2160p" | "1440p" | "1080p" | "720p" | "480p" | "360p" | "mp3" | "aac") => q,
+                q => return Err(format!("unknown quality: {q}")),
+            };
+            let id = add_one(url, quality)?;
             crate::confirm::wake_ids(&[id]);
             Ok(json!({ "id": id, "started": true }))
         }
@@ -163,7 +180,7 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
             let mut ids = Vec::new();
             let mut errors = Vec::new();
             for u in urls {
-                match add_one(u) {
+                match add_one(u, "") {
                     Ok(id) => ids.push(id),
                     Err(e) => errors.push(e),
                 }

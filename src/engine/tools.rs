@@ -215,11 +215,36 @@ pub(crate) fn resolution_from_ffprobe(json: &str) -> Option<String> {
 /// Mux downloaded video (+ optional audio) streams into one file without
 /// re-encoding (`-c copy`). Used for adaptive video-only + audio pairs and
 /// DASH representations — the same job IDM's merger does.
+pub(crate) async fn place_joined(part: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    if dest.exists() {
+        tokio::fs::remove_file(dest).await?;
+    }
+    tokio::fs::rename(part, dest).await?;
+    Ok(())
+}
+
 pub async fn ffmpeg_mux(
     video: &std::path::Path,
     audio: Option<&std::path::Path>,
     dest: &PathBuf,
 ) -> Result<()> {
+    // An MP4 pair needs no FFmpeg (nor Android's muxer): the app joins it.
+    if let Some(a) = audio.filter(|_| dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))) {
+        let part = video.with_extension("joined");
+        let (v, a, p) = (video.to_path_buf(), a.to_path_buf(), part.clone());
+        let done = tokio::task::spawn_blocking(move || mp4join::join_finished(&v, &a, &p)).await;
+        match done.unwrap_or_else(|e| Err(anyhow!("{e}"))) {
+            Ok(()) => match place_joined(&part, dest).await {
+                Ok(()) => return Ok(()),
+                Err(e) => eprintln!("[join] {e:#}"),
+            },
+            Err(e) => eprintln!("[join] by the helper instead: {e:#}"),
+        }
+        let _ = tokio::fs::remove_file(&part).await;
+    }
     // Android: its own muxer joins the picture and sound (no FFmpeg there).
     #[cfg(target_os = "android")]
     {

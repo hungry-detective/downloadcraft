@@ -143,6 +143,9 @@ pub(crate) fn ignore_cert_errors() -> bool {
 /// (bypassed only with Settings' "Ignore SSL certificate errors").
 pub(crate) fn explain_failure(raw: &str) -> Option<&'static str> {
     let low = raw.to_ascii_lowercase();
+    if proxy_sign_in(&low) {
+        return Some(PROXY_SIGN_IN);
+    }
     if low.contains("too many redirects") || low.contains("redirect loop") {
         return Some("the server keeps redirecting (usually a login or cookie wall) — open the page in the browser and capture the download with the extension");
     }
@@ -150,6 +153,33 @@ pub(crate) fn explain_failure(raw: &str) -> Option<&'static str> {
         return Some("the site's security certificate is not valid (expired, self-signed or for another name). If you trust this site, turn on \"Ignore SSL certificate errors\" in Settings and try again");
     }
     None
+}
+
+/// The extension looks for "proxy asks for a sign-in" in it: the browser then
+/// downloads the file itself (`proxySignIn` in background.js).
+pub(crate) const PROXY_SIGN_IN: &str = "the proxy asks for a sign-in that the app does not have. A VPN add-on works only inside the browser, so let the browser download this file, or use the VPN's own program instead of its add-on. A proxy with a user name and password can be set in Settings, Proxy";
+
+/// An error (in small letters) of a proxy that wants a user name and password.
+pub(crate) fn proxy_sign_in(low: &str) -> bool {
+    low.contains("proxy authorization required")
+        || low.contains("proxy authentication required")
+        || low.contains("proxy asks for a sign-in")
+        || (low.contains("socks") && low.contains("auth"))
+}
+
+/// Whether the proxy in `opts` turns the app away for want of a sign-in
+/// (issue #60: a VPN add-on's proxy, whose password only the add-on has).
+/// Asked with a small request to the site's front page, not the download's
+/// own link (some links work once). Any other trouble is left to the download.
+pub(crate) async fn proxy_refuses(opts: &EngineOpts, url: &str) -> bool {
+    let (Ok(client), Ok(mut u)) = (opts.build_client(), reqwest::Url::parse(url)) else { return false };
+    u.set_path("/");
+    u.set_query(None);
+    u.set_fragment(None);
+    match client.head(u).timeout(std::time::Duration::from_secs(8)).send().await {
+        Ok(r) => r.status() == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+        Err(e) => proxy_sign_in(&format!("{:#}", anyhow::Error::new(e)).to_ascii_lowercase()),
+    }
 }
 
 pub(crate) fn is_final_http_error(e: &anyhow::Error) -> bool {

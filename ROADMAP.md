@@ -56,8 +56,13 @@ reimplement the idea, never copy its code):
   many links at once, a PC-extension-like video sheet in the browser,
   arm64 + armv7 + x86_64 in one APK. Tested on a real phone (Redmi Note
   10 Pro, Android 13). Left:
-  - yt-dlp (sites only it knows: the phone sends them to its browser);
-    RAR (UnRAR does not cross-build);
+  - yt-dlp as the fallback (**next version**): Python inside the app
+    (python.org's Android build), yt-dlp as a separate file that updates by
+    itself without a new app version, our own readers first, the app
+    browser's cookies passed on;
+  - Facebook "My Day" (stories): picture and sound joined, with the app
+    browser's sign-in (needs the owner's account to test);
+  - RAR (UnRAR does not cross-build);
   - real Firefox add-ons (GeckoView) instead of the built-in script
     manager and ad blocker.
 

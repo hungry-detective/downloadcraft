@@ -48,6 +48,8 @@ pub(crate) async fn adaptive_leg(
             {
                 Ok(()) => return Ok(()),
                 Err(e) => {
+                    // The next try may write other bytes in the same places.
+                    mutex_guard(&sub.written).1 += 1;
                     job_log(&opts.log_key, format!("{label} part: split download stopped ({e:#})"));
                     if sub.cancelled.load(Ordering::SeqCst) {
                         return Err(e);
@@ -177,8 +179,13 @@ pub(crate) async fn download_adaptive_inner(
     // Merging needs ffmpeg: resolve (and, for the app's own copy, fetch it)
     // BEFORE any bytes move, not after two quarter-gigabyte legs finish.
     // Progressive (single-file) qualities never reach this path.
+    // An MP4 pair on YouTube names its types in its links; the app joins it
+    // itself (`mp4join`), so FFmpeg is fetched only if that ever fails.
+    let mp4_link = |u: &str| is_googlevideo_url(u) && u.contains("mime=") && u.contains("%2Fmp4");
+    let own_join = mp4_link(&video_url) && audio_url.as_deref().is_some_and(mp4_link);
     if audio_url.as_deref().map(|u| u.starts_with("http")).unwrap_or(false)
         && ffmpeg_path().is_none()
+        && !own_join
         // Android joins them with its own muxer.
         && !cfg!(target_os = "android")
     {
@@ -279,6 +286,37 @@ pub(crate) async fn download_adaptive_inner(
     let v_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let a_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let has_audio = audio_url.is_some();
+    // Joined while it downloads, so the file is ready with its last byte.
+    struct StopJoin(Arc<AtomicBool>);
+    impl Drop for StopJoin {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let stop_join = StopJoin(Arc::new(AtomicBool::new(false)));
+    let joined = work.join("joined");
+    let joining = match (v_total, a_total) {
+        (Some(vt), Some(at)) if has_audio && vt > 0 && at > 0 && dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) => {
+            let leg = |path: &PathBuf, total: u64, sub: &Arc<SharedState>| {
+                let (sub, whole) = (sub.clone(), path.clone());
+                mp4join::Leg {
+                    places: [downloadcraft_engine::data_path_in(path, work_dir().as_deref()), path.clone()],
+                    total,
+                    arrived: Box::new(move || {
+                        let (mut ranges, epoch) = mutex_guard(&sub.written).clone();
+                        if std::fs::metadata(&whole).is_ok_and(|m| m.len() == total) {
+                            ranges = vec![(0, total)];
+                        }
+                        mp4join::Arrived { ranges, epoch }
+                    }),
+                }
+            };
+            let legs = [leg(&v_dest, vt, &sv), leg(&a_dest, at, &sa)];
+            let (stop, out) = (stop_join.0.clone(), joined.clone());
+            Some(tokio::task::spawn_blocking(move || mp4join::follow(&legs, &out, &|| stop.load(Ordering::SeqCst))))
+        }
+        _ => None,
+    };
     let fut_v = {
         let client = client.clone();
         let opts = opts.clone();
@@ -374,7 +412,25 @@ pub(crate) async fn download_adaptive_inner(
         // Every byte is in: the windows say "Joining video and sound"
         // instead of "100% · 0 s left · Downloading" with a falling speed.
         shared.set_phase("Merging");
-        ffmpeg_mux(&v_dest, Some(&a_dest), &dest).await
+        let began = std::time::Instant::now();
+        let live = match joining {
+            Some(j) => j.await.unwrap_or_else(|e| Err(anyhow!("{e}"))),
+            None => Err(anyhow!("not an MP4 pair with known sizes")),
+        };
+        let done = match live {
+            Ok(()) => {
+                #[cfg(test)]
+                tests::JOINED_LIVE.fetch_add(1, Ordering::SeqCst);
+                place_joined(&joined, &dest).await
+            }
+            Err(e) => {
+                job_log(&opts.log_key, format!("joining after the download ({e:#})"));
+                let _ = tokio::fs::remove_file(&joined).await;
+                ffmpeg_mux(&v_dest, Some(&a_dest), &dest).await
+            }
+        };
+        job_log(&opts.log_key, format!("picture and sound joined in {:.1} s after the last byte", began.elapsed().as_secs_f64()));
+        done
     } else {
         tokio::fs::rename(&v_dest, &dest)
             .await
@@ -409,4 +465,83 @@ pub(crate) async fn download_adaptive_inner(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    /// Pairs joined while they downloaded (not after).
+    pub(super) static JOINED_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// A pair as YouTube serves it, over several connections, joined by the
+    /// app while it arrives: the frames FFmpeg would have written.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pair_is_joined_while_it_downloads() {
+        let Some(ff) = ffmpeg_path() else { return };
+        let dir = std::env::temp_dir().join(format!("dc_pair_live_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = |n: &str| dir.join(n).to_str().unwrap().to_string();
+        let ff = |args: &[&str]| {
+            let mut c = std::process::Command::new(&ff);
+            crate::app::quiet(&mut c); // no console window
+            let o = c.args(["-v", "error", "-y"]).args(args).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).to_string()
+        };
+        let sidx = "+frag_keyframe+empty_moov+default_base_moof+global_sidx+skip_trailer";
+        ff(&["-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=30", "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "4M", "-minrate", "4M", "-g", "30", "-pix_fmt", "yuv420p", "-movflags", sidx, &p("v.mp4")]);
+        ff(&["-f", "lavfi", "-i", "anoisesrc=d=30", "-c:a", "aac", "-b:a", "192k", "-movflags", "+empty_moov+default_base_moof+global_sidx+skip_trailer", "-frag_duration", "2000000", "-f", "mp4", &p("a.mp4")]);
+        let files = Arc::new([std::fs::read(p("v.mp4")).unwrap(), std::fs::read(p("a.mp4")).unwrap()]);
+        assert!(files[0].len() > 4 << 20, "{}", files[0].len());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let f = files.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let f = f.clone();
+                tokio::spawn(async move {
+                    let mut raw = vec![0u8; 8192];
+                    let n = s.read(&mut raw).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&raw[..n]).to_ascii_lowercase();
+                    let body = &f[usize::from(head.contains(" /a.mp4"))];
+                    let range = head.lines().find_map(|l| l.strip_prefix("range: bytes=")).and_then(|r| {
+                        let (a, b) = r.trim().split_once('-')?;
+                        Some((a.parse::<usize>().ok()?, b.parse::<usize>().unwrap_or(usize::MAX)))
+                    });
+                    let (a, b) = range.unwrap_or((0, usize::MAX));
+                    let b = b.min(body.len() - 1);
+                    let status = if range.is_some() { "206 Partial Content" } else { "200 OK" };
+                    let h = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                        b + 1 - a
+                    );
+                    if s.write_all(h.as_bytes()).await.is_err() || head.starts_with("head") {
+                        return;
+                    }
+                    for c in body[a..=b].chunks(64 * 1024) {
+                        if s.write_all(c).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    }
+                });
+            }
+        });
+        let dest = dir.join("joined.mp4");
+        let shared = Arc::new(SharedState::new());
+        let before = JOINED_LIVE.load(Ordering::SeqCst);
+        download_adaptive(format!("{base}/v.mp4"), Some(format!("{base}/a.mp4")), dest.clone(), 6, EngineOpts::default(), shared)
+            .await
+            .unwrap();
+        srv.abort();
+        assert_eq!(JOINED_LIVE.load(Ordering::SeqCst), before + 1, "joined only afterwards");
+        ff(&["-i", &p("v.mp4"), "-i", &p("a.mp4"), "-c", "copy", &p("theirs.mp4")]);
+        let frames = |n: &str| mp4join::tests::packet_rows(&ff(&["-i", &p(n), "-map", "0", "-c", "copy", "-f", "framemd5", "-"]));
+        assert_eq!(frames("joined.mp4"), frames("theirs.mp4"));
+        assert!(!dir.join("joined.dcwork").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

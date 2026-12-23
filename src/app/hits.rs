@@ -186,7 +186,7 @@ impl CraftApp {
                     if paused {
                         self.resume(did);
                     } else {
-                        self.pause(did);
+                        self.pause_by_hand(did);
                     }
                 }
             }
@@ -846,7 +846,7 @@ impl CraftApp {
                                 }
                                 let n = ids.len();
                                 for id in ids {
-                                    self.pause(id);
+                                    self.pause_by_hand(id);
                                 }
                                 if n > 0 {
                                     self.push_log(format!("Paused {n} download(s)."));

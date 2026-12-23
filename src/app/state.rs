@@ -154,7 +154,7 @@ impl CraftApp {
             let id = c.get("id").and_then(|x| x.as_u64()).unwrap_or(u64::MAX);
             let act = c.get("action").and_then(|x| x.as_str()).unwrap_or("");
             match act {
-                "pause" => self.pause(id),
+                "pause" => self.pause_by_hand(id),
                 "resume" => self.resume(id),
                 // A Download window's background download: Start / Cancel.
                 "adopt" => {
@@ -208,7 +208,7 @@ impl CraftApp {
                         self.restart_for_update();
                     }
                 }
-                "resume_all" => self.start_queue(),
+                "resume_all" => self.resume_all(),
                 // The Queues window (its own process): "" is the main queue.
                 "queue_start" | "queue_stop" | "queue_max" | "queue_times" | "queue_add" | "queue_delete" => {
                     let name = c.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();

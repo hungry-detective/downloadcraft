@@ -53,18 +53,12 @@ fn file_path() -> Option<std::path::PathBuf> {
 }
 
 pub fn load() -> RemoteFile {
-    file_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-        .unwrap_or_default()
+    file_path().and_then(|p| crate::model::read_kept(&p)).unwrap_or_default()
 }
 
 fn save(f: &RemoteFile) {
-    if let (Some(p), Ok(json)) = (file_path(), serde_json::to_string_pretty(f)) {
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = crate::model::atomic_write(&p, json.as_bytes());
+    if let Some(p) = file_path() {
+        crate::model::write_kept(&p, f);
     }
 }
 
@@ -820,6 +814,28 @@ async fn page() -> Html<&'static str> {
     Html(include_str!("../assets/remote.html"))
 }
 
+/// What only a device that knows `token` (by its hash) can answer to `nonce`.
+pub fn proof(token_sha: &str, nonce: &str) -> String {
+    sha_hex(&format!("{token_sha}:{nonce}"))
+}
+
+/// The proof for a token itself (the asking side).
+pub fn proof_of(token: &str, nonce: &str) -> String {
+    proof(&sha_hex(token), nonce)
+}
+
+/// "Do you know me?" without telling the key: one proof for each paired
+/// device. A paired device whose saved address no longer fits finds this one
+/// again with it (`sendto::reach`).
+async fn who(axum::extract::RawQuery(q): axum::extract::RawQuery) -> Response {
+    let nonce = q.as_deref().and_then(|q| q.strip_prefix("n=")).unwrap_or("");
+    if nonce.len() < 16 || nonce.len() > 64 {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "no question" }))).into_response();
+    }
+    let proofs: Vec<String> = load().devices.iter().map(|d| proof(&d.token_sha, nonce)).collect();
+    Json(serde_json::json!({ "app": "download_craft", "proofs": proofs })).into_response()
+}
+
 /// UDP port where a running Remote control answers "who is there?"
 /// (`sendto::discover`), so a phone finds the PC by name on the same Wi-Fi.
 pub const FIND_PORT: u16 = 8766;
@@ -850,6 +866,7 @@ pub async fn serve(port: u16, mut stop: tokio::sync::watch::Receiver<bool>) -> R
     let app = Router::new()
         .route("/", get(page))
         .route("/api/pair", post(pair))
+        .route("/api/who", get(who))
         .route("/api/list", get(list))
         .route("/api/add", post(add))
         .route("/api/control", post(control))
@@ -985,6 +1002,26 @@ mod tests {
         let h = sha_hex("abc");
         assert_eq!(h.len(), 64);
         assert_eq!(h, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn a_proof_needs_the_right_key_and_question() {
+        let (key, nonce) = ("k".repeat(64), "n".repeat(32));
+        assert_eq!(proof_of(&key, &nonce), proof(&sha_hex(&key), &nonce));
+        assert_ne!(proof_of(&key, &nonce), proof_of(&"x".repeat(64), &nonce));
+        assert_ne!(proof_of(&key, &nonce), proof_of(&key, &"m".repeat(32)));
+        assert!(!proof_of(&key, &nonce).contains(&sha_hex(&key)));
+    }
+
+    /// What 0.12.3 wrote is read by this version, with every pairing.
+    #[test]
+    fn pairings_of_the_last_release_are_kept() {
+        let old = r#"{ "code": "", "code_until": 0, "devices": [ { "name": "Phone", "token_sha": "ab", "added": "2026-12-22 10:00" } ] }"#;
+        let f: RemoteFile = serde_json::from_str(old).unwrap();
+        assert_eq!((f.devices.len(), f.devices[0].name.as_str()), (1, "Phone"));
+        let old = r#"[ { "name": "PC", "address": "http://192.168.1.20:8765", "token": "t" } ]"#;
+        let v: Vec<crate::sendto::Computer> = serde_json::from_str(old).unwrap();
+        assert_eq!(v[0].address, "http://192.168.1.20:8765");
     }
 
     #[test]

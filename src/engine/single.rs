@@ -1034,6 +1034,13 @@ pub(crate) fn sync_engine_progress(
             .map(|s| (s.start, if s.end == u64::MAX { size.saturating_sub(1) } else { s.end.saturating_sub(1) }))
             .collect();
         *mutex_guard(&shared.part_done) = segs.iter().map(|s| s.done).collect();
+        let now: Vec<(u64, u64)> = segs.iter().filter(|s| s.written > 0).map(|s| (s.start, s.start + s.written)).collect();
+        let sum = |v: &[(u64, u64)]| v.iter().map(|(a, b)| b - a).sum::<u64>();
+        let mut w = mutex_guard(&shared.written);
+        if sum(&now) < sum(&w.0) {
+            w.1 += 1;
+        }
+        w.0 = now;
     }
     // Until the engine has its piece map (read from the resume journal, or
     // planned fresh) its counter says 0: copying that would drop a download

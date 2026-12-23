@@ -277,6 +277,8 @@ pub async fn download(url: &str, dest: &Path, shared: Arc<SharedState>, log: &st
     };
     let leave = Leave { session: session.clone(), id: Some(id.into()) };
     let mut swarm = Swarm::default();
+    let api = librqbit::Api::new(session.clone(), None);
+    let mut map: Option<(std::time::Instant, serde_json::Value, serde_json::Value)> = None;
 
     // 3. Report progress; follow the row's pause, resume and cancel.
     let mut paused = false;
@@ -323,7 +325,20 @@ pub async fn download(url: &str, dest: &Path, shared: Arc<SharedState>, log: &st
             .unwrap_or((0, 0));
         shared.speed_bps.store(speed, Ordering::SeqCst);
         if let Ok(mut t) = shared.torrent.lock() {
-            *t = Some(swarm.view(&handle, &st, &list, only.as_deref()));
+            // Which pieces are here, once a second (not while files are checked).
+            if map.as_ref().is_none_or(|m| m.0.elapsed().as_millis() >= 1000) {
+                if let Ok((have, n)) = api.api_dump_haves(id.into()) {
+                    let n = n as usize;
+                    let got: Vec<bool> = have.iter().by_vals().take(n).collect();
+                    map = Some((std::time::Instant::now(), piece_map(&got).into(), serde_json::json!([got.iter().filter(|g| **g).count(), n])));
+                }
+            }
+            let mut v = swarm.view(&handle, &st, &list, only.as_deref());
+            if let Some((_, cells, pieces)) = &map {
+                v["map"] = cells.clone();
+                v["pieces"] = pieces.clone();
+            }
+            *t = Some(v);
         }
         if st.finished {
             break Ok(());
@@ -369,6 +384,37 @@ pub async fn download(url: &str, dest: &Path, shared: Arc<SharedState>, log: &st
         Err(e) => crate::engine::job_log_pub(log, format!("torrent: stopped: {e:#}")),
     }
     result
+}
+
+/// The torrent in 120 equal cells: how much of each is here, in percent.
+fn piece_map(got: &[bool]) -> Vec<u8> {
+    let cells = crate::app::phone_flow::CELLS;
+    let n = got.len();
+    if n == 0 {
+        return vec![0; cells];
+    }
+    (0..cells)
+        .map(|c| {
+            // Fewer pieces than cells: a piece covers several.
+            let from = c * n / cells;
+            let to = ((c + 1) * n / cells).max(from + 1).min(n);
+            (got[from..to].iter().filter(|g| **g).count() * 100 / (to - from)) as u8
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod map_tests {
+    use super::piece_map;
+
+    #[test]
+    fn pieces_fall_into_cells() {
+        let m = piece_map(&(0..1200).map(|i| i < 605).collect::<Vec<_>>());
+        assert_eq!((m.len(), m[0], m[59], m[60], m[61]), (120, 100, 100, 50, 0));
+        let few = piece_map(&[true, false, true]);
+        assert_eq!((few[0], few[39], few[40], few[79], few[80], few[119]), (100, 100, 0, 0, 100, 100));
+        assert_eq!(piece_map(&[]), vec![0; 120]);
+    }
 }
 
 /// What the progress window's Part Info shows for a torrent: seeds and

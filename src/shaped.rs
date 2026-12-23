@@ -117,8 +117,7 @@ fn font_bytes(file: &str) -> Option<&'static [u8]> {
         }
         let bytes = crate::fonts::font_dirs()
             .iter()
-            .find_map(|dir| std::fs::read(dir.join(file)).ok())
-            .map(|b| &*Box::leak(b.into_boxed_slice()));
+            .find_map(|dir| crate::fonts::map_font(&dir.join(file)));
         cache.insert(file.to_owned(), bytes);
         bytes
     }

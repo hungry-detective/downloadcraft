@@ -41,6 +41,13 @@ pub(crate) fn cat_color(cat: &str) -> egui::Color32 {
     }
 }
 
+/// The phone's file tile: the same icon and colour as the PC's list.
+pub(crate) fn file_tile(p: &egui::Painter, tile: egui::Rect, cat: &str) {
+    let c = cat_color(cat);
+    p.rect_filled(tile, 12.0, c.gamma_multiply(0.16));
+    p.text(tile.center(), egui::Align2::CENTER_CENTER, file_icon(cat), crate::fonts::icon(tile.width() * 0.55), c);
+}
+
 /// Standard modal dialog frame (dark card, 1px border, rounded).
 pub(crate) fn modal_frame() -> egui::Frame {
     egui::Frame::new()

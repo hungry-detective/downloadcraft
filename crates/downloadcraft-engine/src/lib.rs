@@ -259,6 +259,8 @@ pub struct SegmentView {
     pub end: u64,
     /// Bytes received from `start`.
     pub done: u64,
+    /// Bytes of it already in the file (`written <= done`).
+    pub written: u64,
     /// A connection is working on it right now.
     pub active: bool,
 }

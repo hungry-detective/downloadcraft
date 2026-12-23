@@ -22,6 +22,7 @@ mod add_dialog;
 mod hits;
 mod preview_pane;
 mod phone;
+pub(crate) mod phone_flow;
 mod transfers;
 mod windows;
 mod panels;
@@ -1046,13 +1047,13 @@ impl CraftApp {
 /// cmd …) would otherwise flash a black window — six of them on every launch,
 /// one per browser probed by `ensure_native_host`.
 #[cfg(windows)]
-fn quiet(cmd: &mut std::process::Command) {
+pub(crate) fn quiet(cmd: &mut std::process::Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
 #[cfg(not(windows))]
-fn quiet(_cmd: &mut std::process::Command) {}
+pub(crate) fn quiet(_cmd: &mut std::process::Command) {}
 
 /// Open a file (or reveal it in Explorer when `reveal`).
 #[cfg(windows)]

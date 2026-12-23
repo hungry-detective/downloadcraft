@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 pub struct FileDialog {
     exts: Vec<String>,
     name: String,
+    dir: String,
+    title: String,
 }
 
 impl FileDialog {
@@ -17,14 +19,17 @@ impl FileDialog {
         self.exts.extend(extensions.iter().map(|e| e.to_string()));
         self
     }
-    pub fn set_directory<P: AsRef<Path>>(self, _path: P) -> Self {
+    /// The folder in use now: marked in the list of places.
+    pub fn set_directory<P: AsRef<Path>>(mut self, path: P) -> Self {
+        self.dir = path.as_ref().to_string_lossy().into_owned();
         self
     }
     pub fn set_file_name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
         self
     }
-    pub fn set_title(self, _title: impl Into<String>) -> Self {
+    pub fn set_title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
         self
     }
     /// A file to open: Android's picker, the file copied into the app's cache.
@@ -36,7 +41,7 @@ impl FileDialog {
     }
     /// A folder on the phone's storage, as a path.
     pub fn pick_folder(self) -> Option<PathBuf> {
-        dcjni::call("pick_folder", &[]).filter(|p| !p.is_empty()).map(PathBuf::from)
+        dcjni::call("pick_folder", &[&self.dir, &self.title]).filter(|p| !p.is_empty()).map(PathBuf::from)
     }
     /// A file to save: the app's own folder in Download (no picker).
     pub fn save_file(self) -> Option<PathBuf> {

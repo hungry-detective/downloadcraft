@@ -17,21 +17,21 @@ yt-dlp, and an extension that works with the app — or on its own.
 
 <br>
 
-[![Download for Windows](https://img.shields.io/badge/Download-Windows-0078D4?style=for-the-badge&logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHZpZXdCb3g9JzAgMCAyNCAyNCc+PHBhdGggZmlsbD0nd2hpdGUnIGQ9J00yIDQuMmw4LjUtMS4ydjguNEgyek0xMS42IDIuOUwyMiAxLjV2OS45SDExLjZ6TTIgMTIuNmg4LjVWMjFMMiAxOS44ek0xMS42IDEyLjZIMjJ2OS45bC0xMC40LTEuNHonLz48L3N2Zz4=)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.3/DownloadCraft-0.12.3-windows-x64-setup.exe)
+[![Download for Windows](https://img.shields.io/badge/Download-Windows-0078D4?style=for-the-badge&logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHZpZXdCb3g9JzAgMCAyNCAyNCc+PHBhdGggZmlsbD0nd2hpdGUnIGQ9J00yIDQuMmw4LjUtMS4ydjguNEgyek0xMS42IDIuOUwyMiAxLjV2OS45SDExLjZ6TTIgMTIuNmg4LjVWMjFMMiAxOS44ek0xMS42IDEyLjZIMjJ2OS45bC0xMC40LTEuNHonLz48L3N2Zz4=)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.4/DownloadCraft-0.12.4-windows-x64-setup.exe)
 &nbsp;
-[![Download for macOS](https://img.shields.io/badge/Download-macOS-111111?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.3/DownloadCraft-0.12.3-macos-Universal.zip)
+[![Download for macOS](https://img.shields.io/badge/Download-macOS-111111?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.4/DownloadCraft-0.12.4-macos-Universal.zip)
 &nbsp;
-[![Download for Linux](https://img.shields.io/badge/Download-Linux-E95420?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/tag/v0.12.3)
+[![Download for Linux](https://img.shields.io/badge/Download-Linux-E95420?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/tag/v0.12.4)
 
-[![Chrome / Edge extension](https://img.shields.io/badge/Extension-Chrome%20%2F%20Edge-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.3/DownloadCraft-Chrome-0.11.50.zip)
+[![Chrome / Edge extension](https://img.shields.io/badge/Extension-Chrome%20%2F%20Edge-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.4/DownloadCraft-Chrome-0.11.51.zip)
 &nbsp;
-[![Firefox extension](https://img.shields.io/badge/Extension-Firefox-FF7139?style=for-the-badge&logo=firefoxbrowser&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.3/DownloadCraft-Firefox-0.11.50.xpi)
+[![Firefox extension](https://img.shields.io/badge/Extension-Firefox-FF7139?style=for-the-badge&logo=firefoxbrowser&logoColor=white)](https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.4/DownloadCraft-Firefox-0.11.51.xpi)
 
 <br>
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/platforms-dark.svg"><img src="docs/images/platforms-light.svg" alt="Runs on Windows 7, Windows 10, Windows 11, macOS, Ubuntu, Debian, Fedora, Linux Mint, Arch, openSUSE and Android" width="100%"></picture>
 
-<sub><a href="https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.3/DownloadCraft-0.12.3-windows-x64-win7.zip">Windows 7</a> · <a href="https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.3/DownloadCraft-0.12.3-windows-x64-setup.exe">Windows 10/11</a> · <a href="https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.3/DownloadCraft-0.12.3-macos-Universal.zip">macOS</a> · <a href="https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.3/downloadcraft_0.12.3_amd64.deb">Ubuntu / Debian / Mint</a> · <a href="https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.3/downloadcraft-0.12.3-1.x86_64.rpm">Fedora / openSUSE</a> · <a href="https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.3/downloadcraft-0.12.3-1-x86_64.pkg.tar.zst">Arch</a> · <a href="https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.3/DownloadCraft-0.12.3-android.apk">Android (preview)</a> · <a href="#-install">all files</a></sub>
+<sub><a href="https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.4/DownloadCraft-0.12.4-windows-x64-win7.zip">Windows 7</a> · <a href="https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.4/DownloadCraft-0.12.4-windows-x64-setup.exe">Windows 10/11</a> · <a href="https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.4/DownloadCraft-0.12.4-macos-Universal.zip">macOS</a> · <a href="https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.4/downloadcraft_0.12.4_amd64.deb">Ubuntu / Debian / Mint</a> · <a href="https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.4/downloadcraft-0.12.4-1.x86_64.rpm">Fedora / openSUSE</a> · <a href="https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.4/downloadcraft-0.12.4-1-x86_64.pkg.tar.zst">Arch</a> · <a href="https://github.com/hungry-detective/downloadcraft/releases/download/v0.12.4/DownloadCraft-0.12.4-android.apk">Android (preview)</a> · <a href="#-install">all files</a></sub>
 
 <br><br>
 
@@ -69,26 +69,27 @@ https://github.com/user-attachments/assets/acd6afd0-926c-4e11-a718-3edf42c4f7c6
 
 ---
 
-## ✨ What's new in 0.12.3
+## ✨ What's new in 0.12.4
 
-- **Android updates work again:** 0.12.2's update card never went away.
-- **See what is being sent** between phone and PC: a progress bar on both,
-  and the same thing is no longer sent twice.
-- **Continue on the PC** really continues: an unfinished phone download
-  carries on from where it was.
-- **Audio on Android** converts several times faster, with percent and time left.
-- **New look for Remote control** on the PC, and four clear tabs you can
-  swipe between on the phone.
-- **Drag and drop on Windows:** drag a finished download into Explorer; drop
-  a user script on the window to install it in your phone's browser.
-- **Android browser:** video qualities before you download, a new script
-  install sheet and editor, and sheets that follow your finger.
+- **New home page on Android:** four buttons that change with what you are
+  doing (Pause all, Select, Limit, Remote), names under every icon, and a
+  link button that moves when you have copied a link.
+- **See every connection on the phone too,** in the list and in a new
+  download window like the PC's.
+- **SD cards on Android:** choose phone storage, the card or a folder.
+- **Freezes fixed:** a busy graphics card no longer holds the window up, and
+  the app uses much less memory.
+- **Video and sound are joined while they download,** so a big video is ready
+  right after its last byte.
+- **VPN extensions in the browser** (such as NordVPN's): downloads use their
+  proxy with its sign-in.
+- **Not enough space?** The app says so at once, not at 90%.
 
 ---
 
 ## 📸 Screenshots
 
-Three layouts, each in dark and light (GitHub shows the one that matches your theme). Pick one in
+Four layouts, each in dark and light (GitHub shows the one that matches your theme). Pick one in
 **Theme → Layout**.
 
 <table>
@@ -103,6 +104,31 @@ Three layouts, each in dark and light (GitHub shows the one that matches your th
   <tr>
     <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/screens/progress-craft-dark.png"><img src="docs/images/screens/progress-craft-light.png" alt="Progress window with eight connections"></picture><p align="center"><b>Progress</b>: speed, time left and every connection</p></td>
     <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/screens/settings-classic-dark.png"><img src="docs/images/screens/settings-classic-light.png" alt="Classic Options window"></picture><p align="center"><b>Options</b>: the Classic layout's compact settings</p></td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/screens/main-pelican-dark.png"><img src="docs/images/screens/main-pelican-light.png" alt="Pelican layout"></picture><p align="center"><b>Pelican</b>: a side list, details beside it and an address box below</p></td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/screens/settings-craft-dark.png"><img src="docs/images/screens/settings-craft-light.png" alt="Settings window"></picture><p align="center"><b>Settings</b>: looks, engine, proxy, rules, remote control</p></td>
+  </tr>
+</table>
+
+### 📱 On Android
+
+The phone app is the same program with the same engine: every connection of a download, a browser that
+finds videos, and downloads sent between your phone and your PC. Install it from the
+[downloads](#-install) below.
+
+<table>
+  <tr>
+    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/screens/phone-home-dark.png"><img src="docs/images/screens/phone-home-light.png" alt="Android home page with two running downloads"></picture><p align="center"><b>Home</b>: each download with its connections; Pause all, Select, Limit and Remote on top</p></td>
+    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/screens/phone-window-dark.png"><img src="docs/images/screens/phone-window-light.png" alt="A download opened on Android"></picture><p align="center"><b>A download</b>: info, speed, settings and log, like on the PC</p></td>
+    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/screens/phone-layout-dark.png"><img src="docs/images/screens/phone-layout-light.png" alt="Layout page in the Android settings"></picture><p align="center"><b>Layout</b>: choose how a running download looks</p></td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td width="38%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/screens/phone-remote-dark.png"><img src="docs/images/screens/phone-remote-light.png" alt="Remote control page on Android"></picture><p align="center"><b>Remote control on the phone</b>: pair with a PC once, by QR code or on the same Wi-Fi</p></td>
+    <td width="62%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/screens/remote-pc-dark.png"><img src="docs/images/screens/remote-pc-light.png" alt="Remote control page on the PC"></picture><p align="center"><b>Remote control on the PC</b>: then links, unfinished downloads and files go both ways</p></td>
   </tr>
 </table>
 
@@ -261,23 +287,23 @@ way, in Rust. It contains no IDM code.
 
 | Platform | Download | How |
 |---|---|---|
-| **Windows 10/11** | `DownloadCraft-0.12.3-windows-x64-setup.exe` or `DownloadCraft-0.12.3-windows-x64-portable.zip` | Run the installer (no administrator rights), or extract the zip and run `download_craft.exe`. |
-| **macOS 12+** | `DownloadCraft-0.12.3-macos-Universal.zip` | Move *Download Craft.app* to Applications (development build, not notarized — right-click → Open the first time). |
-| **Ubuntu / Debian / Mint** | `downloadcraft_0.12.3_amd64.deb` | `sudo apt install ./downloadcraft_0.12.3_amd64.deb` |
-| **Fedora** | `downloadcraft-0.12.3-1.x86_64.rpm` | `sudo dnf install ./downloadcraft-0.12.3-1.x86_64.rpm` |
-| **Other Linux** | `DownloadCraft-0.12.3-x86_64.AppImage` | Make it executable and open it. |
-| **Windows on ARM / 32-bit** | `DownloadCraft-0.12.3-windows-arm64-setup.exe` / `DownloadCraft-0.12.3-windows-x86-setup.exe` (or the `-windows-arm64.zip` / `-windows-x86.zip`) | Same as Windows 10/11. |
-| **Linux ARM64** | `downloadcraft_0.12.3_arm64.deb`, `downloadcraft-arm64-0.12.3-1.aarch64.rpm` or `DownloadCraft-arm64-0.12.3.AppImage` | Same as the x86-64 files. |
-| **Arch / Manjaro / EndeavourOS** | `downloadcraft-0.12.3-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./downloadcraft-0.12.3-1-x86_64.pkg.tar.zst` |
-| **openSUSE** | `downloadcraft-0.12.3-1.x86_64.rpm` | `sudo zypper install ./downloadcraft-0.12.3-1.x86_64.rpm` (or use the AppImage). |
-| **Windows 7 SP1 / 8.1 (64-bit)** | `DownloadCraft-0.12.3-windows-x64-win7.zip` | Extract and run `download_craft.exe`. Draws with OpenGL, no desktop notifications. New: please tell us how it works for you. |
-| **Android 8+ (preview)** | `DownloadCraft-0.12.3-android.apk` | Open the file on your phone and allow installing it. Preview: downloads keep running in the background; the app updates itself. |
+| **Windows 10/11** | `DownloadCraft-0.12.4-windows-x64-setup.exe` or `DownloadCraft-0.12.4-windows-x64-portable.zip` | Run the installer (no administrator rights), or extract the zip and run `download_craft.exe`. |
+| **macOS 12+** | `DownloadCraft-0.12.4-macos-Universal.zip` | Move *Download Craft.app* to Applications (development build, not notarized — right-click → Open the first time). |
+| **Ubuntu / Debian / Mint** | `downloadcraft_0.12.4_amd64.deb` | `sudo apt install ./downloadcraft_0.12.4_amd64.deb` |
+| **Fedora** | `downloadcraft-0.12.4-1.x86_64.rpm` | `sudo dnf install ./downloadcraft-0.12.4-1.x86_64.rpm` |
+| **Other Linux** | `DownloadCraft-0.12.4-x86_64.AppImage` | Make it executable and open it. |
+| **Windows on ARM / 32-bit** | `DownloadCraft-0.12.4-windows-arm64-setup.exe` / `DownloadCraft-0.12.4-windows-x86-setup.exe` (or the `-windows-arm64.zip` / `-windows-x86.zip`) | Same as Windows 10/11. |
+| **Linux ARM64** | `downloadcraft_0.12.4_arm64.deb`, `downloadcraft-arm64-0.12.4-1.aarch64.rpm` or `DownloadCraft-arm64-0.12.4.AppImage` | Same as the x86-64 files. |
+| **Arch / Manjaro / EndeavourOS** | `downloadcraft-0.12.4-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./downloadcraft-0.12.4-1-x86_64.pkg.tar.zst` |
+| **openSUSE** | `downloadcraft-0.12.4-1.x86_64.rpm` | `sudo zypper install ./downloadcraft-0.12.4-1.x86_64.rpm` (or use the AppImage). |
+| **Windows 7 SP1 / 8.1 (64-bit)** | `DownloadCraft-0.12.4-windows-x64-win7.zip` | Extract and run `download_craft.exe`. Draws with OpenGL, no desktop notifications. New: please tell us how it works for you. |
+| **Android 8+ (preview)** | `DownloadCraft-0.12.4-android.apk` | Open the file on your phone and allow installing it. Preview: downloads keep running in the background; the app updates itself. |
 
 **Browser extension**
-1. **Chrome / Edge / Brave:** extract `DownloadCraft-Chrome-0.11.50.zip`, open `chrome://extensions`, turn on
+1. **Chrome / Edge / Brave:** extract `DownloadCraft-Chrome-0.11.51.zip`, open `chrome://extensions`, turn on
    *Developer mode*, choose **Load unpacked** and pick the `browser-extension` folder.
 2. **Firefox:** open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** → pick
-   `DownloadCraft-Firefox-0.11.50.xpi`.
+   `DownloadCraft-Firefox-0.11.51.xpi`.
 3. In the app, open **Settings → Browser Integration** and press **Install** for your browser, so the
    extension can talk to the app. (Without it, the extension still downloads in the browser.)
 
