@@ -298,6 +298,9 @@ struct PreStart {
 }
 
 struct ConfirmApp {
+    /// Paired devices ("Send to phone"), and the answer of one being asked.
+    devices: Vec<crate::sendto::Computer>,
+    send_rx: Option<Receiver<Result<String, String>>>,
     pre: Option<PreStart>,
     pre_tried: bool,
     /// The row the main app is downloading in the background for this
@@ -1032,6 +1035,22 @@ impl ConfirmApp {
         })
     }
 
+    /// Download it on a paired device instead: the window closes once that
+    /// device has it, or says why it could not.
+    fn send_to(&mut self, to: crate::sendto::Computer) {
+        if self.send_rx.is_some() {
+            return;
+        }
+        let item = self.build_item();
+        self.notice = format!("Sending to {}…", to.name);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.send_rx = Some(rx);
+        std::thread::spawn(move || {
+            let r = crate::sendto::send_captured(&item, &to);
+            let _ = tx.send(r.map(|_| to.name.clone()).map_err(|e| format!("Could not send to {}: {e:#}", to.name)));
+        });
+    }
+
     /// The row this dialog describes (name, folder, links and session).
     fn build_item(&self) -> DownloadItem {
         let filename = if self.filename.trim().is_empty() { filename_from_url(&self.url) } else { self.filename.clone() };
@@ -1542,6 +1561,8 @@ pub fn run() -> eframe::Result<()> {
     );
     let start_name = crate::model::apply_rename_template(&prefs.rename_template, &engine::sanitize_filename(&filename), url.trim());
     let mut app = ConfirmApp {
+        devices: crate::sendto::computers(),
+        send_rx: None,
         auto_name: (!named_by_caller).then(|| start_name.clone()),
         browser_size: known_size,
         url: url.trim().to_string(),
@@ -1749,6 +1770,16 @@ impl eframe::App for ConfirmApp {
                 self.notice = crate::i18n::t(NOT_RUNNING).to_string();
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(300));
+            }
+        }
+        if let Some(rx) = &self.send_rx {
+            match rx.try_recv() {
+                Ok(Ok(_)) => self.done = true,
+                Ok(Err(e)) => {
+                    self.send_rx = None;
+                    self.notice = e;
+                }
+                Err(_) => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
             }
         }
         if self.done || ctx.input(|i| i.viewport().close_requested()) {
@@ -2312,6 +2343,46 @@ impl eframe::App for ConfirmApp {
             }
             if a_b.hovered() || d_b.hovered() || x_b.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            // Send to a paired phone or computer instead of downloading here
+            // (a form download needs this browser's session: not offered).
+            let form = self.browser.as_ref().is_some_and(|b| b.method.eq_ignore_ascii_case("POST"));
+            if !self.devices.is_empty() && !form {
+                let send_r = egui::Rect::from_min_size(egui::pos2(dl_r.max.x + 8.0, add_r.min.y), egui::vec2(130.0, btn_h));
+                let one = self.devices.len() == 1;
+                let label = if self.send_rx.is_some() { "Sending…" } else if one { "Send to phone" } else { "Send to…" };
+                let s_b = ui.interact(send_r, egui::Id::new("popup-send"), egui::Sense::click());
+                if pic {
+                    let (gf, ge) = crate::complete_scene::glass(dark);
+                    p.rect(send_r, rad, gf, egui::Stroke::new(1.0_f32, ge), egui::StrokeKind::Inside);
+                    if s_b.hovered() {
+                        p.rect_filled(send_r, rad, pl().dm_hover2.gamma_multiply(0.7));
+                    }
+                    p.stext(send_r.center(), egui::Align2::CENTER_CENTER, crate::i18n::t(label).to_string(), semi(12.5), pl().dm_txt);
+                } else {
+                    btn_flat(&p, send_r, s_b.hovered(), label);
+                }
+                if s_b.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let mut chosen = None;
+                if one {
+                    if s_b.clicked() {
+                        chosen = Some(self.devices[0].clone());
+                    }
+                    s_b.on_hover_text(format!("Download it on {} instead", self.devices[0].name));
+                } else {
+                    egui::Popup::menu(&s_b).show(|ui| {
+                        for d in &self.devices {
+                            if ui.button(&d.name).clicked() {
+                                chosen = Some(d.clone());
+                            }
+                        }
+                    });
+                }
+                if let Some(to) = chosen {
+                    self.send_to(to);
+                }
             }
             if a_b.clicked() {
                 // Options -> Downloads: "Show queue selection panel on

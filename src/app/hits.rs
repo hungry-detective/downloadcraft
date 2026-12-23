@@ -690,6 +690,9 @@ impl CraftApp {
                             .collect();
                         if !files.is_empty() {
                             crate::platform::drag_files_out(&files);
+                            // Windows kept the button's release for itself.
+                            self.lost_release = true;
+                            ctx.request_repaint();
                         }
                     }
                 }

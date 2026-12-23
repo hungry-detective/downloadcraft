@@ -403,9 +403,11 @@ async fn ffmpeg_sound(src: &std::path::Path, out: &std::path::Path, shared: Opti
     {
         let _ = args;
         let (src, out, label, sh) = (src.to_path_buf(), out.to_path_buf(), label.to_string(), shared.cloned());
+        // The length the source named: only for how far a slow decoder is.
+        let secs = sh.as_ref().map(|s| s.expected_duration.load(Ordering::SeqCst)).unwrap_or(0) as f64;
         return tokio::task::spawn_blocking(move || {
             if label == "MP3" {
-                crate::android::to_mp3(&src, &out, &|pct| {
+                crate::android::to_mp3(&src, &out, secs, &|pct| {
                     if let Some(sh) = &sh {
                         sh.set_phase(format!("Converting to MP3 · {pct}%"));
                     }

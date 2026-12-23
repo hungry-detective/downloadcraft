@@ -144,6 +144,22 @@ impl CraftApp {
             // "Getting info"/"Merging"). Empty for the built-in engine, which
             // is always transferring once it starts.
             let phase = task.shared.phase_now();
+            // Every byte is here and a conversion or a join runs.
+            let finishing = crate::engine::phase_is_finishing(&phase);
+            match crate::engine::phase_percent(&phase) {
+                Some(p) => {
+                    let now = Instant::now();
+                    let e = self.phone.conv.entry(*id).or_insert((now, p, now, p));
+                    if p < e.3 {
+                        *e = (now, p, now, p);
+                    } else if p > e.3 {
+                        (e.2, e.3) = (now, p);
+                    }
+                }
+                None => {
+                    self.phone.conv.remove(id);
+                }
+            }
             if phase.is_empty() {
                 self.phases.remove(id);
             } else {
@@ -241,7 +257,9 @@ impl CraftApp {
                     let reported = task.shared.speed_bps.load(Ordering::SeqCst) as f64;
                     // A paused transfer has no speed, whatever its last
                     // in-flight bytes did.
-                    d.speed_bps = if task.shared.paused.load(Ordering::SeqCst) {
+                    // (Nor has one that converts or joins: the last speed
+                    // faded out slowly and stayed on show.)
+                    d.speed_bps = if finishing || task.shared.paused.load(Ordering::SeqCst) {
                         0.0
                     } else if delta > 0.0 && reported > 0.0 {
                         reported
@@ -272,6 +290,7 @@ impl CraftApp {
         for id in finished {
             // The helper's stage label dies with the helper.
             self.phases.remove(&id);
+            self.phone.conv.remove(&id);
             if let Some(task) = self.tasks.remove(&id) {
                 let cancelled = task.shared.cancelled.load(Ordering::SeqCst);
                 let dl = task.shared.downloaded.load(Ordering::SeqCst);

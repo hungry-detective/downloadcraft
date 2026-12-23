@@ -11,7 +11,7 @@
 
 [package]
 name = "downloadcraft-android"
-version = "0.12.1"
+version = "0.12.3"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -99,3 +99,5 @@ android_logger = "0.15"
 # does not link into an Android shared library there.
 [target.'cfg(not(target_arch = "x86_64"))'.dependencies]
 mp3lame-encoder = "0.3"
+# Reads the AAC for it, ~30 times quicker than Android's own decoder.
+symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4"] }

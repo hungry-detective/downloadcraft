@@ -784,3 +784,15 @@ mod tests {
         assert!(left.iter().all(|n| !n.to_string_lossy().ends_with(OLD_SUFFIX)), "{left:?}");
     }
 }
+
+#[cfg(test)]
+mod version_tests {
+    /// The phone app reads its version from android/rust/Cargo.toml: 0.12.2
+    /// shipped with the old number there and offered itself as an update.
+    #[test]
+    fn the_phone_app_has_the_same_version() {
+        let Ok(t) = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/android/rust/Cargo.toml")) else { return };
+        let v = t.lines().find_map(|l| l.strip_prefix("version = \"")).and_then(|r| r.split('"').next());
+        assert_eq!(v, Some(env!("CARGO_PKG_VERSION")), "raise the version in android/rust/Cargo.toml too");
+    }
+}

@@ -155,13 +155,12 @@ public class BrowserActivity extends Activity {
         LinearLayout pillBox = new LinearLayout(this);
         pillBox.setGravity(Gravity.CENTER_VERTICAL);
         pillBox.setBackground(round(BG, 24));
-        shield = new TextView(this);
-        shield.setTextColor(FG);
-        shield.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        shield.setGravity(Gravity.CENTER);
-        shield.setCompoundDrawablePadding(dp(2));
-        shield.setOnClickListener(v -> shieldMenu());
-        pillBox.addView(shield, new LinearLayout.LayoutParams(dp(56), dp(48)));
+        shieldIcon = icon(R.drawable.ic_b_shield, FG, 22);
+        shield = badge();
+        FrameLayout shieldBtn = badged(shieldIcon, shield);
+        shieldBtn.setContentDescription("Ad blocker");
+        shieldBtn.setOnClickListener(v -> shieldMenu());
+        pillBox.addView(shieldBtn, new LinearLayout.LayoutParams(dp(52), dp(48)));
         address = new EditText(this);
         address.setSingleLine(true);
         address.setTextColor(FG);
@@ -182,6 +181,13 @@ public class BrowserActivity extends Activity {
             return false;
         });
         pillBox.addView(address, new LinearLayout.LayoutParams(0, dp(48), 1));
+        // Scripts running on this page: their number on an icon, only while
+        // there are any. A tap lists them.
+        scriptsCount = badge();
+        scriptsBtn = badged(icon(R.drawable.ic_b_extension, FG, 22), scriptsCount);
+        scriptsBtn.setVisibility(View.GONE);
+        scriptsBtn.setOnClickListener(v -> pageScriptsSheet());
+        pillBox.addView(scriptsBtn, new LinearLayout.LayoutParams(dp(52), dp(48)));
         top.addView(pillBox, new LinearLayout.LayoutParams(0, dp(48), 1));
         root.addView(top);
 
@@ -296,6 +302,33 @@ public class BrowserActivity extends Activity {
         restoreTabs();
         if (start != null) newTab(start.toString(), true);
         else if (tabs.isEmpty()) newTab(prefs.getString("last", prefs.getString("home", HOME)), true);
+        takeScript(getIntent());
+    }
+
+    static volatile boolean visible;
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        visible = true;
+    }
+
+    /** A script dropped on the paired PC's window: its install sheet. */
+    private void takeScript(Intent i) {
+        java.io.File f = Platform.scriptFile(this);
+        if (i == null || !i.getBooleanExtra("script", false) || !f.isFile()) return;
+        i.removeExtra("script");
+        try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            String text = out.toString("UTF-8");
+            getWindow().getDecorView().post(() -> confirmScript(text));
+        } catch (Exception e) {
+            Toast.makeText(this, "Couldn't read the script from your PC", Toast.LENGTH_LONG).show();
+        }
+        f.delete();
     }
 
     // ---- tabs ----
@@ -355,7 +388,9 @@ public class BrowserActivity extends Activity {
     private final List<Tab> tabs = new ArrayList<>();
     private LinearLayout tabRow, findBar;
     private EditText findInput;
-    private TextView tabCount, findCount;
+    private TextView tabCount, findCount, scriptsCount;
+    private FrameLayout scriptsBtn;
+    private android.widget.ImageView shieldIcon;
     private View backBtn, fwdBtn;
 
     private android.widget.ImageView icon(int res, int tint, int sizeDp) {
@@ -1109,17 +1144,7 @@ public class BrowserActivity extends Activity {
     }
 
     private void showSheet(android.app.Dialog d, LinearLayout box) {
-        android.widget.ScrollView sc = new android.widget.ScrollView(this);
-        sc.addView(box);
-        d.setContentView(sc);
-        android.view.Window w = d.getWindow();
-        if (w != null) {
-            w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
-            w.setGravity(Gravity.BOTTOM);
-            w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            w.setDimAmount(0.5f);
-        }
-        d.show();
+        new DragSheet(this, d, box).show();
     }
 
     private TextView note(LinearLayout box, String text) {
@@ -1205,17 +1230,7 @@ public class BrowserActivity extends Activity {
         nav.addView(barItem(R.drawable.ic_b_refresh, "Refresh", v -> { d.dismiss(); web.reload(); }));
         box.addView(nav, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(64)));
 
-        android.widget.ScrollView sc = new android.widget.ScrollView(this);
-        sc.addView(box);
-        d.setContentView(sc);
-        android.view.Window w = d.getWindow();
-        if (w != null) {
-            w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
-            w.setGravity(Gravity.BOTTOM);
-            w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            w.setDimAmount(0.5f);
-        }
-        d.show();
+        new DragSheet(this, d, box).show();
     }
 
     private void settingsDialog() {
@@ -1381,6 +1396,7 @@ public class BrowserActivity extends Activity {
                     pageUrl = url;
                     if (!address.hasFocus()) address.setText(url);
                     refreshChip();
+                    updateScriptsBtn();
                 }
             }
 
@@ -1392,7 +1408,7 @@ public class BrowserActivity extends Activity {
                         && !prefs.getBoolean("allow:" + hostOf(pageUrl), false)
                         && !UserScripts.trusts(BrowserActivity.this, pageUrl, host)) {
                     blocked.incrementAndGet();
-                    runOnUiThread(BrowserActivity.this::updateShield);
+                    runOnUiThread(BrowserActivity.this::updateShieldOnly);
                     return new WebResourceResponse("text/plain", "utf-8", new ByteArrayInputStream(new byte[0]));
                 }
                 if (view == web) noteMedia(url, req.getRequestHeaders());
@@ -1533,38 +1549,111 @@ public class BrowserActivity extends Activity {
         }).start();
     }
 
-    /** "Install <name>?" for a script's text (from a link or a file). */
+    /** The install sheet for a script's text (from a link or a file). */
     private void confirmScript(String text) {
         UserScripts.Script sc = UserScripts.parse(text);
-        {
-            {
-                if (sc == null) {
-                    Toast.makeText(this, "That isn't a user script", Toast.LENGTH_LONG).show();
-                    return;
-                }
-                StringBuilder where = new StringBuilder();
-                for (java.util.regex.Pattern p : sc.include) {
-                    if (where.length() > 300) break;
-                    where.append("\n• ").append(p.pattern());
-                }
-                new AlertDialog.Builder(this)
-                        .setTitle("Install \"" + sc.name + "\"?")
-                        .setMessage((sc.description.isEmpty() ? "" : sc.description + "\n\n") + "Version " + sc.version + "\nRuns on:" + where
-                                + "\n\nOnly install scripts you trust: a script can read and change the pages it runs on.")
-                        .setPositiveButton("Install", (d, w) -> {
-                            try {
-                                UserScripts.save(this, text);
-                                registerScriptsEverywhere();
-                                Toast.makeText(this, "Installed: " + sc.name, Toast.LENGTH_SHORT).show();
-                                web.reload();
-                            } catch (Exception e) {
-                                Toast.makeText(this, "Couldn't save it: " + e.getMessage(), Toast.LENGTH_LONG).show();
-                            }
-                        })
-                        .setNegativeButton("Cancel", null)
-                        .show();
-            }
+        if (sc == null) {
+            Toast.makeText(this, "That isn't a user script", Toast.LENGTH_LONG).show();
+            return;
         }
+        UserScripts.Script old = null;
+        for (UserScripts.Script x : UserScripts.all(this)) if (x.name.equals(sc.name) && x.namespace.equals(sc.namespace)) old = x;
+        LinearLayout box = new LinearLayout(this);
+        android.app.Dialog d = sheet(box, null);
+        // Icon, name, version.
+        LinearLayout head = new LinearLayout(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setPadding(dp(6), 0, dp(6), dp(12));
+        android.widget.ImageView ic = icon(R.drawable.ic_b_code, ACCENT, 28);
+        ic.setBackground(round(Color.rgb(0x2A, 0x2E, 0x37), 14));
+        ic.setPadding(dp(11), dp(11), dp(11), dp(11));
+        ic.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+        head.addView(ic, new LinearLayout.LayoutParams(dp(52), dp(52)));
+        scriptIcon(sc, ic);
+        LinearLayout names = new LinearLayout(this);
+        names.setOrientation(LinearLayout.VERTICAL);
+        names.setPadding(dp(14), 0, 0, 0);
+        TextView nm = new TextView(this);
+        nm.setText(sc.name);
+        nm.setTextColor(FG);
+        nm.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
+        nm.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        nm.setMaxLines(2);
+        nm.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        names.addView(nm);
+        TextView ver = new TextView(this);
+        String v = sc.version.isEmpty() ? "User script" : "Version " + sc.version;
+        if (old != null) v += old.version.isEmpty() ? " · installed already" : " · you have " + old.version;
+        ver.setText(v);
+        ver.setTextColor(DIM);
+        ver.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        names.addView(ver);
+        head.addView(names, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        box.addView(head);
+        if (!sc.description.isEmpty()) note(box, sc.description).setTextColor(FG);
+        // What it does, in plain words.
+        List<String> sites = UserScripts.siteNames(sc);
+        boolean every = sites.contains("Every website");
+        StringBuilder where = new StringBuilder();
+        for (int i = 0; i < sites.size() && i < 6; i++) where.append(i > 0 ? ", " : "").append(sites.get(i));
+        if (sites.size() > 6) where.append(" and ").append(sites.size() - 6).append(" more");
+        boolean more = !sc.connects.isEmpty() || !sc.requires.isEmpty();
+        sheetRow(box, R.drawable.ic_b_link, "Runs on", where.length() == 0 ? "No website listed" : where.toString(), null, null, true, !more);
+        if (!sc.connects.isEmpty()) {
+            String to = sc.connects.contains("*") ? "Any website" : android.text.TextUtils.join(", ", sc.connects.subList(0, Math.min(4, sc.connects.size()))) + (sc.connects.size() > 4 ? " and " + (sc.connects.size() - 4) + " more" : "");
+            sheetRow(box, R.drawable.ic_b_share, "Connects to", to, null, null, false, sc.requires.isEmpty());
+        }
+        if (!sc.requires.isEmpty()) sheetRow(box, R.drawable.ic_b_extension, "Loads", sc.requires.size() + (sc.requires.size() == 1 ? " extra library" : " extra libraries"), null, null, false, true);
+        // The warning, on amber.
+        LinearLayout warn = new LinearLayout(this);
+        warn.setGravity(Gravity.CENTER_VERTICAL);
+        warn.setPadding(dp(14), dp(10), dp(14), dp(10));
+        warn.setBackground(round(Color.rgb(0x33, 0x2A, 0x16), 14));
+        warn.addView(icon(R.drawable.ic_b_shield, Color.rgb(0xFB, 0xBF, 0x24), 22), new LinearLayout.LayoutParams(dp(24), dp(24)));
+        TextView wt = new TextView(this);
+        wt.setText("Install only scripts you trust. It can read and change " + (every ? "every page you open." : "the pages it runs on."));
+        wt.setTextColor(Color.rgb(0xFD, 0xE6, 0x8A));
+        wt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        wt.setPadding(dp(12), 0, 0, 0);
+        warn.addView(wt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        LinearLayout.LayoutParams wl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        wl.setMargins(0, dp(12), 0, dp(14));
+        box.addView(warn, wl);
+        // Cancel | Install.
+        LinearLayout btns = new LinearLayout(this);
+        btns.addView(sheetButton("Cancel", Color.rgb(0x2A, 0x2E, 0x37), FG, x -> d.dismiss()), sheetButtonAt(0));
+        String act = old == null ? "Install" : UserScripts.newer(sc.version, old.version) ? "Update" : "Install again";
+        btns.addView(sheetButton(act, ACCENT, Color.WHITE, x -> {
+            d.dismiss();
+            try {
+                UserScripts.save(this, text);
+                registerScriptsEverywhere();
+                Toast.makeText(this, "Installed: " + sc.name, Toast.LENGTH_SHORT).show();
+                web.reload();
+            } catch (Exception e) {
+                Toast.makeText(this, "Couldn't save it: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        }), sheetButtonAt(10));
+        box.addView(btns);
+        showSheet(d, box);
+    }
+
+    private TextView sheetButton(String text, int fill, int color, View.OnClickListener click) {
+        TextView b = new TextView(this);
+        b.setText(text);
+        b.setTextColor(color);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        b.setGravity(Gravity.CENTER);
+        b.setBackground(round(fill, 24));
+        b.setOnClickListener(click);
+        return b;
+    }
+
+    private LinearLayout.LayoutParams sheetButtonAt(int leftDp) {
+        LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(0, dp(48), 1);
+        l.leftMargin = dp(leftDp);
+        return l;
     }
 
     private static final int REQ_SCRIPT = 4202, REQ_BACKUP_SAVE = 4203, REQ_BACKUP_OPEN = 4204;
@@ -1575,12 +1664,25 @@ public class BrowserActivity extends Activity {
         List<UserScripts.Script> all = UserScripts.all(this);
         LinearLayout box = new LinearLayout(this);
         android.app.Dialog d = sheet(box, "User scripts");
+        // Those for the page that is open come first.
+        java.util.Collections.sort(all, (x, y) -> Boolean.compare(UserScripts.runsOn(y, pageUrl), UserScripts.runsOn(x, pageUrl)));
+        int live = 0;
+        for (UserScripts.Script x : all) if (x.enabled) live++;
+        if (!all.isEmpty()) note(box, all.size() + (all.size() == 1 ? " script" : " scripts") + " · " + live + " on");
         if (all.isEmpty()) note(box, "No scripts yet. Scripts change the pages they run on: remove ads, add buttons, download helpers and more.");
         for (int i = 0; i < all.size(); i++) {
             UserScripts.Script sc = all.get(i);
             int errs = errorsOf(sc.name).length();
-            String here = (UserScripts.runsOn(sc, pageUrl) ? " · runs on this page" : "") + (errs > 0 ? " · " + errs + (errs == 1 ? " error" : " errors") : "");
-            LinearLayout row = sheetRow(box, R.drawable.ic_b_code, sc.name, "v" + sc.version + here, null, null, i == 0, i == all.size() - 1);
+            LinearLayout row = sheetRow(box, R.drawable.ic_b_code, sc.name, scriptFacts(sc), null, null, i == 0, i == all.size() - 1);
+            LinearLayout words = (LinearLayout) row.getChildAt(1);
+            boolean here = sc.enabled && UserScripts.runsOn(sc, pageUrl);
+            if (here || errs > 0) {
+                TextView st = new TextView(this);
+                st.setText(errs > 0 ? errs + (errs == 1 ? " error" : " errors") + (here ? " · on this page" : "") : "Running on this page");
+                st.setTextColor(errs > 0 ? 0xFFFF8A8A : 0xFF4ADE80);
+                st.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                words.addView(st);
+            }
             if (row.getChildAt(0) instanceof android.widget.ImageView) scriptIcon(sc, (android.widget.ImageView) row.getChildAt(0));
             android.widget.Switch on = new android.widget.Switch(this);
             on.setChecked(sc.enabled);
@@ -1595,7 +1697,8 @@ public class BrowserActivity extends Activity {
                 web.reload();
             });
             row.addView(on);
-            android.widget.ImageView del = icon(R.drawable.ic_b_close, 0xFFFF6B6B, 22);
+            android.widget.ImageView del = icon(R.drawable.ic_b_delete, 0xFFFF6B6B, 22);
+            del.setPadding(dp(11), dp(11), dp(11), dp(11));
             del.setContentDescription("Delete");
             del.setOnClickListener(v -> new AlertDialog.Builder(this)
                     .setTitle("Delete \"" + sc.name + "\"?")
@@ -1661,6 +1764,20 @@ public class BrowserActivity extends Activity {
         }));
         note(box, "Back up saves a file: choose Google Drive in the save screen to keep it in the cloud. Scripts update by themselves once a day.");
         showSheet(d, box);
+    }
+
+    /** "imdb.com +1 · v2.6 · 53 KB · 14 days ago". */
+    private String scriptFacts(UserScripts.Script sc) {
+        List<String> sites = UserScripts.siteNames(sc);
+        String s = sites.isEmpty() ? "" : sites.get(0) + (sites.size() > 1 ? " +" + (sites.size() - 1) : "") + " · ";
+        if (!sc.version.isEmpty()) s += "v" + sc.version + " · ";
+        long n = sc.file == null ? 0 : sc.file.length();
+        s += n >= 1048576 ? String.format(Locale.ROOT, "%.1f MB", n / 1048576f) : Math.max(1, n / 1024) + " KB";
+        if (sc.file != null) {
+            long days = (System.currentTimeMillis() - sc.file.lastModified()) / 86400000L;
+            s += " · " + (days <= 0 ? "today" : days == 1 ? "yesterday" : days < 60 ? days + " days ago" : days / 30 + " months ago");
+        }
+        return s;
     }
 
     /** The ad blocker: on/off, its lists, update now. */
@@ -2041,16 +2158,16 @@ public class BrowserActivity extends Activity {
         android.app.Dialog d = sheet(box, sc.name);
         StringBuilder info = new StringBuilder();
         if (!sc.description.isEmpty()) info.append(sc.description).append("\n\n");
-        info.append("Version ").append(sc.version.isEmpty() ? "?" : sc.version);
+        info.append(scriptFacts(sc));
         info.append(sc.enabled ? " · on" : " · off");
         info.append(UserScripts.runsOn(sc, pageUrl) ? " · runs on this page" : "");
         note(box, info.toString());
         org.json.JSONArray errs = errorsOf(sc.name);
-        sheetRow(box, R.drawable.ic_b_code, "Edit the script", "Change its code, with colours", null, v -> {
+        sheetRow(box, R.drawable.ic_b_edit, "Edit the script", "Change its code, with colours", null, v -> {
             d.dismiss();
             editScript(sc);
         }, true, false);
-        sheetRow(box, R.drawable.ic_b_shield, "Errors", errs.length() == 0 ? "No errors so far" : errs.length() + " recent: tap to see them",
+        sheetRow(box, R.drawable.ic_b_warning, "Errors", errs.length() == 0 ? "No errors so far" : errs.length() + " recent: tap to see them",
                 null, errs.length() == 0 ? null : v -> {
                     d.dismiss();
                     errorsSheet(sc);
@@ -2060,7 +2177,7 @@ public class BrowserActivity extends Activity {
             startActivity(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain")
                     .putExtra(Intent.EXTRA_SUBJECT, sc.file.getName()).putExtra(Intent.EXTRA_TEXT, sc.source == null ? "" : sc.source), "Share " + sc.name));
         }, false, false);
-        sheetRow(box, R.drawable.ic_b_close, "Delete", "Remove this script", null, v -> new AlertDialog.Builder(this)
+        sheetRow(box, R.drawable.ic_b_delete, "Delete", "Remove this script", null, v -> new AlertDialog.Builder(this)
                 .setTitle("Delete \"" + sc.name + "\"?")
                 .setPositiveButton("Delete", (d2, w2) -> {
                     sc.file.delete();
@@ -2178,10 +2295,11 @@ public class BrowserActivity extends Activity {
         // ---- tools row ----
         LinearLayout tools = new LinearLayout(this);
         tools.setPadding(dp(8), 0, dp(8), dp(4));
-        android.widget.HorizontalScrollView toolScroll = new android.widget.HorizontalScrollView(this);
-        toolScroll.setHorizontalScrollBarEnabled(false);
-        toolScroll.addView(tools);
-        root.addView(toolScroll);
+        tools.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout top = new LinearLayout(this), all = new LinearLayout(this);
+        tools.addView(top);
+        tools.addView(all);
+        root.addView(tools);
         // ---- find bar (hidden until Find) ----
         LinearLayout findBar = new LinearLayout(this);
         findBar.setOrientation(LinearLayout.VERTICAL);
@@ -2398,63 +2516,124 @@ public class BrowserActivity extends Activity {
             Toast.makeText(this, "Replaced", Toast.LENGTH_SHORT).show();
         }));
         // Tool chips.
-        tools.addView(chip("↶ Undo", v -> {
+        editTool(top, R.drawable.ic_b_undo, "Undo", v -> {
             snapshot.run();
             if (undo.size() > 1) {
                 redo.add(undo.remove(undo.size() - 1));
                 restore.accept(undo.get(undo.size() - 1));
             }
-        }));
-        tools.addView(chip("↷ Redo", v -> {
+        });
+        editTool(top, R.drawable.ic_b_redo, "Redo", v -> {
             if (!redo.isEmpty()) {
                 String t = redo.remove(redo.size() - 1);
                 undo.add(t);
                 restore.accept(t);
             }
-        }));
-        tools.addView(chip("Find", v -> {
+        });
+        editTool(top, R.drawable.ic_b_search, "Find", v -> {
             boolean show = findBar.getVisibility() != View.VISIBLE;
             findBar.setVisibility(show ? View.VISIBLE : View.GONE);
             if (show) q.requestFocus();
-        }));
-        tools.addView(chip("✓ Check", v -> checkSyntax(code.getText().toString(), (msg, line) -> {
+        });
+        editTool(top, R.drawable.ic_b_check, "Check", v -> checkSyntax(code.getText().toString(), (msg, line) -> {
             if (line <= 0) {
                 Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
                 return;
             }
             new AlertDialog.Builder(this).setTitle("Line " + line).setMessage(msg)
                     .setPositiveButton("Go to line", (dd, w) -> goToLine(code, sv, line)).setNegativeButton("Close", null).show();
-        })));
-        tools.addView(chip("Go to line", v -> {
-            EditText n = new EditText(this);
-            n.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
-            new AlertDialog.Builder(this).setTitle("Go to line").setView(n).setPositiveButton("Go", (dd, w) -> {
-                try { goToLine(code, sv, Integer.parseInt(n.getText().toString().trim())); } catch (Exception ignored) {}
-            }).setNegativeButton("Cancel", null).show();
         }));
-        tools.addView(chip("Wrap", v -> {
-            wrap[0] = !wrap[0];
-            prefs.edit().putBoolean("editor_wrap", wrap[0]).apply();
-            applyLayout[0].run();
-        }));
-        tools.addView(chip("A−", v -> {
-            size[0] = Math.max(9f, size[0] - 1f);
-            prefs.edit().putFloat("editor_size", size[0]).apply();
-            applyLayout[0].run();
-        }));
-        tools.addView(chip("A+", v -> {
-            size[0] = Math.min(22f, size[0] + 1f);
-            prefs.edit().putFloat("editor_size", size[0]).apply();
-            applyLayout[0].run();
-        }));
-        tools.addView(chip("Top", v -> { sv.scrollTo(0, 0); code.setSelection(0); }));
-        tools.addView(chip("End", v -> { sv.post(() -> sv.fullScroll(View.FOCUS_DOWN)); code.setSelection(code.getText().length()); }));
-        tools.addView(chip("Select all", v -> { code.requestFocus(); code.selectAll(); }));
-        tools.addView(chip("Copy all", v -> {
-            android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-            if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("script", code.getText().toString()));
+        // The whole script at once; Undo brings any of it back.
+        java.util.function.Consumer<String> replaceAll = t -> {
+            snapshot.run();
+            restore.accept(t);
+            snapshot.run();
+        };
+        android.content.ClipboardManager clip = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        editTool(all, R.drawable.ic_b_copy, "Copy all", v -> {
+            clip.setPrimaryClip(android.content.ClipData.newPlainText("script", code.getText().toString()));
             Toast.makeText(this, "Script copied", Toast.LENGTH_SHORT).show();
-        }));
+        });
+        editTool(all, R.drawable.ic_b_paste, "Paste all", v -> {
+            android.content.ClipData c = clip.getPrimaryClip();
+            CharSequence t = c == null || c.getItemCount() == 0 ? null : c.getItemAt(0).coerceToText(this);
+            if (t == null || t.length() == 0) {
+                Toast.makeText(this, "Nothing is copied", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            replaceAll.accept(t.toString().replace("\r\n", "\n"));
+            Toast.makeText(this, "Replaced with the copied text. Undo brings the old one back.", Toast.LENGTH_SHORT).show();
+        });
+        editTool(all, R.drawable.ic_b_delete, "Clear all", v -> {
+            replaceAll.accept("");
+            Toast.makeText(this, "Cleared. Undo brings it back.", Toast.LENGTH_SHORT).show();
+        });
+        editTool(all, R.drawable.ic_b_select, "Select all", v -> {
+            code.requestFocus();
+            code.selectAll();
+        });
+        Runnable saveView = () -> {
+            prefs.edit().putBoolean("editor_wrap", wrap[0]).putFloat("editor_size", size[0]).apply();
+            applyLayout[0].run();
+        };
+        editTool(top, R.drawable.ic_b_more, "More", v -> {
+            LinearLayout box = new LinearLayout(this);
+            android.app.Dialog m = sheet(box, "Editor");
+            note(box, "Lines");
+            sheetRow(box, R.drawable.ic_b_code, "Comment or uncomment", "The line, or the lines selected", null, x -> {
+                m.dismiss();
+                snapshot.run();
+                int[] r = lineRange(code);
+                String part = code.getText().subSequence(r[0], r[1]).toString();
+                String[] lines = part.split("\n", -1);
+                boolean allOff = true;
+                for (String l : lines) if (!l.trim().isEmpty() && !l.trim().startsWith("//")) allOff = false;
+                StringBuilder o = new StringBuilder();
+                for (int i = 0; i < lines.length; i++) {
+                    String l = lines[i];
+                    if (allOff) l = l.replaceFirst("// ?", "");
+                    else if (!l.trim().isEmpty()) l = "// " + l;
+                    o.append(i > 0 ? "\n" : "").append(l);
+                }
+                code.getText().replace(r[0], r[1], o);
+                snapshot.run();
+            }, true, false);
+            sheetRow(box, R.drawable.ic_b_copy, "Copy the line down", null, null, x -> {
+                m.dismiss();
+                snapshot.run();
+                int[] r = lineRange(code);
+                code.getText().insert(r[1], "\n" + code.getText().subSequence(r[0], r[1]));
+                snapshot.run();
+            }, false, false);
+            sheetRow(box, R.drawable.ic_b_delete, "Delete the line", null, null, x -> {
+                m.dismiss();
+                snapshot.run();
+                int[] r = lineRange(code);
+                int len = code.getText().length();
+                if (r[1] < len) code.getText().delete(r[0], r[1] + 1);
+                else code.getText().delete(Math.max(0, r[0] - 1), r[1]);
+                snapshot.run();
+            }, false, true);
+            note(box, "Go to");
+            LinearLayout g = pairRow(box);
+            g.addView(tile(R.drawable.ic_b_up, "Top", x -> { m.dismiss(); sv.scrollTo(0, 0); code.setSelection(0); }));
+            g.addView(tile(R.drawable.ic_b_down, "End", x -> { m.dismiss(); code.setSelection(code.getText().length()); sv.post(() -> sv.fullScroll(View.FOCUS_DOWN)); }));
+            g.addView(tile(R.drawable.ic_b_search, "Line…", x -> {
+                m.dismiss();
+                EditText n = new EditText(this);
+                n.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+                new AlertDialog.Builder(this).setTitle("Go to line").setView(n).setPositiveButton("Go", (dd, w) -> {
+                    try { goToLine(code, sv, Integer.parseInt(n.getText().toString().trim())); } catch (Exception ignored) {}
+                }).setNegativeButton("Cancel", null).show();
+            }));
+            note(box, "View").setPadding(dp(6), dp(14), dp(6), dp(4));
+            LinearLayout z = new LinearLayout(this);
+            z.addView(sheetButton("A−", Color.rgb(0x2A, 0x2E, 0x37), FG, x -> { size[0] = Math.max(9f, size[0] - 1f); saveView.run(); }), sheetButtonAt(0));
+            z.addView(sheetButton("A+", Color.rgb(0x2A, 0x2E, 0x37), FG, x -> { size[0] = Math.min(22f, size[0] + 1f); saveView.run(); }), sheetButtonAt(8));
+            z.addView(sheetButton(wrap[0] ? "Wrap: on" : "Wrap: off", wrap[0] ? ACCENT : Color.rgb(0x2A, 0x2E, 0x37), wrap[0] ? Color.WHITE : FG, x -> { m.dismiss(); wrap[0] = !wrap[0]; saveView.run(); }), sheetButtonAt(8));
+            box.addView(z);
+            showSheet(m, box);
+        });
         sv.post(applyLayout[0]);
         where.run();
         back.setOnClickListener(v -> {
@@ -2489,6 +2668,38 @@ public class BrowserActivity extends Activity {
         android.view.Window w = d.getWindow();
         if (w != null) w.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         d.show();
+    }
+
+    /** An editor button: its icon over its name, an equal share of the row. */
+    private void editTool(LinearLayout row, int res, String label, View.OnClickListener click) {
+        LinearLayout b = new LinearLayout(this);
+        b.setOrientation(LinearLayout.VERTICAL);
+        b.setGravity(Gravity.CENTER);
+        b.setBackground(round(Color.rgb(0x2A, 0x2E, 0x37), 14));
+        b.addView(icon(res, FG, 20), new LinearLayout.LayoutParams(dp(20), dp(20)));
+        TextView t = new TextView(this);
+        t.setText(label);
+        t.setTextColor(DIM);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        t.setGravity(Gravity.CENTER);
+        t.setSingleLine(true);
+        t.setPadding(0, dp(2), 0, 0);
+        b.addView(t);
+        b.setContentDescription(label);
+        b.setOnClickListener(click);
+        LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(0, dp(50), 1);
+        l.setMargins(dp(3), dp(3), dp(3), dp(3));
+        row.addView(b, l);
+    }
+
+    /** Start and end of the whole lines the cursor or selection touches. */
+    private static int[] lineRange(EditText code) {
+        String t = code.getText().toString();
+        int a = Math.max(0, Math.min(code.getSelectionStart(), code.getSelectionEnd()));
+        int b = Math.max(0, Math.max(code.getSelectionStart(), code.getSelectionEnd()));
+        int s = a == 0 ? 0 : t.lastIndexOf('\n', a - 1) + 1;
+        int e = t.indexOf('\n', b);
+        return new int[]{s, e < 0 ? t.length() : e};
     }
 
     private void goToLine(EditText code, android.widget.ScrollView sv, int line) {
@@ -2877,29 +3088,15 @@ public class BrowserActivity extends Activity {
 
     private void showVideoSheet() {
         LinearLayout list = new LinearLayout(this);
-        list.setOrientation(LinearLayout.VERTICAL);
-        list.setPadding(dp(16), dp(8), dp(16), dp(16));
-        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
-        scroll.addView(list);
-        AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_NoActionBar)
-                .setView(scroll)
-                .create();
-
-        TextView head = new TextView(this);
-        head.setText("Download a video");
-        head.setTextColor(FG);
-        head.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        head.setTypeface(Typeface.DEFAULT_BOLD);
-        head.setPadding(0, dp(8), 0, dp(12));
-        list.addView(head);
-
+        android.app.Dialog dialog = sheet(list, "Download a video");
+        boolean youtube = hostOf(pageUrl).endsWith("youtube.com") || hostOf(pageUrl).endsWith("youtu.be");
         if (videoPage(pageUrl)) {
-            String page = pageUrl;
-            list.addView(chip("This video: pick the quality in Download Craft", true, v -> {
-                dialog.dismiss();
-                Platform.incoming.add("url\t" + page);
-                backToApp();
-            }));
+            pageVideo(list, dialog);
+            // YouTube's own pieces are no use by themselves.
+            if (youtube) {
+                showSheet(dialog, list);
+                return;
+            }
         }
         List<Map.Entry<String, String>> entries;
         synchronized (media) {
@@ -2916,12 +3113,11 @@ public class BrowserActivity extends Activity {
             found.add(f);
         }
         TextView wait = new TextView(this);
-        wait.setText(found.isEmpty() ? "No video yet: play it first." : "Reading the videos…");
+        wait.setText(!found.isEmpty() ? "Reading the videos…" : videoPage(pageUrl) ? "" : "No video yet: play it first.");
         wait.setTextColor(DIM);
         wait.setPadding(0, dp(6), 0, dp(6));
         list.addView(wait);
-        dialog.show();
-        dialog.getWindow().setBackgroundDrawable(round(BAR, 18));
+        showSheet(dialog, list);
 
         // Thumbnail once, shared by the cards.
         final Bitmap[] thumb = {null};
@@ -2966,7 +3162,154 @@ public class BrowserActivity extends Activity {
         }).start();
     }
 
-    private View card(Found f, Bitmap thumb, AlertDialog dialog) {
+    /** The video of the page that is open: its picture, title and qualities
+     *  with their sizes, read by the app; a tap downloads and the page stays. */
+    private void pageVideo(LinearLayout list, android.app.Dialog dialog) {
+        String page = pageUrl;
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout top = new LinearLayout(this);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        android.widget.ImageView img = new android.widget.ImageView(this);
+        img.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+        img.setBackground(round(Color.rgb(0x2A, 0x2E, 0x37), 10));
+        img.setClipToOutline(true);
+        top.addView(img, new LinearLayout.LayoutParams(dp(128), dp(72)));
+        LinearLayout words = new LinearLayout(this);
+        words.setOrientation(LinearLayout.VERTICAL);
+        words.setPadding(dp(12), 0, 0, 0);
+        TextView title = new TextView(this);
+        title.setTextColor(FG);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        title.setMaxLines(3);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        title.setText(pageTitle.replaceAll(" - YouTube$", ""));
+        words.addView(title);
+        TextView state = new TextView(this);
+        state.setTextColor(DIM);
+        state.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        state.setPadding(0, dp(4), 0, 0);
+        state.setText("Reading the qualities…");
+        words.addView(state);
+        top.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
+        card.addView(top);
+        LinearLayout grid = new LinearLayout(this);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        grid.setPadding(0, dp(10), 0, 0);
+        card.addView(grid);
+        list.addView(card);
+
+        // The app could not read it (or took too long): its own sheet can try.
+        Runnable elsewhere = () -> {
+            state.setText("The qualities could not be read.");
+            grid.addView(chip("Open it in Download Craft", true, v -> {
+                dialog.dismiss();
+                Platform.incoming.add("url\t" + page);
+                backToApp();
+            }));
+        };
+        String id = String.valueOf(System.nanoTime());
+        Platform.factsWaiting.put(id, answer -> {
+            if (!dialog.isShowing()) return;
+            try {
+                org.json.JSONObject o = new org.json.JSONObject(answer);
+                org.json.JSONArray q = o.getJSONArray("q");
+                if (q.length() == 0) {
+                    elsewhere.run();
+                    return;
+                }
+                String name = o.optString("title", "").trim(), thumb = o.optString("thumb", "");
+                if (!name.isEmpty()) title.setText(name);
+                loadInto(img, thumb);
+                state.setText("Tap a quality to download");
+                LinearLayout row = null;
+                for (int i = 0; i < q.length(); i++) {
+                    org.json.JSONObject one = q.getJSONObject(i);
+                    if (i % 2 == 0) {
+                        row = new LinearLayout(this);
+                        grid.addView(row, new LinearLayout.LayoutParams(-1, -2));
+                    }
+                    String key = one.optString("key"), label = one.optString("label");
+                    row.addView(quality(label, one.optString("size"), i == 0, v -> {
+                        dialog.dismiss();
+                        String ext = key.equals("mp3") || key.equals("m4a") || key.equals("aac") ? key : "mp4";
+                        String base = title.getText().toString().replaceAll("[\\\\/:*?\"<>|\\r\\n\\t]", " ").replaceAll("\\s+", " ").trim();
+                        if (base.length() > 120) base = base.substring(0, 120).trim();
+                        String file = base.isEmpty() ? "" : base + "." + ext;
+                        String cookie = hostOf(page).contains("youtu") ? "" : CookieManager.getInstance().getCookie(page);
+                        choosePlace(file.isEmpty() ? label : label + " · " + file, "dl\t" + page + "\t" + clean(file) + "\t" + page + "\t" + clean(cookie) + "\t\t" + page + "\t" + clean(thumb) + "\t" + key);
+                    }));
+                }
+                if (q.length() % 2 == 1 && row != null) {
+                    // An odd last one keeps its half of the row.
+                    LinearLayout.LayoutParams half = new LinearLayout.LayoutParams(0, 1, 1);
+                    half.setMargins(dp(4), 0, dp(4), 0);
+                    row.addView(new View(this), half);
+                }
+            } catch (Exception e) {
+                elsewhere.run();
+            }
+        });
+        String cookie = hostOf(page).contains("youtu") ? "" : CookieManager.getInstance().getCookie(page);
+        // YouTube's page already holds its qualities and sizes: read from its
+        // player, nothing more is asked of YouTube.
+        String js = "(function(){try{var p=document.querySelector('#movie_player'),r=p&&p.getPlayerResponse?p.getPlayerResponse():window.ytInitialPlayerResponse;"
+                + "var d=r.streamingData,k=['itag','mimeType','width','height','fps','bitrate','averageBitrate','contentLength','approxDurationMs','isDrc','audioTrack','targetDurationSec','type','drmFamilies'];"
+                + "return JSON.stringify({id:r.videoDetails.videoId,title:r.videoDetails.title,formats:(d.adaptiveFormats||[]).concat(d.formats||[]).map(function(f){var o={};k.forEach(function(n){if(f[n]!==undefined)o[n]=f[n]});return o})})"
+                + "}catch(e){return ''}})()";
+        web.evaluateJavascript(js, r -> {
+            String held = "";
+            try {
+                if (r != null && r.startsWith("\"")) held = new org.json.JSONArray("[" + r + "]").getString(0);
+            } catch (Exception ignored) {
+            }
+            Platform.incoming.add("facts\t" + id + "\t" + page + "\t" + clean(cookie) + "\t" + clean(held));
+        });
+        list.postDelayed(() -> {
+            if (Platform.factsWaiting.remove(id) != null && dialog.isShowing()) elsewhere.run();
+        }, 45000);
+    }
+
+    /** A quality: its name over its size. */
+    private View quality(String label, String size, boolean primary, View.OnClickListener click) {
+        LinearLayout b = new LinearLayout(this);
+        b.setOrientation(LinearLayout.VERTICAL);
+        b.setGravity(Gravity.CENTER);
+        b.setBackground(round(primary ? ACCENT : Color.rgb(0x2A, 0x2E, 0x37), 14));
+        TextView t = new TextView(this);
+        t.setText(label);
+        t.setTextColor(primary ? Color.WHITE : FG);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        t.setGravity(Gravity.CENTER);
+        t.setSingleLine(true);
+        b.addView(t);
+        if (!size.isEmpty()) {
+            TextView s = new TextView(this);
+            s.setText(size);
+            s.setTextColor(primary ? 0xFFDCE7FF : DIM);
+            s.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            s.setGravity(Gravity.CENTER);
+            b.addView(s);
+        }
+        b.setOnClickListener(click);
+        LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(0, dp(52), 1);
+        l.setMargins(dp(4), dp(4), dp(4), dp(4));
+        b.setLayoutParams(l);
+        return b;
+    }
+
+    private void loadInto(android.widget.ImageView img, String url) {
+        if (url.isEmpty()) return;
+        new Thread(() -> {
+            try (java.io.InputStream in = open(url, "").getInputStream()) {
+                Bitmap b = android.graphics.BitmapFactory.decodeStream(in);
+                runOnUiThread(() -> img.setImageBitmap(b));
+            } catch (Exception ignored) {
+            }
+        }).start();
+    }
+
+    private View card(Found f, Bitmap thumb, android.app.Dialog dialog) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(12), dp(12), dp(12), dp(12));
@@ -3059,8 +3402,72 @@ public class BrowserActivity extends Activity {
         String agent = web.getSettings().getUserAgentString();
         String line = "dl\t" + url + "\t" + clean(name) + "\t" + clean(referer) + "\t" + clean(cookie) + "\t" + clean(agent) + "\t" + clean(pageUrl)
                 + "\t" + clean(pageThumb.isEmpty() ? "" : resolve(pageUrl, pageThumb));
-        Platform.incoming.add(line);
-        Toast.makeText(this, "Downloading in Download Craft: " + name, Toast.LENGTH_SHORT).show();
+        choosePlace(name, line + "\t");
+    }
+
+    /** With a paired PC that answers now: this phone or the PC (else no question). {@code line}: the download, up to its quality. */
+    private void choosePlace(String name, String line) {
+        java.util.function.Consumer<String> go = pc -> {
+            Platform.incoming.add(line + "\t" + pc);
+            Toast.makeText(this, pc.isEmpty() ? "Downloading: " + name : "Sending to " + pc + ": " + name, Toast.LENGTH_SHORT).show();
+        };
+        String[] paired = Platform.pcs;
+        if (paired.length == 0) {
+            go.accept("");
+            return;
+        }
+        // Only those that are on and reachable: all asked at once, a second at most.
+        new Thread(() -> {
+            boolean[] on = new boolean[paired.length];
+            Thread[] asks = new Thread[paired.length];
+            for (int i = 0; i < paired.length; i++) {
+                int n = i;
+                asks[i] = new Thread(() -> on[n] = answers(paired[n].substring(paired[n].indexOf('\t') + 1)));
+                asks[i].start();
+            }
+            List<String> up = new ArrayList<>();
+            for (int i = 0; i < paired.length; i++) {
+                try {
+                    asks[i].join(1500);
+                } catch (InterruptedException ignored) {
+                }
+                if (on[i]) up.add(paired[i].split("\t")[0]);
+            }
+            runOnUiThread(() -> {
+                if (up.isEmpty() || isFinishing() || isDestroyed()) go.accept("");
+                else askPlace(name, up, go);
+            });
+        }).start();
+    }
+
+    /** Whether a computer's Remote control takes connections at {@code address} ("http://192.168.0.5:8765"). */
+    private static boolean answers(String address) {
+        Uri u = Uri.parse(address);
+        if (u.getHost() == null) return false;
+        try (java.net.Socket s = new java.net.Socket()) {
+            s.connect(new java.net.InetSocketAddress(u.getHost(), u.getPort() > 0 ? u.getPort() : 8765), 1000);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void askPlace(String name, List<String> pcs, java.util.function.Consumer<String> go) {
+        LinearLayout box = new LinearLayout(this);
+        android.app.Dialog d = sheet(box, "Where to download?");
+        note(box, name).setMaxLines(2);
+        sheetRow(box, R.drawable.ic_b_down, "Download on this phone", "Saved on this phone", null, v -> {
+            d.dismiss();
+            go.accept("");
+        }, true, false);
+        for (int i = 0; i < pcs.size(); i++) {
+            String pc = pcs.get(i);
+            sheetRow(box, R.drawable.ic_b_desktop, "Continue with PC", pc + " downloads it", null, v -> {
+                d.dismiss();
+                go.accept(pc);
+            }, false, i == pcs.size() - 1);
+        }
+        showSheet(d, box);
     }
 
     private static String clean(String s) {
@@ -3185,17 +3592,107 @@ public class BrowserActivity extends Activity {
         }
     }
 
+    /** The scripts that are on and run on the open page. */
+    private List<UserScripts.Script> pageScripts() {
+        List<UserScripts.Script> out = new java.util.ArrayList<>();
+        for (UserScripts.Script x : UserScripts.all(this)) if (x.enabled && UserScripts.runsOn(x, pageUrl)) out.add(x);
+        return out;
+    }
+
+    private void updateScriptsBtn() {
+        if (scriptsBtn == null) return;
+        List<UserScripts.Script> on = pageScripts();
+        scriptsBtn.setVisibility(on.isEmpty() ? View.GONE : View.VISIBLE);
+        if (on.isEmpty()) return;
+        setBadge(scriptsCount, on.size() > 9 ? "9+" : String.valueOf(on.size()), Color.rgb(0xDC, 0x26, 0x26));
+        scriptsBtn.setContentDescription(on.size() == 1 ? "1 script on this page" : on.size() + " scripts on this page");
+    }
+
+    /** What runs here: switches, the scripts' own commands, and the way to
+     *  the full list. A tap on a script opens it. */
+    private void pageScriptsSheet() {
+        List<UserScripts.Script> all = new java.util.ArrayList<>();
+        for (UserScripts.Script x : UserScripts.all(this)) if (UserScripts.runsOn(x, pageUrl)) all.add(x);
+        LinearLayout box = new LinearLayout(this);
+        android.app.Dialog d = sheet(box, "Scripts on this page");
+        for (int i = 0; i < all.size(); i++) {
+            UserScripts.Script sc = all.get(i);
+            int errs = errorsOf(sc.name).length();
+            LinearLayout row = sheetRow(box, R.drawable.ic_b_code, sc.name, errs > 0 ? errs + (errs == 1 ? " error" : " errors") : "v" + sc.version, null, v -> {
+                d.dismiss();
+                scriptSheet(sc);
+            }, i == 0, i == all.size() - 1);
+            if (row.getChildAt(0) instanceof android.widget.ImageView) scriptIcon(sc, (android.widget.ImageView) row.getChildAt(0));
+            android.widget.Switch on = new android.widget.Switch(this);
+            on.setChecked(sc.enabled);
+            on.setOnCheckedChangeListener((v, checked) -> {
+                File off = new File(sc.file.getPath() + ".off");
+                try {
+                    if (checked) off.delete(); else off.createNewFile();
+                } catch (Exception ignored) {
+                }
+                UserScripts.changed();
+                registerScriptsEverywhere();
+                updateScriptsBtn();
+                web.reload();
+            });
+            row.addView(on);
+        }
+        LinearLayout r = pairRow(box);
+        if (!gm.menuList().isEmpty()) r.addView(tile(R.drawable.ic_b_more, "Script commands", v -> {
+            d.dismiss();
+            scriptCommandsSheet();
+        }));
+        r.addView(tile(R.drawable.ic_b_extension, "All scripts", v -> {
+            d.dismiss();
+            scriptsDialog();
+        }));
+        showSheet(d, box);
+    }
+
     private void updateShield() {
+        updateScriptsBtn();
+        updateShieldOnly();
+    }
+
+    private void updateShieldOnly() {
         boolean on = prefs.getBoolean("block", true) && !prefs.getBoolean("allow:" + hostOf(pageUrl), false);
         int n = blocked.get();
-        shield.setText(on ? (n > 0 ? String.valueOf(n) : "") : "off");
-        shield.setTextColor(on ? FG : DIM);
-        android.graphics.drawable.Drawable ic = getDrawable(R.drawable.ic_b_shield);
-        if (ic != null) {
-            ic.setTint(on ? Color.rgb(0x4A, 0xDE, 0x80) : DIM);
-            ic.setBounds(0, 0, dp(20), dp(20));
-            shield.setCompoundDrawablesRelative(ic, null, null, null);
-        }
+        shieldIcon.setColorFilter(on ? Color.rgb(0x4A, 0xDE, 0x80) : DIM);
+        setBadge(shield, on ? (n > 99 ? "99+" : n > 0 ? String.valueOf(n) : "") : "off", Color.rgb(0x47, 0x4D, 0x5A));
+    }
+
+    /** The small number on an icon's lower right corner. */
+    private TextView badge() {
+        TextView b = new TextView(this);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setGravity(Gravity.CENTER);
+        b.setIncludeFontPadding(false);
+        b.setSingleLine(true);
+        b.setPadding(dp(4), 0, dp(4), 0);
+        b.setMinWidth(dp(16));
+        b.setVisibility(View.GONE);
+        return b;
+    }
+
+    private void setBadge(TextView b, String text, int fill) {
+        b.setText(text);
+        b.setBackground(round(fill, 8));
+        b.setVisibility(text.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
+    /** An icon in the middle of its button, with a badge that stays inside. */
+    private FrameLayout badged(View icon, TextView badge) {
+        FrameLayout f = new FrameLayout(this);
+        f.addView(icon, new FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER));
+        // From the middle of the icon to the right, however wide the number is.
+        FrameLayout.LayoutParams l = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(16), Gravity.START | Gravity.CENTER_VERTICAL);
+        l.setMargins(dp(27), dp(9), 0, 0);
+        l.setMarginStart(dp(27));
+        f.addView(badge, l);
+        return f;
     }
 
     private void shieldMenu() {
@@ -3258,6 +3755,7 @@ public class BrowserActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         if (intent.getData() != null) go(intent.getData().toString());
+        takeScript(intent);
     }
 
     @Override
@@ -3299,6 +3797,7 @@ public class BrowserActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        visible = false;
         saveTabs();
         CookieManager.getInstance().flush();
     }

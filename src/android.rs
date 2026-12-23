@@ -100,39 +100,173 @@ pub fn mux(video: &std::path::Path, audio: Option<&std::path::Path>, out: &std::
     }
 }
 
-/// The sound of `src` as an MP3 at `out`, without FFmpeg: Android's own
-/// decoder makes raw PCM (`to_pcm` in Platform.java), LAME encodes it at
-/// VBR V2 like the desktop. `progress` gets 0-99 as it goes.
+/// The sound of `src` as an MP3 at `out`, without FFmpeg, by LAME at VBR V2
+/// like the desktop. AAC (nearly every sound) is decoded here, about 30
+/// times quicker than by Android's decoder; anything else by Android's
+/// (`to_pcm` in Platform.java). `secs`: the sound's length when known.
+/// `progress` gets 0-99 as it goes.
 #[cfg(target_arch = "x86_64")]
-pub fn to_mp3(_src: &std::path::Path, _out: &std::path::Path, _progress: &dyn Fn(u32)) -> anyhow::Result<()> {
+pub fn to_mp3(_src: &std::path::Path, _out: &std::path::Path, _secs: f64, _progress: &dyn Fn(u32)) -> anyhow::Result<()> {
     anyhow::bail!("MP3 is not in the emulator build: pick M4A")
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-pub fn to_mp3(src: &std::path::Path, out: &std::path::Path, progress: &dyn Fn(u32)) -> anyhow::Result<()> {
-    use mp3lame_encoder::{Builder, FlushNoGap, InterleavedPcm, MonoPcm, Quality, VbrMode};
-    use std::io::{Read, Write};
-    let pcm = out.with_extension("pcm");
-    let facts = call("to_pcm", &[&src.to_string_lossy(), &pcm.to_string_lossy()]).unwrap_or_else(|| "error: the decoder did not answer".into());
-    if let Some(e) = facts.strip_prefix("error: ") {
-        anyhow::bail!("reading the sound failed: {e}");
+pub fn to_mp3(src: &std::path::Path, out: &std::path::Path, secs: f64, progress: &dyn Fn(u32)) -> anyhow::Result<()> {
+    let shown = std::cell::Cell::new(u32::MAX);
+    let show = |share: f64| {
+        let pct = (share * 100.0).clamp(0.0, 99.0) as u32;
+        if shown.replace(pct) != pct {
+            progress(pct);
+        }
+    };
+    let result = aac_to_mp3(src, out, &show).or_else(|e| {
+        log::info!("the app's own AAC reader: {e:#}; Android's decoder instead");
+        pcm_to_mp3(src, out, secs, &show)
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(out);
     }
-    let mut it = facts.split_whitespace().map(|v| v.parse::<u64>().unwrap_or(0));
-    let (rate, ch) = (it.next().unwrap_or(44100) as u32, it.next().unwrap_or(2).clamp(1, 2) as u8);
-    let result = (|| -> anyhow::Result<()> {
+    result
+}
+
+/// An MP3 being written: 16-bit samples in, frames out.
+#[cfg(not(target_arch = "x86_64"))]
+struct Mp3Out {
+    enc: mp3lame_encoder::Encoder,
+    ch: u8,
+    file: std::io::BufWriter<std::fs::File>,
+    buf: Vec<u8>,
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+impl Mp3Out {
+    fn new(out: &std::path::Path, rate: u32, ch: u8) -> anyhow::Result<Self> {
+        use mp3lame_encoder::{Builder, Quality, VbrMode};
         let mut b = Builder::new().ok_or_else(|| anyhow::anyhow!("LAME would not start"))?;
         b.set_num_channels(ch).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         b.set_sample_rate(rate).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         b.set_vbr_mode(VbrMode::Mtrh).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         b.set_vbr_quality(Quality::NearBest).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         b.set_quality(Quality::NearBest).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let mut enc = b.build().map_err(|e| anyhow::anyhow!("LAME: {e:?}"))?;
-        let total = std::fs::metadata(&pcm)?.len().max(1);
+        let enc = b.build().map_err(|e| anyhow::anyhow!("LAME: {e:?}"))?;
+        Ok(Self { enc, ch, file: std::io::BufWriter::new(std::fs::File::create(out)?), buf: Vec::new() })
+    }
+
+    /// Whole frames (one sample, or a left and right pair).
+    fn push(&mut self, samples: &[i16]) -> anyhow::Result<()> {
+        use mp3lame_encoder::{InterleavedPcm, MonoPcm};
+        use std::io::Write;
+        self.buf.clear();
+        self.buf.reserve(mp3lame_encoder::max_required_buffer_size(samples.len()));
+        if self.ch == 1 {
+            self.enc.encode_to_vec(MonoPcm(samples), &mut self.buf)
+        } else {
+            self.enc.encode_to_vec(InterleavedPcm(samples), &mut self.buf)
+        }
+        .map_err(|e| anyhow::anyhow!("LAME: {e:?}"))?;
+        self.file.write_all(&self.buf)?;
+        Ok(())
+    }
+
+    fn finish(mut self) -> anyhow::Result<()> {
+        use std::io::Write;
+        self.buf.clear();
+        self.buf.reserve(7200);
+        self.enc.flush_to_vec::<mp3lame_encoder::FlushNoGap>(&mut self.buf).map_err(|e| anyhow::anyhow!("LAME: {e:?}"))?;
+        self.file.write_all(&self.buf)?;
+        self.file.flush()?;
+        Ok(())
+    }
+}
+
+/// AAC in an M4A straight to MP3. Refuses what it does not read well (no
+/// AAC, more than two channels, or a low rate: HE-AAC, whose upper half it
+/// would leave out).
+#[cfg(not(target_arch = "x86_64"))]
+fn aac_to_mp3(src: &std::path::Path, out: &std::path::Path, show: &dyn Fn(f64)) -> anyhow::Result<()> {
+    use symphonia::core::{audio::SampleBuffer, codecs::DecoderOptions, errors::Error, formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint};
+    let len = std::fs::metadata(src)?.len().max(1) as f64;
+    let stream = MediaSourceStream::new(Box::new(std::fs::File::open(src)?), Default::default());
+    let mut format = symphonia::default::get_probe().format(&Hint::new(), stream, &FormatOptions::default(), &MetadataOptions::default())?.format;
+    let track = format.default_track().ok_or_else(|| anyhow::anyhow!("no sound in the file"))?.clone();
+    let mut dec = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
+    let mut mp3: Option<Mp3Out> = None;
+    let mut pcm: Vec<i16> = Vec::new();
+    let (mut read, mut good, mut bad) = (0u64, 0u64, 0u64);
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.into()),
+        };
+        if packet.track_id() != track.id {
+            continue;
+        }
+        read += packet.data.len() as u64;
+        let sound = match dec.decode(&packet) {
+            Ok(s) => s,
+            Err(Error::DecodeError(_)) => {
+                bad += 1;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let spec = *sound.spec();
+        if mp3.is_none() {
+            let ch = spec.channels.count();
+            anyhow::ensure!(spec.rate >= 32000 && (1..=2).contains(&ch), "{} Hz, {ch} channels", spec.rate);
+            mp3 = Some(Mp3Out::new(out, spec.rate, ch as u8)?);
+        }
+        let mut s = SampleBuffer::<i16>::new(sound.capacity() as u64, spec);
+        s.copy_interleaved_ref(sound);
+        pcm.extend_from_slice(s.samples());
+        good += 1;
+        if pcm.len() >= 1 << 17 {
+            if let Some(m) = &mut mp3 {
+                m.push(&pcm)?;
+            }
+            pcm.clear();
+            show(read as f64 / len);
+        }
+    }
+    anyhow::ensure!(good > 0 && bad * 100 <= good, "{bad} of {} pieces could not be read", good + bad);
+    let mut m = mp3.ok_or_else(|| anyhow::anyhow!("no sound in the file"))?;
+    if !pcm.is_empty() {
+        m.push(&pcm)?;
+    }
+    m.finish()
+}
+
+/// Any sound Android reads: first all of it to raw samples (the slow part,
+/// shown as the first 80%), then to MP3.
+#[cfg(not(target_arch = "x86_64"))]
+fn pcm_to_mp3(src: &std::path::Path, out: &std::path::Path, secs: f64, show: &dyn Fn(f64)) -> anyhow::Result<()> {
+    use std::io::Read;
+    const DECODE: f64 = 0.8;
+    let pcm = out.with_extension("pcm");
+    let result = (|| -> anyhow::Result<()> {
+        let facts = std::thread::scope(|s| {
+            let work = s.spawn(|| call("to_pcm", &[&src.to_string_lossy(), &pcm.to_string_lossy()]));
+            while !work.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                if secs > 0.0 {
+                    let got = std::fs::metadata(&pcm).map(|m| m.len()).unwrap_or(0) as f64;
+                    show((got / (secs * 48000.0 * 4.0)).min(1.0) * DECODE);
+                }
+            }
+            work.join().ok().flatten()
+        })
+        .unwrap_or_else(|| "error: the decoder did not answer".into());
+        if let Some(e) = facts.strip_prefix("error: ") {
+            anyhow::bail!("reading the sound failed: {e}");
+        }
+        let mut it = facts.split_whitespace().map(|v| v.parse::<u64>().unwrap_or(0));
+        let (rate, ch) = (it.next().unwrap_or(44100) as u32, it.next().unwrap_or(2).clamp(1, 2) as u8);
+        let mut mp3 = Mp3Out::new(out, rate, ch)?;
+        let total = std::fs::metadata(&pcm)?.len().max(1) as f64;
         let mut input = std::io::BufReader::new(std::fs::File::open(&pcm)?);
-        let mut output = std::io::BufWriter::new(std::fs::File::create(out)?);
-        let mut raw = vec![0u8; 1 << 20];
-        let mut mp3 = Vec::with_capacity(1 << 20);
-        let (mut done, mut shown) = (0u64, u32::MAX);
+        let mut raw = vec![0u8; 1 << 18];
+        let mut done = 0u64;
         loop {
             // Whole frames only (2 bytes a sample, `ch` samples a frame).
             let mut n = 0;
@@ -148,33 +282,13 @@ pub fn to_mp3(src: &std::path::Path, out: &std::path::Path, progress: &dyn Fn(u3
                 break;
             }
             let samples: Vec<i16> = raw[..n].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
-            mp3.clear();
-            mp3.reserve(mp3lame_encoder::max_required_buffer_size(samples.len()));
-            if ch == 1 {
-                enc.encode_to_vec(MonoPcm(&samples), &mut mp3)
-            } else {
-                enc.encode_to_vec(InterleavedPcm(&samples), &mut mp3)
-            }
-            .map_err(|e| anyhow::anyhow!("LAME: {e:?}"))?;
-            output.write_all(&mp3)?;
+            mp3.push(&samples)?;
             done += n as u64;
-            let pct = (done * 100 / total).min(99) as u32;
-            if pct != shown {
-                shown = pct;
-                progress(pct);
-            }
+            show(DECODE + (1.0 - DECODE) * done as f64 / total);
         }
-        mp3.clear();
-        mp3.reserve(7200);
-        enc.flush_to_vec::<FlushNoGap>(&mut mp3).map_err(|e| anyhow::anyhow!("LAME: {e:?}"))?;
-        output.write_all(&mp3)?;
-        output.flush()?;
-        Ok(())
+        mp3.finish()
     })();
     let _ = std::fs::remove_file(&pcm);
-    if result.is_err() {
-        let _ = std::fs::remove_file(out);
-    }
     result
 }
 
@@ -273,9 +387,14 @@ fn background() {
     let mut last_tick = Instant::now();
     let mut last_notice = Instant::now() - Duration::from_secs(5);
     let mut notice_sig = String::new();
+    let mut pcs_sig = None;
     loop {
         std::thread::sleep(Duration::from_millis(400));
         let incoming = call("take_incoming", &[]);
+        // A script dropped on a paired PC: the browser asks to install it.
+        for (text, from) in crate::remote::take_scripts() {
+            let _ = call("script", &[&text, &from]);
+        }
         let idle = now_ms().saturating_sub(LAST_FRAME.load(Ordering::Relaxed)) > 1500;
         let Some(mut g) = app_lock() else { continue };
         if let Some(lines) = incoming {
@@ -299,6 +418,13 @@ fn background() {
         let notice = g.0.droid_notice();
         let done = g.0.droid_finished();
         drop(g);
+        // The browser offers the paired computers too.
+        let pcs: Vec<String> = crate::sendto::computers().into_iter().map(|c| format!("{}\t{}", c.name.replace(['\t', '\n'], " "), c.address)).collect();
+        let pcs = Some(pcs.join("\n"));
+        if pcs != pcs_sig {
+            let _ = call("pcs", &[pcs.as_deref().unwrap_or("")]);
+            pcs_sig = pcs;
+        }
         let sig = format!("{notice:?}");
         if sig != notice_sig {
             notice_sig = sig;

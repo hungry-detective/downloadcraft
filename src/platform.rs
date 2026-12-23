@@ -1006,7 +1006,7 @@ impl Drop for HelperProcessTree {
 pub fn drag_files_out(files: &[PathBuf]) {
     use windows_sys::Win32::System::Ole::{OleInitialize, DROPEFFECT_COPY, DROPEFFECT_LINK};
     use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
-    use windows_sys::Win32::UI::Shell::{ILFree, SHCreateDataObject, SHDoDragDrop, SHParseDisplayName};
+    use windows_sys::Win32::UI::Shell::{BHID_DataObject, ILFree, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHParseDisplayName};
     // IID_IDataObject {0000010e-0000-0000-C000-000000000046}
     const IID_IDATAOBJECT: windows_sys::core::GUID = windows_sys::core::GUID {
         data1: 0x0000_010e,
@@ -1033,13 +1033,33 @@ pub fn drag_files_out(files: &[PathBuf]) {
         if !pidls.is_empty() {
             let list: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| *p as *const ITEMIDLIST).collect();
             let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
-            // Absolute item lists with no parent folder: the desktop's.
-            if SHCreateDataObject(std::ptr::null(), list.len() as u32, list.as_ptr(), std::ptr::null_mut(), &IID_IDATAOBJECT, &mut data) == 0
-                && !data.is_null()
-            {
+            // The shell's own object for these files. (SHCreateDataObject
+            // from full paths made one without a file list, CF_HDROP, and
+            // Explorer had nothing to copy.)
+            let mut array: *mut std::ffi::c_void = std::ptr::null_mut();
+            if SHCreateShellItemArrayFromIDLists(list.len() as u32, list.as_ptr(), &mut array) == 0 && !array.is_null() {
+                // IShellItemArray: IUnknown's three, then BindToHandler.
+                type Bind = unsafe extern "system" fn(
+                    *mut std::ffi::c_void,
+                    *mut std::ffi::c_void,
+                    *const windows_sys::core::GUID,
+                    *const windows_sys::core::GUID,
+                    *mut *mut std::ffi::c_void,
+                ) -> i32;
+                let vtbl = *(array as *const *const usize);
+                let bind: Bind = std::mem::transmute(*vtbl.add(3));
+                if bind(array, std::ptr::null_mut(), &BHID_DataObject, &IID_IDATAOBJECT, &mut data) != 0 {
+                    data = std::ptr::null_mut();
+                }
+                let release: extern "system" fn(*mut std::ffi::c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
+                release(array);
+            }
+            if !data.is_null() {
                 let mut effect = 0u32;
                 // No drop source of our own: the shell supplies the standard one.
+                crate::linkdrop::own_drag(true);
                 let _ = SHDoDragDrop(hwnd as _, data, std::ptr::null_mut(), DROPEFFECT_COPY | DROPEFFECT_LINK, &mut effect);
+                crate::linkdrop::own_drag(false);
                 // IUnknown::Release is the third entry of the object's table.
                 let vtbl = *(data as *const *const usize);
                 let release: extern "system" fn(*mut std::ffi::c_void) -> u32 = std::mem::transmute(*vtbl.add(2));

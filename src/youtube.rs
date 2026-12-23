@@ -838,6 +838,34 @@ fn remember_sizes(id: &str, player: &Value) {
     }
 }
 
+/// [`video_facts`] from the player answer the browser's own page holds
+/// (`{"id","title","formats":[…]}`): nothing is asked of YouTube, so it works
+/// while YouTube refuses this network's requests. `None` when it is another
+/// video's (the page moved on) or names no picture.
+#[allow(dead_code)]
+pub fn facts_from_page(page_url: &str, page: &str) -> Option<(String, Vec<u64>)> {
+    let id = crate::engine::youtube_id(page_url)?;
+    let v: Value = serde_json::from_str(page).ok()?;
+    if v.get("id")?.as_str()? != id {
+        return None;
+    }
+    let mut formats = v.get("formats")?.as_array()?.clone();
+    for f in &mut formats {
+        // The page plays through one address of its own and leaves the
+        // formats' out; only their sizes are read here.
+        if let Some(o) = f.as_object_mut() {
+            o.insert("url".into(), Value::from("page"));
+        }
+    }
+    let player = json!({ "streamingData": { "adaptiveFormats": formats } });
+    let sides = sides_of(&player);
+    if sides.is_empty() {
+        return None;
+    }
+    remember_sizes(&id, &player);
+    Some((v.get("title").and_then(Value::as_str).unwrap_or("").trim().to_string(), sides))
+}
+
 /// The size of quality `side` (0 = sound alone) of the video at `page_url`,
 /// when its qualities were read (the Add sheet's chips show it).
 pub fn known_size(page_url: &str, side: u64) -> Option<u64> {
@@ -1161,6 +1189,21 @@ mod tests {
         let u = unlocked(&f, &solved).unwrap();
         assert!(u.contains("n=XYZ") && u.contains("sig=OK") && !u.contains("n=abc"), "{u}");
         assert_eq!(challenges(&[f]), (vec!["abc".to_string()], vec!["SIG".to_string()]));
+    }
+
+    #[test]
+    fn a_pages_own_player_names_qualities_and_sizes() {
+        let page = r#"{"id":"abcdefghijk","title":" A song ","formats":[
+            {"itag":137,"mimeType":"video/mp4; codecs=\"avc1.640028\"","width":1920,"height":1080,"bitrate":9,"contentLength":"9000"},
+            {"itag":136,"mimeType":"video/mp4; codecs=\"avc1.4d401f\"","width":1280,"height":720,"bitrate":5,"contentLength":"5000"},
+            {"itag":140,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":1,"contentLength":"1000"}]}"#;
+        let link = "https://m.youtube.com/watch?v=abcdefghijk";
+        assert_eq!(facts_from_page(link, page), Some(("A song".to_string(), vec![1080, 720])));
+        assert_eq!(known_size(link, 1080), Some(10000));
+        assert_eq!(known_size(link, 720), Some(6000));
+        assert_eq!(known_size(link, 0), Some(1000));
+        assert!(facts_from_page("https://m.youtube.com/watch?v=zzzzzzzzzzz", page).is_none());
+        assert!(facts_from_page(link, "").is_none());
     }
 
     #[test]

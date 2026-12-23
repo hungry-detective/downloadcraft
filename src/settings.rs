@@ -38,7 +38,7 @@ const PANES: &[(&str, &str)] = &[
 /// Rail index of the Remote control page (its cards are drawn by the
 /// Appearance page's code, which leaves them out on its own page).
 const PANE_REMOTE: usize = 10;
-const REMOTE_CARDS: &[&str] = &["Remote control", "Send to another computer", "AI assistants"];
+const REMOTE_CARDS: &[&str] = &["Remote control", "Add a device", "My devices", "Send to another computer", "Port, HTTPS and shortcuts", "AI assistants"];
 
 /// Classic (the IDM-style layout): Settings is a tabbed Options dialog with
 /// group boxes, check boxes and plain buttons. Set each frame from the look.
@@ -1133,7 +1133,7 @@ fn build_app(pane: usize) -> SettingsApp {
     let mut app = SettingsApp {
         portable_note: None,
         pane,
-        idm_page: std::env::var("DOWNLOAD_CRAFT_OPTIONS_PAGE").ok().and_then(|v| v.parse().ok()).filter(|p: &usize| *p < 9).unwrap_or(0),
+        idm_page: std::env::var("DOWNLOAD_CRAFT_OPTIONS_PAGE").ok().and_then(|v| v.parse().ok()).filter(|p: &usize| *p < IDM_PAGES.len()).unwrap_or(if pane == PANE_REMOTE { IDM_PAGES.len() - 1 } else { 0 }),
         idm_sub: None,
         idm: IdmState::default(),
         find: std::env::var("DOWNLOAD_CRAFT_FIND").unwrap_or_default(),
@@ -1502,7 +1502,12 @@ impl eframe::App for SettingsApp {
                         INDEXING.with(|c| c.set(Some(i)));
                         match i {
                             0 => skip_cards(REMOTE_CARDS, || self.pane_appearance(ui)),
-                            PANE_REMOTE => only_cards(REMOTE_CARDS, || self.pane_appearance(ui)),
+                            PANE_REMOTE => {
+                                h2(ui, "Remote control");
+                                // Up into the room Appearance's own (hidden) heading keeps.
+                                ui.add_space(-26.0);
+                                only_cards(REMOTE_CARDS, || self.pane_appearance(ui))
+                            }
                             1 => self.pane_progress_bar(ui),
                             2 => self.pane_complete_window(ui),
                             3 => self.pane_engine(ui),
@@ -1624,7 +1629,12 @@ impl eframe::App for SettingsApp {
                         ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
                         match pane {
                             0 => skip_cards(REMOTE_CARDS, || self.pane_appearance(ui)),
-                            PANE_REMOTE => only_cards(REMOTE_CARDS, || self.pane_appearance(ui)),
+                            PANE_REMOTE => {
+                                h2(ui, "Remote control");
+                                // Up into the room Appearance's own (hidden) heading keeps.
+                                ui.add_space(-26.0);
+                                only_cards(REMOTE_CARDS, || self.pane_appearance(ui))
+                            }
                             1 => self.pane_progress_bar(ui),
                             2 => self.pane_complete_window(ui),
                             3 => self.pane_engine(ui),
@@ -1945,7 +1955,12 @@ impl SettingsApp {
                                 5 => self.idm_proxy(ui),
                                 6 => self.idm_logins(ui),
                                 7 => self.idm_dialup(ui),
-                                _ => self.idm_sounds(ui),
+                                8 => self.idm_sounds(ui),
+                                _ => {
+                                    // Up into the room Appearance's hidden texts keep.
+                                    ui.add_space(-10.0);
+                                    only_cards(REMOTE_CARDS, || self.pane_appearance(ui))
+                                }
                             }
                         }
                         ui.add_space(8.0);
@@ -2042,7 +2057,7 @@ impl SettingsApp {
         if c_row_btn(ui, "Customize helper programs (yt-dlp, FFmpeg)", "Edit…", true) {
             self.idm_sub = Some(1);
         }
-        if c_row_btn(ui, "Customize updates, remote control and AI assistants", "Edit…", true) {
+        if c_row_btn(ui, "Customize updates", "Edit…", true) {
             self.idm_sub = Some(2);
         }
     }
@@ -2821,6 +2836,7 @@ const IDM_PAGES: &[(&str, &str, &str)] = &[
     ("Sites Logins", "\u{e73c}", "User names and passwords for servers/sites"),
     ("Dial Up / VPN", "\u{e62f}", "Dial up / VPN settings"),
     ("Sounds", "\u{e050}", "Sound settings"),
+    ("Remote control", "\u{e328}", "Phones, other computers, AI assistants"),
 ];
 /// Pages opened from buttons on the others: (subject, picture).
 const IDM_SUBS: &[(&str, &str)] = &[
@@ -2916,6 +2932,9 @@ fn phone_remote_page(ui: &mut Ui) {
         if on != crate::model::ui_pref_bool("remote_enabled", false) {
             crate::model::ui_pref_set_bool("remote_enabled", on);
         }
+        if !on {
+            return;
+        }
         ui.add_space(6.0);
         let mut mine = crate::model::ui_pref_str("device_name", "");
         let shown = crate::sendto::this_computer();
@@ -2939,6 +2958,9 @@ fn phone_remote_page(ui: &mut Ui) {
         }
     });
 
+    if !crate::model::ui_pref_bool("remote_enabled", false) {
+        return;
+    }
     let pcs = crate::sendto::computers();
     if !pcs.is_empty() {
         let mut open = true;
@@ -3110,16 +3132,235 @@ fn qr_box(ui: &mut Ui, text: &str, side: f32) {
     }
 }
 
-/// Settings → Remote control → "Send to another computer": pair with
-/// another Download Craft by its address and pairing code; paired ones
-/// appear in each download's right-click menu under "Send to".
+
+/// `label` in the middle of `r`: its capitals are centred, not the font's
+/// line box (which sits low and made labels look off).
+fn centred(p: &egui::Painter, r: Rect, label: &str, font: egui::FontId, col: Color32) {
+    let sz = crate::shaped::measure(p, label, &font, None);
+    let mut at = r.center() - sz / 2.0;
+    if !crate::shaped::needs_shaping(label) {
+        let cap = p.layout_no_wrap("H".into(), font.clone(), col);
+        at.y = r.center().y - cap.mesh_bounds.center().y;
+    }
+    crate::shaped::paint(p, at, label, &font, col, None);
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Btn {
+    Plain,
+    Primary,
+    Danger,
+}
+
+/// A button filling exactly `r`.
+fn btn_at(ui: &mut Ui, r: Rect, salt: impl std::hash::Hash, label: &str, kind: Btn) -> bool {
+    let t = tok();
+    let label = crate::i18n::t(label);
+    let resp = ui.interact(r, ui.id().with(("btn_at", salt)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hov = resp.hovered();
+    let red = Color32::from_rgb(0xEF, 0x44, 0x44);
+    let (fill, bd, fg) = match kind {
+        Btn::Primary => (if hov { t.accent_hi } else { t.accent }, t.accent, Color32::WHITE),
+        Btn::Danger => (if hov { red.gamma_multiply(0.18) } else { t.btn }, if hov { red } else { t.btn_bd }, red),
+        Btn::Plain => (if hov { t.btn_hover } else { t.btn }, t.btn_bd, t.text),
+    };
+    let p = ui.painter();
+    p.rect(r, if classic() { 2.0 } else { 6.0 }, fill, Stroke::new(1.0_f32, bd), StrokeKind::Inside);
+    centred(p, r, label, reg(11.0), fg);
+    resp.clicked()
+}
+
+/// Settings → Remote control on the PC: a switch, then (while it is on)
+/// one card each for adding a device, the devices, another computer, and
+/// the rarely needed rest.
+fn remote_page(ui: &mut Ui, port_text: &mut String, phone_key: &mut Option<String>) {
+    // Not on this page (Appearance skips these cards): no gaps either.
+    if card_hidden("Remote control") {
+        return;
+    }
+    let t = tok();
+    let was_on = crate::model::ui_pref_bool("remote_enabled", false);
+    let mut on = was_on;
+    let mut open = true;
+    card(ui, "Remote control", None, &mut open, |ui| {
+        switch_row(ui, "remote_enabled", &mut on, "Connect a phone or another computer", "Send downloads both ways and control this PC from your phone, on the same Wi-Fi.");
+    });
+    if on != was_on {
+        crate::model::ui_pref_set_bool("remote_enabled", on);
+        if on && crate::remote::current_code().is_none() {
+            crate::remote::new_code();
+        }
+    }
+    if !on {
+        return;
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs(5));
+    let https = crate::model::ui_pref_bool("remote_https", false);
+    let port = port_text.trim().parse::<u16>().ok().filter(|p| *p >= 1024).unwrap_or(crate::remote::DEFAULT_PORT);
+    let host = crate::remote::lan_address().unwrap_or_else(|| "this-computer".into());
+    let base = format!("{}://{host}:{port}", if https { "https" } else { "http" });
+
+    // ---- Add a device: QR | code | New code ----
+    ui.add_space(8.0);
+    let mut open = true;
+    card(ui, "Add a device", None, &mut open, |ui| {
+        let w = ui.available_width();
+        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 104.0), Sense::hover());
+        let mut x = r.left();
+        let code = crate::remote::current_code();
+        if let Some(link) = crate::remote::pair_link().filter(|_| code.is_some()) {
+            let q = Rect::from_min_size(r.min, Vec2::splat(104.0));
+            qr_box(&mut ui.new_child(egui::UiBuilder::new().max_rect(q)), &link, 104.0);
+            x = q.right() + 16.0;
+        }
+        let bw = 92.0;
+        let btn = Rect::from_center_size(egui::pos2(r.right() - bw / 2.0, r.center().y), Vec2::new(bw, 30.0));
+        let text_w = (btn.left() - 12.0 - x).max(60.0);
+        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(egui::pos2(x, r.top() + 8.0), Vec2::new(text_w, 90.0))).layout(egui::Layout::top_down(egui::Align::Min)));
+        c.spacing_mut().item_spacing.y = 5.0;
+        match &code {
+            Some((code, left)) => {
+                wrapped(&mut c, &format!("{} {}", &code[..code.len() / 2], &code[code.len() / 2..]), semi(24.0), t.accent);
+                wrapped(&mut c, "Scan the picture with the phone app, or type this code there.", reg(10.5), t.text);
+                wrapped(&mut c, &format!("Works once, for {} more min", (left + 59) / 60), reg(10.0), t.muted);
+            }
+            None => {
+                wrapped(&mut c, "Press Show code to add a phone or computer", semi(12.0), t.text);
+                wrapped(&mut c, "On the phone: Settings, Remote control, Scan QR code.", reg(10.5), t.text2);
+            }
+        }
+        if btn_at(ui, btn, "new_code", if code.is_some() { "New code" } else { "Show code" }, if code.is_some() { Btn::Plain } else { Btn::Primary }) {
+            crate::remote::new_code();
+        }
+    });
+
+    // ---- My devices: one row for each, whichever way it was paired ----
+    struct Dev {
+        name: String,
+        added: String,
+        keys: Vec<String>,
+        address: Option<String>,
+    }
+    let mut devs: Vec<Dev> = Vec::new();
+    for d in crate::remote::load().devices {
+        match devs.iter_mut().find(|x| x.name == d.name) {
+            Some(x) => x.keys.push(d.token_sha),
+            None => devs.push(Dev { name: d.name, added: d.added, keys: vec![d.token_sha], address: None }),
+        }
+    }
+    for c in crate::sendto::computers() {
+        match devs.iter_mut().find(|x| x.name == c.name && x.address.is_none()) {
+            Some(x) => x.address = Some(c.address),
+            None => devs.push(Dev { name: c.name, added: String::new(), keys: Vec::new(), address: Some(c.address) }),
+        }
+    }
+    if !devs.is_empty() {
+        ui.add_space(8.0);
+        let mut open = true;
+        card(ui, "My devices", None, &mut open, |ui| {
+            let rn_id = egui::Id::new("remote_rename");
+            let mut renaming: Option<(String, String)> = ui.data(|d| d.get_temp(rn_id)).flatten();
+            for (i, d) in devs.iter().enumerate() {
+                let w = ui.available_width();
+                let (r, _) = ui.allocate_exact_size(Vec2::new(w, 64.0), Sense::hover());
+                if i > 0 {
+                    ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0_f32, t.border));
+                }
+                let (bw, bh) = (84.0, 26.0);
+                let up = Rect::from_min_size(egui::pos2(r.right() - bw, r.center().y - bh - 2.0), Vec2::new(bw, bh));
+                let down = up.translate(Vec2::new(0.0, bh + 4.0));
+                let left = Rect::from_min_max(egui::pos2(r.left(), r.center().y - 26.0), egui::pos2(up.left() - 12.0, r.center().y + 26.0));
+                let editing = renaming.as_ref().is_some_and(|(n, _)| *n == d.name);
+                if editing {
+                    let mut text = renaming.as_ref().map(|(_, x)| x.clone()).unwrap_or_default();
+                    let field = Rect::from_center_size(left.center(), Vec2::new(left.width(), 30.0));
+                    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(field));
+                    input_box(&mut c, "remote_rename_in", &mut text, field.width(), false, false, "Name");
+                    let save = btn_at(ui, up, ("save", i), "Save", Btn::Primary) || ui.input(|k| k.key_pressed(egui::Key::Enter));
+                    if save {
+                        for k in &d.keys {
+                            crate::remote::rename_device(k, &text);
+                        }
+                        if let Some(a) = &d.address {
+                            crate::sendto::rename(a, &text);
+                        }
+                        renaming = None;
+                    } else if btn_at(ui, down, ("cancel", i), "Cancel", Btn::Plain) {
+                        renaming = None;
+                    } else {
+                        renaming = Some((d.name.clone(), text));
+                    }
+                } else {
+                    let sub = match (&d.address, d.keys.is_empty()) {
+                        (Some(_), false) => "Sends and receives".to_string(),
+                        (Some(_), true) => "This PC can send to it".to_string(),
+                        (None, _) => format!("Controls this PC, paired {}", d.added),
+                    };
+                    device_row(&mut ui.new_child(egui::UiBuilder::new().max_rect(left)), &d.name, &sub);
+                    if btn_at(ui, up, ("rename", i), "Rename", Btn::Plain) {
+                        renaming = Some((d.name.clone(), d.name.clone()));
+                    }
+                    if btn_at(ui, down, ("remove", i), "Remove", Btn::Danger) {
+                        for k in &d.keys {
+                            crate::remote::remove_device(k);
+                        }
+                        if let Some(a) = &d.address {
+                            crate::sendto::forget(a);
+                        }
+                    }
+                }
+            }
+            ui.data_mut(|d| d.insert_temp(rn_id, renaming));
+        });
+    }
+
+    // ---- Another computer (folded) ----
+    ui.add_space(8.0);
+    let mut open = false;
+    card(ui, "Send to another computer", None, &mut open, |ui| send_to_ui(ui));
+
+    // ---- The rest (folded) ----
+    ui.add_space(8.0);
+    let mut open = false;
+    card(ui, "Port, HTTPS and shortcuts", None, &mut open, |ui| {
+        let mut c = field_row(ui, "remote_port", "Port", None, Some("1024 to 65535. Allow it through the firewall if Windows asks."));
+        input_box(&mut c, "remote_port_in", port_text, 120.0, true, false, &crate::remote::DEFAULT_PORT.to_string());
+        let mut https_on = https;
+        switch_row(ui, "remote_https", &mut https_on, "Use HTTPS", "Encrypts the page with this computer's own certificate. The phone warns once: check the fingerprint matches.");
+        if https_on != https {
+            crate::model::ui_pref_set_bool("remote_https", https_on);
+        }
+        if https {
+            if let Some(fp) = crate::remote::fingerprint() {
+                ui.add(egui::Label::new(egui::RichText::new(format!("Fingerprint (SHA-256): {fp}")).font(reg(9.5)).color(t.muted)).selectable(true).wrap());
+            }
+        }
+        ui.add_space(10.0);
+        sec_head(ui, "Without the app");
+        ui.add(egui::Label::new(egui::RichText::new(format!("Open {base}/ in any phone's browser and type the code.")).font(reg(10.5)).color(t.text2)).selectable(true).wrap());
+        ui.add_space(6.0);
+        wrapped(ui, "For a Share menu entry (iPhone Shortcuts, Android HTTP Shortcuts), make a key:", reg(10.5), t.text2);
+        ui.add_space(6.0);
+        if button(ui, "Make a shortcut key", false).clicked() {
+            *phone_key = Some(crate::remote::new_shortcut_key("Phone shortcut"));
+        }
+        if let Some(key) = phone_key.as_ref() {
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(egui::RichText::new(format!("Key:  {key}")).font(egui::FontId::monospace(11.0)).color(t.accent)).selectable(true));
+            hint(ui, "Shown once: copy it now. It appears under My devices as \"Phone shortcut\".");
+            wrapped(ui, &format!("Request: POST {base}/api/add, header Authorization = Bearer <key>, JSON body {{\"url\": \"<the shared link>\"}}."), reg(10.5), t.text);
+        }
+    });
+    ui.add_space(8.0);
+}
+
+/// "Send to another computer": this one's name, copied links, and pairing
+/// with a device that shows its code. The paired ones are under My devices.
 fn send_to_ui(ui: &mut Ui) {
     let t = tok();
     let id = egui::Id::new("sendto_form");
     let (mut addr, mut code, mut name, mut note): (String, String, String, String) = ui.data(|d| d.get_temp(id)).unwrap_or_default();
     let host_of = |a: &str| a.split("://").nth(1).unwrap_or(a).to_string();
-    hint(ui, "Pair once, then a download's right-click menu has Send to: unfinished ones carry on there from where they are, finished files are copied.");
-    ui.add_space(8.0);
     let mut mine = crate::model::ui_pref_str("device_name", "");
     let shown = crate::sendto::this_computer();
     let mut c = field_row(ui, "sendto_myname", "This computer's name", None, Some("Phones and other computers see it by this name."));
@@ -3132,45 +3373,7 @@ fn send_to_ui(ui: &mut Ui) {
         crate::model::ui_pref_set_bool("offer_copied_links", offer);
     }
 
-    // Paired devices.
     let pcs = crate::sendto::computers();
-    if !pcs.is_empty() {
-        ui.add_space(12.0);
-        sec_head(ui, "Paired devices");
-        let rn_id = egui::Id::new("sendto_rename");
-        let mut renaming: Option<(String, String)> = ui.data(|d| d.get_temp(rn_id)).flatten();
-        for c in &pcs {
-            let editing = renaming.as_ref().is_some_and(|(a, _)| *a == c.address);
-            ui.horizontal(|ui| {
-                let w = (ui.available_width() - 190.0).max(140.0);
-                if editing {
-                    ui.allocate_ui(Vec2::new(w, 52.0), |ui| {
-                        if let Some((_, text)) = renaming.as_mut() {
-                            input_box(ui, "sendto_rename_in", text, w, false, false, "Name");
-                        }
-                    });
-                    if button(ui, "Save", true).clicked() {
-                        if let Some((a, text)) = renaming.take() {
-                            crate::sendto::rename(&a, text.trim());
-                        }
-                    }
-                    if button(ui, "Cancel", false).clicked() {
-                        renaming = None;
-                    }
-                } else {
-                    ui.allocate_ui(Vec2::new(w, 52.0), |ui| device_row(ui, &c.name, &host_of(&c.address)));
-                    if button(ui, "Rename", false).clicked() {
-                        renaming = Some((c.address.clone(), c.name.clone()));
-                    }
-                    if button(ui, "Forget", false).clicked() {
-                        crate::sendto::forget(&c.address);
-                    }
-                }
-            });
-        }
-        ui.data_mut(|d| d.insert_temp(rn_id, renaming));
-    }
-
     // Pair with a device.
     ui.add_space(12.0);
     sec_head(ui, "Pair with a phone or computer");
@@ -6195,142 +6398,7 @@ impl SettingsApp {
         self.s.segmented_progress_bar = segmented;
 
         // ---- Remote control (a phone on the same network) ----
-        let mut open_remote = true;
-        let mut on = crate::model::ui_pref_bool("remote_enabled", false);
-        let was_on = on;
-        let mut new_code = false;
-        let mut forget: Option<String> = None;
-        let mut make_phone_key = false;
-        let phone_key_shown = self.phone_key.clone();
-        let port_text = &mut self.remote_port;
-        card(ui, "Remote control", None, &mut open_remote, |ui| {
-            let t = tok();
-            switch_row(
-                ui,
-                "remote_enabled",
-                &mut on,
-                "Control downloads from a phone",
-                "A page on this computer that a phone or another computer on the same network opens: see the downloads, add links and magnets, pause, resume and remove. Each device pairs once with a code.",
-            );
-            if on {
-                ui.add_space(10.0);
-                let port = port_text.trim().parse::<u16>().ok().filter(|p| *p >= 1024).unwrap_or(crate::remote::DEFAULT_PORT);
-                let https = crate::model::ui_pref_bool("remote_https", false);
-                let host = crate::remote::lan_address().unwrap_or_else(|| "this-computer".into());
-                let scheme = if https { "https" } else { "http" };
-                let base = format!("{scheme}://{host}:{port}");
-                // Pair a phone: the code on the left, its QR code on the right.
-                let link = crate::remote::pair_link();
-                ui.horizontal_top(|ui| {
-                    let qr = 128.0;
-                    let left_w = (ui.available_width() - if link.is_some() { qr + 18.0 } else { 0.0 }).max(180.0);
-                    ui.vertical(|ui| {
-                        ui.set_width(left_w);
-                        sec_head(ui, "Pair a phone");
-                        match crate::remote::current_code() {
-                            Some((code, left)) => {
-                                wrapped(ui, &code, semi(22.0), t.accent);
-                                wrapped(ui, &format!("Pairing code · {} min left · works once", (left + 59) / 60), reg(10.0), t.muted);
-                            }
-                            None => {
-                                wrapped(ui, "No pairing code right now", semi(12.0), t.text2);
-                            }
-                        }
-                        ui.add_space(8.0);
-                        if button(ui, "New code", false).clicked() {
-                            new_code = true;
-                        }
-                        ui.add_space(8.0);
-                        hint(ui, "On the phone: Download Craft > Settings > Remote control > Scan the PC's QR code.");
-                        ui.add(egui::Label::new(egui::RichText::new(format!("Or open {base}/ in the phone's browser.")).font(reg(10.0)).color(t.muted)).selectable(true).wrap());
-                    });
-                    if let Some(link) = &link {
-                        ui.add_space(18.0);
-                        qr_box(ui, link, qr);
-                    }
-                });
-                // Paired devices: one tidy row each.
-                let devices = crate::remote::load().devices;
-                if !devices.is_empty() {
-                    ui.add_space(12.0);
-                    sec_head(ui, "Paired devices");
-                    for d in devices {
-                        ui.horizontal(|ui| {
-                            let w = (ui.available_width() - 96.0).max(120.0);
-                            ui.allocate_ui(Vec2::new(w, 52.0), |ui| device_row(ui, &d.name, &format!("Paired {}", d.added)));
-                            if button(ui, "Remove", false).clicked() {
-                                forget = Some(d.token_sha.clone());
-                            }
-                        });
-                    }
-                }
-                // Connection.
-                ui.add_space(12.0);
-                sec_head(ui, "Connection");
-                let mut c = field_row(ui, "remote_port", "Port", None, Some("1024 to 65535. Allow it through the firewall if Windows asks."));
-                input_box(&mut c, "remote_port_in", port_text, 120.0, true, false, &crate::remote::DEFAULT_PORT.to_string());
-                let mut https_on = https;
-                switch_row(
-                    ui,
-                    "remote_https",
-                    &mut https_on,
-                    "Use HTTPS",
-                    "Encrypts the page with this computer's own certificate. The phone warns once: check the fingerprint matches.",
-                );
-                if https_on != https {
-                    crate::model::ui_pref_set_bool("remote_https", https_on);
-                }
-                if https {
-                    if let Some(fp) = crate::remote::fingerprint() {
-                        ui.add(egui::Label::new(egui::RichText::new(format!("Fingerprint (SHA-256): {fp}")).font(reg(9.5)).color(t.muted)).selectable(true).wrap());
-                    }
-                } else {
-                    hint(ui, "Plain HTTP on your own network: fine at home or on a network you trust.");
-                }
-                // Share menu shortcut: folded away (few people need it).
-                ui.add_space(12.0);
-                let adv_id = egui::Id::new("remote_share_open");
-                let mut adv: bool = ui.data(|d| d.get_temp(adv_id)).unwrap_or(false);
-                let arrow = if adv { "\u{25be}" } else { "\u{25b8}" };
-                if ui.add(egui::Button::new(egui::RichText::new(format!("{arrow}  Share-menu shortcut for other phones (advanced)")).font(semi(11.0)).color(t.accent)).frame(false)).clicked() {
-                    adv = !adv;
-                }
-                ui.data_mut(|d| d.insert_temp(adv_id, adv));
-                if adv {
-                    wrapped(ui, &format!("On a paired phone, {base}/?url=<link> downloads the link at once. For a Share menu entry (iPhone Shortcuts, Android HTTP Shortcuts), make a key:"), reg(10.5), t.text2);
-                    ui.add_space(6.0);
-                    if button(ui, "Make a shortcut key", false).clicked() {
-                        make_phone_key = true;
-                    }
-                    if let Some(key) = &phone_key_shown {
-                        ui.add_space(6.0);
-                        ui.add(egui::Label::new(egui::RichText::new(format!("Key:  {key}")).font(egui::FontId::monospace(11.0)).color(t.accent)).selectable(true));
-                        hint(ui, "Shown once: copy it now. It appears under Paired devices as \"Phone shortcut\".");
-                        wrapped(ui, &format!("Request: POST {base}/api/add, header Authorization = Bearer <key>, JSON body {{\"url\": \"<the shared link>\"}}."), reg(10.5), t.text);
-                    }
-                }
-                ui.ctx().request_repaint_after(std::time::Duration::from_secs(5));
-            }
-        });
-        if on != was_on {
-            crate::model::ui_pref_set_bool("remote_enabled", on);
-            if on && crate::remote::current_code().is_none() && crate::remote::load().devices.is_empty() {
-                crate::remote::new_code();
-            }
-        }
-        if new_code {
-            crate::remote::new_code();
-        }
-        if make_phone_key {
-            self.phone_key = Some(crate::remote::new_shortcut_key("Phone shortcut"));
-        }
-        if let Some(sha) = forget {
-            crate::remote::remove_device(&sha);
-        }
-        // ---- Send to another computer ----
-        let mut open_pcs = true;
-        ui.add_space(10.0);
-        card(ui, "Send to another computer", None, &mut open_pcs, |ui| send_to_ui(ui));
+        remote_page(ui, &mut self.remote_port, &mut self.phone_key);
         // ---- AI assistants (MCP) ----
         let mut open_ai = true;
         let mut ai_on = crate::model::ui_pref_bool("mcp_enabled", true);
@@ -6351,6 +6419,9 @@ impl SettingsApp {
                 let mut c = field_row(ui, "mcp_level", "Access", None, None);
                 let names = [("read", "Look only"), ("standard", "Standard: add, pause, resume"), ("full", "Full: also remove")];
                 let shown = names.iter().find(|(k, _)| *k == ai_level).map(|(_, n)| *n).unwrap_or("Standard: add, pause, resume");
+                // As tall as the other fields, so its label sits level with it.
+                c.spacing_mut().interact_size.y = 26.0;
+                c.spacing_mut().button_padding.y = 3.0;
                 egui::ComboBox::from_id_salt("mcp_level_combo").selected_text(shown).width(240.0).show_ui(&mut c, |ui| {
                     for (k, n) in names {
                         ui.selectable_value(&mut ai_level, k.to_string(), n);

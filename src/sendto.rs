@@ -227,9 +227,48 @@ pub fn news_pub(s: String) {
     news(s);
 }
 
+/// What is being sent right now: a second click on Send does nothing.
+static SENDING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+struct Sending(String);
+
+impl Sending {
+    fn start(what: &str, to: &Computer) -> Option<Sending> {
+        let key = format!("{what}\n{}", to.address);
+        let mut v = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if v.contains(&key) {
+            return None;
+        }
+        v.push(key.clone());
+        Some(Sending(key))
+    }
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        SENDING.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| *k != self.0);
+    }
+}
+
 /// Sends a link only (the other device downloads it), from the Add sheet.
 pub fn send_link_in_background(url: String, filename: String, quality: String, to: Computer) {
+    let mut item = DownloadItem::new(0, url, filename, String::new(), 8);
+    item.quality_pref = quality;
+    send_row_link_in_background(item, to);
+}
+
+/// [`send_link_in_background`] with what the browser knows of it too (its
+/// page, cookies, headers).
+pub fn send_row_link_in_background(mut item: DownloadItem, to: Computer) {
+    let (url, filename) = (item.url.clone(), item.filename.clone());
+    let Some(one) = Sending::start(&url, &to) else {
+        news(format!("Already sending it to {}.", to.name));
+        return;
+    };
+    let key = format!("link-{:x}", rand::random::<u64>());
+    transfer_begin(&key, if filename.trim().is_empty() { &url } else { &filename }, &to.name, true, 0);
     std::thread::spawn(move || {
+        let _one = one;
         // No name typed: the link's own file name when it has one (else the
         // other side named it download.bin).
         let filename = if filename.trim().is_empty() {
@@ -238,14 +277,140 @@ pub fn send_link_in_background(url: String, filename: String, quality: String, t
         } else {
             filename
         };
-        let mut item = DownloadItem::new(0, url, filename.clone(), String::new(), 8);
-        item.quality_pref = quality;
+        item.filename = filename.clone();
         let shown = if filename.is_empty() { item.url.clone() } else { filename };
-        match send_parts(&item, &to, None, None, "") {
+        let r = send_parts(&item, &to, None, None, "");
+        transfer_end(&key, &r.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_default());
+        match r {
             Ok(_) => news(format!("Sent {shown} to {}: it downloads there.", to.name)),
             Err(e) => news(format!("Could not send {shown} to {}: {e:#}", to.name)),
         }
     });
+}
+
+/// A file on its way to or from a paired device, for the progress bars.
+#[derive(Clone, Debug)]
+pub struct Transfer {
+    pub key: String,
+    pub name: String,
+    pub peer: String,
+    pub sending: bool,
+    pub done: u64,
+    pub total: u64,
+    pub started: std::time::Instant,
+    /// When it ended, and why it failed ("" = it arrived).
+    pub ended: Option<(std::time::Instant, String)>,
+}
+
+static TRANSFERS: std::sync::Mutex<Vec<Transfer>> = std::sync::Mutex::new(Vec::new());
+
+fn with_transfers<T>(f: impl FnOnce(&mut Vec<Transfer>) -> T) -> T {
+    f(&mut TRANSFERS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+pub fn transfer_begin(key: &str, name: &str, peer: &str, sending: bool, total: u64) {
+    with_transfers(|v| {
+        // The real upload takes the place of its "Connecting" row.
+        v.retain(|t| t.key != key && !(sending && total > 0 && t.sending && t.total == 0 && t.ended.is_none() && t.name == name && t.peer == peer));
+        v.push(Transfer {
+            key: key.into(),
+            name: name.into(),
+            peer: peer.into(),
+            sending,
+            done: 0,
+            total,
+            started: std::time::Instant::now(),
+            ended: None,
+        });
+    });
+}
+
+pub fn transfer_add(key: &str, n: u64) {
+    with_transfers(|v| {
+        if let Some(t) = v.iter_mut().find(|t| t.key == key) {
+            t.done += n;
+        }
+    });
+}
+
+/// Ends it once (a later call changes nothing); `error` "" = it arrived.
+pub fn transfer_end(key: &str, error: &str) {
+    with_transfers(|v| {
+        if let Some(t) = v.iter_mut().find(|t| t.key == key && t.ended.is_none()) {
+            t.ended = Some((std::time::Instant::now(), error.to_string()));
+        }
+    });
+}
+
+/// Those running, and those that ended a moment ago.
+pub fn transfers() -> Vec<Transfer> {
+    with_transfers(|v| {
+        v.retain(|t| t.ended.as_ref().is_none_or(|(at, e)| at.elapsed().as_secs() < if e.is_empty() { 4 } else { 10 }));
+        v.clone()
+    })
+}
+
+/// A user script dropped on the window goes to the paired phones: each
+/// one's browser asks whether to install it.
+pub fn send_script(name: String, text: String) {
+    let to = computers();
+    if to.is_empty() {
+        news(format!("Pair a phone first (Settings, Remote control) to install {name} there."));
+        return;
+    }
+    std::thread::spawn(move || {
+        let (mut asked, mut why) = (false, String::new());
+        for d in &to {
+            let key = format!("script-{:x}", rand::random::<u64>());
+            transfer_begin(&key, &name, &d.name, true, 0);
+            let r = block(async {
+                let r = client()?
+                    .post(format!("{}/api/script", d.address))
+                    .header("Authorization", format!("Bearer {}", d.token))
+                    .timeout(std::time::Duration::from_secs(20))
+                    .json(&serde_json::json!({ "text": text, "from": this_computer() }))
+                    .send()
+                    .await
+                    .with_context(|| format!("could not reach {}", d.name))?;
+                let status = r.status();
+                let v: serde_json::Value = r.json().await.unwrap_or_default();
+                match status.as_u16() {
+                    200 => Ok(true),
+                    // A computer: it has no browser of the app's own.
+                    409 => Ok(false),
+                    401 => Err(anyhow!("{} no longer knows this computer: pair it again", d.name)),
+                    404 | 405 => Err(anyhow!("{} needs a newer Download Craft for this", d.name)),
+                    _ => Err(anyhow!("{}", v["error"].as_str().unwrap_or("refused"))),
+                }
+            });
+            match r {
+                Ok(true) => {
+                    asked = true;
+                    transfer_end(&key, "");
+                    news(format!("Sent {name} to {}: install it there.", d.name));
+                }
+                Ok(false) => with_transfers(|v| v.retain(|t| t.key != key)),
+                Err(e) => {
+                    why = format!("{e:#}");
+                    transfer_end(&key, &why);
+                }
+            }
+        }
+        if !asked {
+            news(format!("Could not send {name} to a phone{}", if why.is_empty() { ": none is paired.".into() } else { format!(": {why}") }));
+        }
+    });
+}
+
+/// Whether `text` is a user script (Tampermonkey's kind).
+pub fn is_user_script(text: &str) -> bool {
+    text.contains("==UserScript==") && text.contains("==/UserScript==")
+}
+
+/// A download captured from the browser goes to `to` as a link, with its
+/// page, cookies and sound track. Waits for the answer.
+pub fn send_captured(item: &DownloadItem, to: &Computer) -> Result<()> {
+    send_parts(item, to, None, None, "").map(|_| ())
 }
 
 /// Messages for the main window's log (from the sending threads).
@@ -349,6 +514,12 @@ pub fn unpack(pack: &std::path::Path, dest: &std::path::Path, old_stem: &str) ->
                     std::fs::create_dir_all(p)?;
                 }
                 e.unpack(&to)?;
+                // A resume journal names the file it belongs to: its path
+                // there, or the engine takes the data for another file's
+                // and starts again from 0.
+                if to.extension().is_some_and(|x| x == "dcjournal") {
+                    downloadcraft_engine::rekey_journal(&to, &to.with_extension("").to_string_lossy());
+                }
                 n += 1;
             }
             _ => {} // links and the rest: never written
@@ -360,10 +531,20 @@ pub fn unpack(pack: &std::path::Path, dest: &std::path::Path, old_stem: &str) ->
 /// Send `item` (stopped already) on a thread of its own; on success the row
 /// leaves this list and its unfinished data here is deleted.
 pub fn send_in_background(item: DownloadItem, to: Computer) {
+    let Some(one) = Sending::start(&format!("{}#{}", item.id, item.url), &to) else {
+        news(format!("Already sending {} to {}.", item.filename, to.name));
+        return;
+    };
+    // Its row is there from the click on (packing and connecting come first).
+    let key = format!("item-{:x}", rand::random::<u64>());
+    transfer_begin(&key, &item.filename, &to.name, true, 0);
     std::thread::spawn(move || {
+        let _one = one;
         let name = item.filename.clone();
         let finished = matches!(item.status, crate::model::Status::Completed) && item.dest_path().is_file();
-        match send(&item, &to) {
+        let r = send(&item, &to);
+        transfer_end(&key, &r.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_default());
+        match r {
             // A finished file is copied: it stays here too.
             Ok(_) if finished => news(format!("Sent {name} to {} (the file itself).", to.name)),
             Ok(partial) => {
@@ -414,28 +595,164 @@ pub fn send(item: &DownloadItem, to: &Computer) -> Result<bool> {
     r
 }
 
+/// The pieces of `file` that hold data, as (offset, length): an unfinished
+/// download is as long as the whole file, mostly zeros where nothing has
+/// arrived yet, and those need not travel.
+fn data_pieces(file: &std::path::Path) -> std::io::Result<Vec<(u64, u32)>> {
+    use std::io::Read;
+    const BLOCK: usize = 64 * 1024;
+    const MOST: u32 = 256 * 1024;
+    let mut f = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(file)?);
+    let mut v: Vec<(u64, u32)> = Vec::new();
+    let (mut at, mut buf) = (0u64, vec![0u8; BLOCK]);
+    loop {
+        let mut n = 0;
+        while n < BLOCK {
+            match f.read(&mut buf[n..])? {
+                0 => break,
+                k => n += k,
+            }
+        }
+        if n == 0 {
+            return Ok(v);
+        }
+        if buf[..n].iter().any(|b| *b != 0) {
+            match v.last_mut() {
+                Some((o, l)) if *o + *l as u64 == at && *l + n as u32 <= MOST => *l += n as u32,
+                _ => v.push((at, n as u32)),
+            }
+        }
+        at += n as u64;
+    }
+}
+
+/// Puts a file sent as pieces back together (upload kinds "data-s" and
+/// "pack-s"): each piece is its offset (u64) and length (u32), little
+/// endian, then its bytes; a piece of length 0 ends it, its offset being
+/// the file's whole length. What no piece names is zeros.
+#[derive(Default)]
+pub struct Pieces {
+    head: Vec<u8>,
+    left: u64,
+    pub whole: Option<u64>,
+}
+
+impl Pieces {
+    pub fn feed(&mut self, mut b: &[u8], f: &mut (impl std::io::Write + std::io::Seek)) -> std::io::Result<()> {
+        while !b.is_empty() {
+            if self.whole.is_some() {
+                return Err(std::io::Error::other("more came after its end"));
+            }
+            if self.left > 0 {
+                let n = (self.left as usize).min(b.len());
+                f.write_all(&b[..n])?;
+                self.left -= n as u64;
+                b = &b[n..];
+                continue;
+            }
+            let n = (12 - self.head.len()).min(b.len());
+            self.head.extend_from_slice(&b[..n]);
+            b = &b[n..];
+            if self.head.len() == 12 {
+                let at = u64::from_le_bytes(self.head[..8].try_into().unwrap_or_default());
+                self.left = u32::from_le_bytes(self.head[8..].try_into().unwrap_or_default()) as u64;
+                self.head.clear();
+                if self.left == 0 {
+                    self.whole = Some(at);
+                } else {
+                    f.seek(std::io::SeekFrom::Start(at))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Upload one file; unfinished data goes without its empty parts (a device
+/// with an older version does not know that way: it gets the whole file).
+async fn upload_file(c: &reqwest::Client, to: &Computer, auth: &str, stage: &str, kind: &str, file: &std::path::Path, name: &str) -> Result<()> {
+    if matches!(kind, "data" | "pack") {
+        let len = std::fs::metadata(file)?.len();
+        let pieces = data_pieces(file)?;
+        let body: u64 = pieces.iter().map(|p| p.1 as u64 + 12).sum::<u64>() + 12;
+        if body < len {
+            match upload_pieces(c, to, auth, stage, kind, file, name, pieces, body, len).await {
+                Err(e) if !e.to_string().contains("pair it again") => {}
+                r => return r,
+            }
+        }
+    }
+    upload_whole(c, to, auth, stage, kind, file, name).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_pieces(c: &reqwest::Client, to: &Computer, auth: &str, stage: &str, kind: &str, file: &std::path::Path, name: &str, pieces: Vec<(u64, u32)>, body: u64, len: u64) -> Result<()> {
+    transfer_begin(stage, name, &to.name, true, body);
+    let f = tokio::fs::File::open(file).await?;
+    let key = stage.to_string();
+    let stream = futures_util::stream::unfold((f, pieces.into_iter(), key, false), move |(mut f, mut it, key, ended)| async move {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        if ended {
+            return None;
+        }
+        let (at, n) = it.next().unwrap_or((len, 0));
+        let mut buf = vec![0u8; 12 + n as usize];
+        buf[..8].copy_from_slice(&at.to_le_bytes());
+        buf[8..12].copy_from_slice(&n.to_le_bytes());
+        if n > 0 {
+            let r = match f.seek(std::io::SeekFrom::Start(at)).await {
+                Ok(_) => f.read_exact(&mut buf[12..]).await.map(|_| ()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = r {
+                return Some((Err(e), (f, it, key, true)));
+            }
+        }
+        transfer_add(&key, buf.len() as u64);
+        Some((Ok::<Vec<u8>, std::io::Error>(buf), (f, it, key, n == 0)))
+    });
+    put_upload(c, to, auth, stage, &format!("{kind}-s"), name, body, len, reqwest::Body::wrap_stream(stream)).await
+}
+
 /// Upload one file to `/api/upload/{stage}/{kind}`; checks that all of it
 /// arrived.
-async fn upload_file(c: &reqwest::Client, to: &Computer, auth: &str, stage: &str, kind: &str, file: &std::path::Path) -> Result<()> {
+async fn upload_whole(c: &reqwest::Client, to: &Computer, auth: &str, stage: &str, kind: &str, file: &std::path::Path, name: &str) -> Result<()> {
     let len = std::fs::metadata(file)?.len();
+    // The big parts show a progress bar on both devices.
+    let tracked = matches!(kind, "file" | "data" | "pack");
+    if tracked {
+        transfer_begin(stage, name, &to.name, true, len);
+    }
+    let key = tracked.then(|| stage.to_string());
     let f = tokio::fs::File::open(file).await?;
-    let stream = futures_util::stream::unfold(f, |mut f| async move {
+    let stream = futures_util::stream::unfold((f, key), |(mut f, key)| async move {
         use tokio::io::AsyncReadExt;
         let mut buf = vec![0u8; 256 * 1024];
         match f.read(&mut buf).await {
             Ok(0) => None,
             Ok(n) => {
                 buf.truncate(n);
-                Some((Ok::<Vec<u8>, std::io::Error>(buf), f))
+                if let Some(k) = &key {
+                    transfer_add(k, n as u64);
+                }
+                Some((Ok::<Vec<u8>, std::io::Error>(buf), (f, key)))
             }
-            Err(e) => Some((Err(e), f)),
+            Err(e) => Some((Err(e), (f, key))),
         }
     });
+    put_upload(c, to, auth, stage, kind, name, len, len, reqwest::Body::wrap_stream(stream)).await
+}
+
+/// `body` bytes that make a file of `len` bytes there.
+#[allow(clippy::too_many_arguments)]
+async fn put_upload(c: &reqwest::Client, to: &Computer, auth: &str, stage: &str, kind: &str, name: &str, body: u64, len: u64, stream: reqwest::Body) -> Result<()> {
     let r = c
         .put(format!("{}/api/upload/{stage}/{kind}", to.address))
         .header("Authorization", auth)
-        .header("Content-Length", len)
-        .body(reqwest::Body::wrap_stream(stream))
+        .header("Content-Length", body)
+        .header("X-DC-Name", crate::remote::percent_encode(name))
+        .header("X-DC-From", crate::remote::percent_encode(&this_computer()))
+        .body(stream)
         .send()
         .await
         .with_context(|| format!("could not reach {}", to.name))?;
@@ -453,11 +770,11 @@ async fn upload_file(c: &reqwest::Client, to: &Computer, auth: &str, stage: &str
 /// A finished file, uploaded whole, then its row (`file: true`).
 fn send_file(item: &DownloadItem, to: &Computer) -> Result<()> {
     let path = item.dest_path();
-    block(async {
+    let stage: String = (0..16).map(|_| format!("{:02x}", rand::random::<u8>())).collect();
+    let r = block(async {
         let c = client()?;
         let auth = format!("Bearer {}", to.token);
-        let stage: String = (0..16).map(|_| format!("{:02x}", rand::random::<u8>())).collect();
-        upload_file(&c, to, &auth, &stage, "file", &path).await?;
+        upload_file(&c, to, &auth, &stage, "file", &path, &item.filename).await?;
         let r = c
             .post(format!("{}/api/take", to.address))
             .header("Authorization", &auth)
@@ -479,7 +796,9 @@ fn send_file(item: &DownloadItem, to: &Computer) -> Result<()> {
             return Err(anyhow!("{}", v["error"].as_str().unwrap_or("refused")));
         }
         Ok(())
-    })
+    });
+    transfer_end(&stage, &r.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_default());
+    r
 }
 
 fn send_parts(
@@ -492,20 +811,20 @@ fn send_parts(
     let carried = partial.is_some() || packed.is_some();
     // A torrent from a .torrent file on this computer: the file goes along.
     let torrent_file = local_torrent_file(&item.url);
-    block(async {
+    let stage: String = (0..16).map(|_| format!("{:02x}", rand::random::<u8>())).collect();
+    let r = block(async {
         let c = client()?;
         let auth = format!("Bearer {}", to.token);
         // Its data first (held there until the row comes), then the row.
-        let stage: String = (0..16).map(|_| format!("{:02x}", rand::random::<u8>())).collect();
         if let Some((data, journal)) = partial {
-            upload_file(&c, to, &auth, &stage, "data", data).await?;
-            upload_file(&c, to, &auth, &stage, "journal", journal).await?;
+            upload_file(&c, to, &auth, &stage, "data", data, &item.filename).await?;
+            upload_file(&c, to, &auth, &stage, "journal", journal, &item.filename).await?;
         }
         if let Some((tar, _)) = packed {
-            upload_file(&c, to, &auth, &stage, "pack", tar).await?;
+            upload_file(&c, to, &auth, &stage, "pack", tar, &item.filename).await?;
         }
         if let Some(t) = &torrent_file {
-            upload_file(&c, to, &auth, &stage, "torrent", t).await?;
+            upload_file(&c, to, &auth, &stage, "torrent", t, &item.filename).await?;
         }
         let r = c
             .post(format!("{}/api/take", to.address))
@@ -518,6 +837,10 @@ fn send_parts(
                 "cookie": item.cookie,
                 "extra_headers": item.extra_headers,
                 "quality_pref": item.quality_pref,
+                "pair_url": item.pair_url,
+                "pair_mime": item.pair_mime,
+                "duration_secs": item.duration_secs,
+                "expects_audio": item.expects_audio,
                 "description": item.description,
                 "total": item.total_bytes,
                 "downloaded": if carried { item.downloaded_bytes } else { 0 },
@@ -542,7 +865,9 @@ fn send_parts(
             return Err(anyhow!("{} took the link but could not use what was downloaded so far", to.name));
         }
         Ok(carried)
-    })
+    });
+    transfer_end(&stage, &r.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_default());
+    r
 }
 
 #[cfg(test)]
@@ -581,6 +906,56 @@ mod tests {
         assert!(!there.join("Other.mp4.part").exists());
         let _ = std::fs::remove_dir_all(&here);
         let _ = std::fs::remove_dir_all(&there);
+    }
+
+    /// "Continue on the PC": only what was downloaded travels, and the
+    /// engine there knows the data as its own file's.
+    #[test]
+    fn a_sent_video_continues_and_its_empty_parts_stay_home() {
+        let root = std::env::temp_dir().join(format!("dc-send-cont-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (here, there) = (root.join("phone"), root.join("pc"));
+        std::fs::create_dir_all(here.join("Clip.dcwork")).unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        let total = 40 * 1024 * 1024u64;
+        let data = here.join("Clip.dcwork").join("v.dcdata");
+        let mut bytes = vec![0u8; total as usize];
+        bytes[..3_000_000].fill(7);
+        bytes[30_000_000..31_000_000].fill(9);
+        std::fs::write(&data, &bytes).unwrap();
+        std::fs::write(
+            here.join("Clip.dcwork").join("v.dcjournal"),
+            format!(r#"{{"v":1,"key":"/storage/emulated/0/Clip.dcwork/v","total":{total},"etag":null,"last_modified":null,"remaining":[[3000000,30000000],[31000000,{total}]]}}"#),
+        )
+        .unwrap();
+        let tar = here.join("p.tar");
+        write_pack(&here, &crate::engine::work_paths(&here.join("Clip.mp4")), &tar).unwrap();
+        let whole = std::fs::read(&tar).unwrap();
+        let pieces = data_pieces(&tar).unwrap();
+        let sent: u64 = pieces.iter().map(|p| p.1 as u64).sum();
+        assert!(sent < 5 * 1024 * 1024, "sent {sent}");
+        // The wire, fed in odd chunks.
+        let mut wire = Vec::new();
+        for (at, n) in pieces.iter().copied().chain([(whole.len() as u64, 0)]) {
+            wire.extend_from_slice(&at.to_le_bytes());
+            wire.extend_from_slice(&n.to_le_bytes());
+            wire.extend_from_slice(&whole[at as usize..at as usize + n as usize]);
+        }
+        let got = there.join("p.tar");
+        let mut f = std::fs::File::create(&got).unwrap();
+        let mut p = Pieces::default();
+        for c in wire.chunks(7919) {
+            p.feed(c, &mut f).unwrap();
+        }
+        f.set_len(p.whole.unwrap()).unwrap();
+        drop(f);
+        assert!(std::fs::read(&got).unwrap() == whole);
+        unpack(&got, &there.join("Clip (1).mp4"), "Clip").unwrap();
+        let v = there.join("Clip (1).dcwork").join("v");
+        let j: serde_json::Value = serde_json::from_slice(&std::fs::read(downloadcraft_engine::journal_path(&v)).unwrap()).unwrap();
+        assert_eq!(j["key"].as_str().unwrap(), v.to_string_lossy());
+        assert!(std::fs::read(downloadcraft_engine::data_path(&v)).unwrap() == bytes);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

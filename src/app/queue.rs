@@ -920,13 +920,33 @@ impl CraftApp {
     /// Files dropped on the window: `.url` shortcuts and text lists. One link
     /// opens the Add dialog with it; several open the pick-and-queue window.
     pub(crate) fn take_dropped_files(&mut self, ctx: &egui::Context) {
-        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        if dropped.is_empty() {
+        let mut dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        // Windows: our own handler took them, with links from a browser.
+        let ours = crate::linkdrop::take().unwrap_or_default();
+        dropped.extend(ours.files);
+        let mut urls: Vec<String> = ours.links;
+        if dropped.is_empty() && urls.is_empty() {
             return;
         }
-        let mut urls: Vec<String> = Vec::new();
-        for f in dropped {
-            if let Some(p) = f.path {
+        for p in dropped {
+            {
+                // A row dragged and let go over the list again.
+                if self.downloads.iter().any(|d| matches!(d.status, Status::Completed) && d.dest_path() == p) {
+                    return;
+                }
+                // A user script: to the paired phone's browser.
+                if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("js")) {
+                    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    let small = std::fs::metadata(&p).is_ok_and(|m| m.len() < 4 * 1024 * 1024);
+                    match std::fs::read_to_string(&p).ok().filter(|t| small && crate::sendto::is_user_script(t)) {
+                        Some(text) => {
+                            self.push_log(format!("Sending {name} to your phone's browser…"));
+                            crate::sendto::send_script(name, text);
+                        }
+                        None => self.push_log(format!("{name} is not a user script (it has no ==UserScript== part).")),
+                    }
+                    return;
+                }
                 // A .torrent file dropped on the window downloads through
                 // BitTorrent, from the file itself.
                 if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent")) {

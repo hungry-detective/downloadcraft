@@ -80,6 +80,38 @@ public final class Platform {
      */
     static final ConcurrentLinkedQueue<String> incoming = new ConcurrentLinkedQueue<>();
 
+    /** The paired computers, "name\taddress" each (Rust keeps it current). */
+    static volatile String[] pcs = new String[0];
+
+    static File scriptFile(Context ctx) {
+        return new File(ctx.getCacheDir(), "script-in.js");
+    }
+
+    /** A script sent from the PC: the browser's install sheet, or a notice that opens it. */
+    private static String scriptIn(Context ctx, String text, String from) throws java.io.IOException {
+        try (java.io.FileOutputStream o = new java.io.FileOutputStream(scriptFile(ctx))) {
+            o.write(text.getBytes("UTF-8"));
+        }
+        Intent i = new Intent(ctx, BrowserActivity.class).putExtra("script", true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (MainActivity.visible || BrowserActivity.visible || !canNotify(ctx)) {
+            main.post(() -> ctx.startActivity(i));
+            return "";
+        }
+        // Android keeps apps in the background from opening a screen.
+        channels(ctx);
+        NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, CHANNEL_NEWS)
+                .setSmallIcon(R.drawable.ic_stat_download)
+                .setContentTitle("Script from " + (from.isEmpty() ? "your PC" : from))
+                .setContentText("Tap to install it in the browser")
+                .setContentIntent(PendingIntent.getActivity(ctx, 77, i, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT))
+                .setAutoCancel(true);
+        NotificationManagerCompat.from(ctx).notify(1077, b.build());
+        return "";
+    }
+
+    /** The browser's questions about a video page ("facts\t<id>\t<link>\t<cookie>"), by id. */
+    static final java.util.concurrent.ConcurrentHashMap<String, java.util.function.Consumer<String>> factsWaiting = new java.util.concurrent.ConcurrentHashMap<>();
+
     private static final Handler main = new Handler(Looper.getMainLooper());
 
     // ---- pickers: the request waits here until onResult ----
@@ -149,6 +181,16 @@ public final class Platform {
                 case "share_text": return shareText(ctx, a[0]);
                 case "transfers": TransferService.update(ctx, a); return "";
                 case "finished": return finished(ctx, a[0], a[1], a[2]);
+                case "pcs": {
+                    pcs = a[0].isEmpty() ? new String[0] : a[0].split("\n");
+                    return "";
+                }
+                case "script": return scriptIn(ctx, a[0], a[1]);
+                case "facts": {
+                    java.util.function.Consumer<String> f = factsWaiting.remove(a[0]);
+                    if (f != null) main.post(() -> f.accept(a[1]));
+                    return "";
+                }
                 case "take_incoming": return takeIncoming();
                 case "pick_folder": return pickFolder(ctx);
                 case "pick_file": return pickFile(ctx);

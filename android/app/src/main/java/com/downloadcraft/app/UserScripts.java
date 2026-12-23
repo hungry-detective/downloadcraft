@@ -31,6 +31,8 @@ final class UserScripts {
         String name = "", version = "", description = "", runAt = "document-end";
         final List<Pattern> include = new ArrayList<>(), exclude = new ArrayList<>();
         String source = "";
+        /** The @match / @include lines as written, for showing. */
+        final List<String> sites = new ArrayList<>();
         boolean enabled = true;
         boolean noframes;
         String icon = "";
@@ -97,14 +99,34 @@ final class UserScripts {
                     break;
                 }
                 case "icon": case "iconURL": case "defaulticon": case "icon64": case "icon64URL": if (s.icon.isEmpty()) s.icon = val; break;
-                case "match": s.include.add(matchPattern(val)); break;
-                case "include": s.include.add(globPattern(val)); break;
+                case "match": s.include.add(matchPattern(val)); s.sites.add(val); break;
+                case "include": s.include.add(globPattern(val)); s.sites.add(val); break;
                 case "exclude": case "exclude-match": s.exclude.add(key.equals("exclude") ? globPattern(val) : matchPattern(val)); break;
                 default: break;
             }
         }
         if (s.name.isEmpty()) s.name = "Script";
         return s;
+    }
+
+    /** Where the script runs in plain words: "imdb.com", "Every website". */
+    static List<String> siteNames(Script s) {
+        List<String> out = new ArrayList<>();
+        for (String p : s.sites) {
+            String h = p.trim();
+            if (h.length() > 1 && h.startsWith("/") && h.endsWith("/")) h = "Sites that match a rule";
+            else if (h.equals("<all_urls>") || h.equals("*")) h = "Every website";
+            else {
+                int i = h.indexOf("://");
+                if (i >= 0) h = h.substring(i + 3);
+                int sl = h.indexOf('/');
+                if (sl >= 0) h = h.substring(0, sl);
+                h = h.replaceFirst("^\\*\\.", "").replaceFirst("^www\\.", "");
+                if (h.isEmpty() || h.equals("*")) h = "Every website";
+            }
+            if (!out.contains(h)) out.add(h);
+        }
+        return out;
     }
 
     /** A Chrome match pattern ({@code *://*.example.com/*}) as a regex. */

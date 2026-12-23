@@ -23,6 +23,16 @@ pub struct Dropped {
 
 static DROPPED: Mutex<Option<Dropped>> = Mutex::new(None);
 static HOVER: AtomicBool = AtomicBool::new(false);
+/// The app's own files are being dragged out: its window does not take them.
+static OWN: AtomicBool = AtomicBool::new(false);
+
+/// The window to wake when something was dropped.
+static WAKE: Mutex<Option<egui::Context>> = Mutex::new(None);
+
+/// Set around the app's own drag (`platform::drag_files_out`).
+pub fn own_drag(on: bool) {
+    OWN.store(on, Ordering::Relaxed);
+}
 
 /// What was dropped since the last call.
 pub fn take() -> Option<Dropped> {
@@ -92,8 +102,31 @@ mod win {
         _y: i32,
     }
 
+    /// Windows' helper that draws the picture under the pointer. A window
+    /// that does not pass the drag on to it makes the picture vanish over
+    /// it and come back half drawn (white, black or without its label).
+    const CLSID_DRAGDROPHELPER: Guid = Guid(0x4657_278A, 0x411B, 0x11d2, [0x83, 0x9A, 0, 0xC0, 0x4F, 0xD9, 0x18, 0xD0]);
+    const IID_IDROPTARGETHELPER: Guid = Guid(0x4657_278B, 0x411B, 0x11d2, [0x83, 0x9A, 0, 0xC0, 0x4F, 0xD9, 0x18, 0xD0]);
+
+    #[repr(C)]
+    struct HelperVtbl {
+        _unknown: [*const c_void; 3],
+        drag_enter: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const PointL, u32) -> Hresult,
+        drag_leave: unsafe extern "system" fn(*mut c_void) -> Hresult,
+        drag_over: unsafe extern "system" fn(*mut c_void, *const PointL, u32) -> Hresult,
+        drop: unsafe extern "system" fn(*mut c_void, *mut c_void, *const PointL, u32) -> Hresult,
+        _show: *const c_void,
+    }
+
+    /// The helper's table and object, when Windows gave one.
+    unsafe fn helper<'a>(this: *mut Target) -> Option<(&'a HelperVtbl, *mut c_void)> {
+        let h = (*this).helper;
+        (!h.is_null()).then(|| (&**(h as *const *const HelperVtbl), h))
+    }
+
     #[link(name = "ole32")]
     extern "system" {
+        fn CoCreateInstance(clsid: *const Guid, outer: *mut c_void, ctx: u32, iid: *const Guid, out: *mut *mut c_void) -> Hresult;
         fn OleInitialize(reserved: *mut c_void) -> Hresult;
         fn RegisterDragDrop(hwnd: *mut c_void, target: *mut c_void) -> Hresult;
         fn RevokeDragDrop(hwnd: *mut c_void) -> Hresult;
@@ -138,6 +171,8 @@ mod win {
     struct Target {
         vtbl: *const DropTargetVtbl,
         refs: AtomicU32,
+        hwnd: *mut c_void,
+        helper: *mut c_void,
     }
 
     static VTBL: DropTargetVtbl = DropTargetVtbl { qi, add_ref, release, drag_enter, drag_over, drag_leave, drop };
@@ -159,14 +194,20 @@ mod win {
     unsafe extern "system" fn release(this: *mut Target) -> u32 {
         (*this).refs.fetch_sub(1, Ordering::SeqCst).saturating_sub(1).max(1)
     }
-    unsafe extern "system" fn drag_enter(_: *mut Target, data: *mut c_void, _: u32, _: PointL, effect: *mut u32) -> Hresult {
-        let ok = !read(data, true).is_empty();
+    unsafe extern "system" fn drag_enter(this: *mut Target, data: *mut c_void, _: u32, at: PointL, effect: *mut u32) -> Hresult {
+        let ok = !OWN.load(Ordering::Relaxed) && !read(data, true).is_empty();
         HOVER.store(ok, Ordering::Relaxed);
         *effect = pick_effect(ok, *effect);
+        if let Some((v, h)) = helper(this) {
+            (v.drag_enter)(h, (*this).hwnd, data, &at, *effect);
+        }
         S_OK
     }
-    unsafe extern "system" fn drag_over(_: *mut Target, _: u32, _: PointL, effect: *mut u32) -> Hresult {
+    unsafe extern "system" fn drag_over(this: *mut Target, _: u32, at: PointL, effect: *mut u32) -> Hresult {
         *effect = pick_effect(HOVER.load(Ordering::Relaxed), *effect);
+        if let Some((v, h)) = helper(this) {
+            (v.drag_over)(h, &at, *effect);
+        }
         S_OK
     }
     /// Copy when the source allows it, else link; nothing when unwanted.
@@ -179,19 +220,28 @@ mod win {
             DROPEFFECT_LINK
         }
     }
-    unsafe extern "system" fn drag_leave(_: *mut Target) -> Hresult {
+    unsafe extern "system" fn drag_leave(this: *mut Target) -> Hresult {
         HOVER.store(false, Ordering::Relaxed);
+        if let Some((v, h)) = helper(this) {
+            (v.drag_leave)(h);
+        }
         S_OK
     }
-    unsafe extern "system" fn drop(_: *mut Target, data: *mut c_void, _: u32, _: PointL, effect: *mut u32) -> Hresult {
+    unsafe extern "system" fn drop(this: *mut Target, data: *mut c_void, _: u32, at: PointL, effect: *mut u32) -> Hresult {
         HOVER.store(false, Ordering::Relaxed);
         let got = read(data, false);
         *effect = if got.is_empty() { DROPEFFECT_NONE } else { DROPEFFECT_COPY };
+        if let Some((v, h)) = helper(this) {
+            (v.drop)(h, data, &at, *effect);
+        }
         if !got.is_empty() {
             if let Ok(mut d) = DROPPED.lock() {
                 let slot = d.get_or_insert_with(Dropped::default);
                 slot.links.extend(got.links);
                 slot.files.extend(got.files);
+            }
+            if let Some(ctx) = WAKE.lock().ok().and_then(|w| w.clone()) {
+                ctx.request_repaint();
             }
         }
         S_OK
@@ -290,11 +340,24 @@ mod win {
             FOUND.store(0, Ordering::SeqCst);
             EnumThreadWindows(GetCurrentThreadId(), Some(each), 0);
             let hwnd = FOUND.load(Ordering::SeqCst) as *mut c_void;
+            accept_on(hwnd)
+        }
+    }
+
+    /// Our handler on `hwnd`, a window of this thread.
+    pub fn accept_on(hwnd: *mut c_void) -> bool {
+        // SAFETY: as above.
+        unsafe {
             if hwnd.is_null() {
                 return false;
             }
             OleInitialize(std::ptr::null_mut());
-            let target = Box::into_raw(Box::new(Target { vtbl: &VTBL, refs: AtomicU32::new(1) }));
+            let mut helper: *mut c_void = std::ptr::null_mut();
+            // 1 = CLSCTX_INPROC_SERVER. Without it drops still work.
+            if CoCreateInstance(&CLSID_DRAGDROPHELPER, std::ptr::null_mut(), 1, &IID_IDROPTARGETHELPER, &mut helper) != S_OK {
+                helper = std::ptr::null_mut();
+            }
+            let target = Box::into_raw(Box::new(Target { vtbl: &VTBL, refs: AtomicU32::new(1), hwnd, helper }));
             RevokeDragDrop(hwnd);
             RegisterDragDrop(hwnd, target as *mut c_void) == S_OK
         }
@@ -312,6 +375,22 @@ pub fn accept() -> bool {
     {
         true
     }
+}
+
+/// [`accept`] for one window, which is redrawn when something is dropped.
+/// The window library's own handler takes only files and does not pass the
+/// drag on to Windows' picture (see the helper above).
+#[cfg(windows)]
+pub fn accept_on(ctx: &egui::Context, hwnd: isize) -> bool {
+    if let Ok(mut w) = WAKE.lock() {
+        *w = Some(ctx.clone());
+    }
+    win::accept_on(hwnd as *mut std::ffi::c_void)
+}
+
+#[cfg(not(windows))]
+pub fn accept_on(_ctx: &egui::Context, _hwnd: isize) -> bool {
+    true
 }
 
 #[cfg(test)]

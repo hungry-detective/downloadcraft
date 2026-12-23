@@ -11,7 +11,7 @@ let lastFallbackError = "";
 // Must match manifest version + content.js EXT_VER. Tabs running an older
 // content script are rejected with a "reload the tab" error instead of
 // failing mysteriously (their extension APIs are gone after a reload).
-const EXT_VER = "0.11.49";
+const EXT_VER = "0.11.50";
 
 // Promise-style calls (the `await api.*` ones below) go through this handle so
 // one file serves both engines: Firefox exposes the promise-returning
@@ -1081,24 +1081,26 @@ chrome.runtime.onInstalled.addListener((details) => {
 });
 
 async function refreshOpenTabs() {
+  let tabs = [];
+  try { tabs = await api.tabs.query({}); } catch (e) { return; /* tabs API unavailable */ }
+  // All at once, the ones being looked at first: a sleeping (frozen) tab
+  // answers only when it wakes, and used to hold up every tab after it.
+  // A discarded tab loads the new script by itself when it is opened.
+  const open = tabs.filter((t) => t.id !== undefined && !t.discarded);
+  open.sort((a, b) => (b.active ? 1 : 0) - (a.active ? 1 : 0));
+  await Promise.all(open.map(refreshTab));
+}
+async function refreshTab(t) {
   try {
-    const tabs = await api.tabs.query({});
-    for (const t of tabs) {
-      if (t.id === undefined) continue;
-      try {
-        await api.scripting.executeScript({
-          target: { tabId: t.id },
-          files: ["rank.js", "content.js"],
-        });
-        // Page reader: catches what the open tab loads from now on.
-        await api.scripting.executeScript({ target: { tabId: t.id, allFrames: true }, files: ["page-relay.js"] });
-        await api.scripting.executeScript({ target: { tabId: t.id, allFrames: true }, files: ["page-hook.js"], world: "MAIN" });
-      } catch (e) {
-        /* chrome:// pages, web store, etc. — not scriptable, skip */
-      }
-    }
+    await api.scripting.executeScript({
+      target: { tabId: t.id },
+      files: ["rank.js", "content.js"],
+    });
+    // Page reader: catches what the open tab loads from now on.
+    await api.scripting.executeScript({ target: { tabId: t.id, allFrames: true }, files: ["page-relay.js"] });
+    await api.scripting.executeScript({ target: { tabId: t.id, allFrames: true }, files: ["page-hook.js"], world: "MAIN" });
   } catch (e) {
-    /* tabs API unavailable */
+    /* chrome:// pages, web store, etc. — not scriptable, skip */
   }
 }
 

@@ -22,6 +22,7 @@ mod add_dialog;
 mod hits;
 mod preview_pane;
 mod phone;
+mod transfers;
 mod windows;
 mod panels;
 pub(crate) use theme::*;
@@ -641,6 +642,11 @@ pub struct CraftApp {
     hide_col_icons: bool,
     /// This press already started a drag out of the list.
     drag_out_done: bool,
+    /// A drag out of the window just ended: tell egui the button is up.
+    lost_release: bool,
+    /// Our own drop handler is on the window (`linkdrop::accept_on`).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    drop_ready: bool,
     update_status: String,
     update_busy: bool,
     update_rx: Option<std::sync::mpsc::Receiver<(String, Option<crate::selfupdate::Asset>, bool)>>,
@@ -936,6 +942,8 @@ impl CraftApp {
             hdr_menu: None,
             qdrag: None,
             drag_out_done: false,
+            lost_release: false,
+            drop_ready: false,
             update_status: String::new(),
             update_busy: false,
             update_rx: None,
@@ -1901,7 +1909,28 @@ const SPEED_W: f32 = 74.0;
 const ETA_W: f32 = 74.0;
 const DATE_W: f32 = 104.0;
 
+/// The left button is up, told where nothing can take it for a click.
+pub(crate) fn release_left(raw: &mut egui::RawInput) {
+    raw.events.insert(
+        0,
+        egui::Event::PointerButton {
+            pos: egui::pos2(-1.0, -1.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    );
+}
+
 impl eframe::App for CraftApp {
+    /// After a drag out of the window the button's release never came (the
+    /// system ran the drag): the list then followed the mouse as if held.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if std::mem::take(&mut self.lost_release) {
+            release_left(raw);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         crate::platform::frame_cap(ctx);
         // The graphics device is gone (issue #20): this window can never
@@ -1938,6 +1967,9 @@ impl eframe::App for CraftApp {
             if let Ok(handle) = frame.window_handle() {
                 if let raw_window_handle::RawWindowHandle::Win32(w) = handle.as_raw() {
                     crate::tray::set_hwnd(w.hwnd.get());
+                    if !self.drop_ready {
+                        self.drop_ready = crate::linkdrop::accept_on(ctx, w.hwnd.get());
+                    }
                     // The global show/hide key, once the window is known.
                     static KEY: std::sync::Once = std::sync::Once::new();
                     KEY.call_once(crate::hotkey::start);
@@ -2389,6 +2421,7 @@ impl eframe::App for CraftApp {
         self.details_window(ctx);
 
         self.about_window(ctx);
+        self.transfers_overlay(ctx);
 
         // ================= manual popups (topmost) + input processing ====
         // Dropdown (menubar) and row context menu render here so their hit

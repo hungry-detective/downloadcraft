@@ -75,8 +75,9 @@ public class TransferService extends Service {
                 .setOnlyAlertOnce(true)
                 .setShowWhen(false)
                 .setContentIntent(Platform.openApp(ctx))
-                .addAction(0, "Pause all", pausePi)
                 .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE);
+        // A file on its way to or from a PC has nothing to pause.
+        if (!title.startsWith("Sending") && !title.startsWith("Receiving")) b.addAction(0, "Pause all", pausePi);
         if (percent >= 0) b.setProgress(100, percent, false);
         else b.setProgress(0, 0, true);
         if (!lines.isEmpty()) {
@@ -109,7 +110,8 @@ public class TransferService extends Service {
             wake.acquire(6 * 60 * 60 * 1000L);
             WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
             if (wm != null) {
-                wifi = wm.createWifiLock(Build.VERSION.SDK_INT >= 29 ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY : WifiManager.WIFI_MODE_FULL_HIGH_PERF, "DownloadCraft:downloads");
+                // Not LOW_LATENCY: that one works only with the screen on.
+                wifi = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "DownloadCraft:downloads");
                 wifi.acquire();
             }
         }

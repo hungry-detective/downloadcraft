@@ -667,6 +667,11 @@ pub fn phase_is_finishing(phase: &str) -> bool {
     phase == "Merging" || phase.starts_with("Converting")
 }
 
+/// How far a finishing phase is: "Converting to MP3 · 40%" is 40.
+pub fn phase_percent(phase: &str) -> Option<u32> {
+    phase_is_finishing(phase).then(|| phase.rsplit_once(" · ")?.1.strip_suffix('%')?.trim().parse().ok()).flatten()
+}
+
 /// A stage as people read it: "Merging" is the video and its sound being
 /// joined into one file.
 pub fn phase_label(phase: &str) -> String {

@@ -732,6 +732,8 @@ pub async fn download_dash(
                 .or_else(|| rep.seg_dur_secs.and_then(|d| dash_seg_count(mpd_dur, d)));
             let rep_id_a = if rep.id.is_empty() { rep.bandwidth.to_string() } else { rep.id.clone() };
             dash_rep_download(&client, &opts, manifest_url, &rep, &rep_id_a, count_a, &a_dest, &shared, &limiter, parallel).await?;
+            // All bytes are in: the windows say "Joining video and sound".
+            shared.set_phase("Merging");
             ffmpeg_mux(&v_dest, Some(&a_dest), &dest).await
         } else {
             // Video-only manifest: deliver the assembled track as-is.

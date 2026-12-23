@@ -247,6 +247,18 @@ fn slow_steps() -> String {
 /// A window that has not answered Windows for this long is a freeze
 /// (Windows itself shows "Not responding" after 5 s).
 pub const FREEZE_AFTER: Duration = Duration::from_secs(15);
+/// The same while the window still gets through its steps: it is only slow
+/// (a PC busy with something else), until it lasts this long.
+const SLOW_FREEZE_AFTER: Duration = Duration::from_secs(60);
+
+/// Whether a silent window is frozen: `in_step` is how long the step it is
+/// in has run. Stuck in one step counts at once; one that keeps moving from
+/// step to step (each a second or three on an overloaded PC) does not.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_freeze(silent: Duration, in_step: Option<Duration>) -> bool {
+    let stuck = in_step.is_none_or(|t| t >= Duration::from_secs(10));
+    silent >= if stuck { FREEZE_AFTER } else { SLOW_FREEZE_AFTER }
+}
 
 /// Freeze reports: a watcher thread asks Windows whether this process's
 /// visible windows still answer (`IsHungAppWindow`: no messages handled
@@ -305,7 +317,8 @@ pub fn watch_for_freezes() {
             if hung {
                 // Windows says so after 5 s of silence.
                 let since = *hung_since.get_or_insert_with(|| std::time::Instant::now() - Duration::from_secs(5));
-                if reported.is_none() && since.elapsed() >= FREEZE_AFTER {
+                let in_step = STEP.lock().ok().and_then(|s| s.1).map(|t| t.elapsed());
+                if reported.is_none() && is_freeze(since.elapsed(), in_step) {
                     reported = record_freeze(since.elapsed(), HUNG_THREAD.load(Ordering::Relaxed));
                 }
             } else if let Some(since) = hung_since.take() {
@@ -790,6 +803,17 @@ impl CrashApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The 2026-12-23 report: frames of 1 to 3 s while two builds ran.
+    #[test]
+    fn a_slow_window_is_not_a_frozen_one() {
+        let s = Duration::from_secs;
+        assert!(!is_freeze(s(16), Some(s(2))));
+        assert!(is_freeze(s(16), Some(s(14))));
+        assert!(is_freeze(s(16), None));
+        assert!(is_freeze(s(61), Some(s(1))));
+        assert!(!is_freeze(s(9), Some(s(9))));
+    }
 
     #[test]
     fn reports_keep_only_the_site_of_a_link() {

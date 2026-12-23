@@ -46,6 +46,10 @@ android {
     }
 
     buildTypes {
+        // `gradlew assembleDebug -PbesideRelease`: installs next to the release app.
+        debug {
+            if (project.hasProperty("besideRelease")) applicationIdSuffix = ".test"
+        }
         release {
             isMinifyEnabled = false
             signingConfig = signingConfigs.getByName(if (keystore != null) "release" else "debug")

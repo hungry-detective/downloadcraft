@@ -132,6 +132,11 @@ pub fn parse_pair_link(text: &str) -> Option<(String, String, String)> {
     Some((format!("{scheme}://{host}"), code, name))
 }
 
+/// Any text as an ASCII header value ("%E0%A6…").
+pub fn percent_encode(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._ ()".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::new();
@@ -167,6 +172,15 @@ pub fn current_code() -> Option<(String, i64)> {
 pub fn remove_device(token_sha: &str) {
     let mut f = load();
     f.devices.retain(|d| d.token_sha != token_sha);
+    save(&f);
+}
+
+/// Another name for a paired device (only here).
+pub fn rename_device(token_sha: &str, name: &str) {
+    let mut f = load();
+    for d in f.devices.iter_mut().filter(|d| d.token_sha == token_sha && !name.trim().is_empty()) {
+        d.name = name.trim().to_string();
+    }
     save(&f);
 }
 
@@ -344,6 +358,7 @@ async fn add(headers: HeaderMap, Json(req): Json<AddReq>) -> Response {
     let Some(url) = shared_link(&req.url) else {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "not a download link or magnet" }))).into_response();
     };
+    note_taken(&url);
     let prefs = crate::confirm::load_prefs();
     let name = crate::model::filename_from_url(&url);
     let mut item = DownloadItem::new(0, url, crate::engine::sanitize_filename(&name), sent_dir(&prefs, &name), prefs.connections);
@@ -374,6 +389,15 @@ struct TakeReq {
     extra_headers: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     quality_pref: String,
+    /// The separate sound track of a captured video, and what is known of it.
+    #[serde(default)]
+    pair_url: String,
+    #[serde(default)]
+    pair_mime: String,
+    #[serde(default)]
+    duration_secs: u64,
+    #[serde(default)]
+    expects_audio: bool,
     #[serde(default)]
     description: String,
     #[serde(default)]
@@ -434,6 +458,7 @@ async fn take(headers: HeaderMap, Json(req): Json<TakeReq>) -> Response {
         return deny();
     }
     let mut req = req;
+    note_taken(&req.url);
     if req.file {
         return take_file(req);
     }
@@ -454,6 +479,12 @@ async fn take(headers: HeaderMap, Json(req): Json<TakeReq>) -> Response {
     item.cookie = req.cookie;
     item.extra_headers = req.extra_headers;
     item.quality_pref = req.quality_pref;
+    if req.pair_url.starts_with("http") {
+        item.pair_url = req.pair_url;
+        item.pair_mime = req.pair_mime;
+    }
+    item.duration_secs = req.duration_secs;
+    item.expects_audio = req.expects_audio;
     item.total_bytes = req.total;
     item.description = if req.from.is_empty() { req.description } else { format!("From {}{}", req.from, if req.description.is_empty() { String::new() } else { format!(": {}", req.description) }) };
     let staged = (!req.stage.is_empty() && !req.pack).then(|| staged_files(&req.stage)).flatten();
@@ -536,6 +567,23 @@ fn take_file(req: TakeReq) -> Response {
     }
 }
 
+/// Links that already came in as downloads: the copy of the same link must
+/// not also ask here (the PC's clipboard offers it before or after).
+static TAKEN: Mutex<Vec<(String, std::time::Instant)>> = Mutex::new(Vec::new());
+
+fn note_taken(url: &str) {
+    let url = crate::model::plain_link(url);
+    let mut v = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    v.retain(|(u, at)| *u != url && at.elapsed().as_secs() < 60);
+    v.push((url, std::time::Instant::now()));
+}
+
+/// `url` arrived as a download in the last minute.
+pub fn just_taken(url: &str) -> bool {
+    let url = crate::model::plain_link(url);
+    TAKEN.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(u, at)| *u == url && at.elapsed().as_secs() < 60)
+}
+
 /// Links another device offers (copied there): (link, from whom).
 static OFFERS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
@@ -563,6 +611,38 @@ async fn offer(headers: HeaderMap, Json(req): Json<OfferReq>) -> Response {
     let mut v = OFFERS.lock().unwrap_or_else(|e| e.into_inner());
     v.retain(|(u, _)| *u != req.url);
     v.push((req.url, from));
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+/// Scripts a paired PC sent for the phone's browser: (text, from whom).
+static SCRIPTS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+#[allow(dead_code)]
+pub fn take_scripts() -> Vec<(String, String)> {
+    std::mem::take(&mut *SCRIPTS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[derive(Deserialize)]
+struct ScriptReq {
+    text: String,
+    #[serde(default)]
+    from: String,
+}
+
+/// A user script dropped on a paired PC's window: this phone's browser
+/// shows its install sheet (nothing is installed without a tap there).
+async fn script(headers: HeaderMap, Json(req): Json<ScriptReq>) -> Response {
+    if !authorized(&headers) {
+        return deny();
+    }
+    if !cfg!(target_os = "android") {
+        return (StatusCode::CONFLICT, Json(serde_json::json!({ "error": "this is a computer" }))).into_response();
+    }
+    if !crate::sendto::is_user_script(&req.text) {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "not a user script" }))).into_response();
+    }
+    let from: String = req.from.chars().filter(|c| !c.is_control()).take(40).collect();
+    SCRIPTS.lock().unwrap_or_else(|e| e.into_inner()).push((req.text, from));
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
@@ -617,6 +697,12 @@ async fn upload(headers: HeaderMap, axum::extract::Path((stage, kind)): axum::ex
         return deny();
     }
     let bad = |m: &str| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": m }))).into_response();
+    // "data-s", "pack-s": without its empty parts (`sendto::Pieces`).
+    let (kind, in_pieces) = match kind.as_str() {
+        "data-s" => ("data".to_string(), true),
+        "pack-s" => ("pack".to_string(), true),
+        _ => (kind, false),
+    };
     let suffix = match kind.as_str() {
         "data" => ".dcdata",
         "journal" => ".dcjournal",
@@ -634,16 +720,51 @@ async fn upload(headers: HeaderMap, axum::extract::Path((stage, kind)): axum::ex
     let mut incoming = target.as_os_str().to_os_string();
     incoming.push(".incoming");
     let incoming = std::path::PathBuf::from(incoming);
+    // Its progress bar here; one whose sender goes away ends as stopped.
+    struct Bar(Option<String>);
+    impl Drop for Bar {
+        fn drop(&mut self) {
+            if let Some(k) = &self.0 {
+                crate::sendto::transfer_end(k, "stopped before all of it came");
+            }
+        }
+    }
+    let text = |h: &str| headers.get(h).and_then(|v| v.to_str().ok()).map(percent_decode).unwrap_or_default();
+    let bar = Bar(matches!(kind.as_str(), "file" | "data" | "pack").then(|| format!("in-{stage}")));
+    if let Some(k) = &bar.0 {
+        let total = headers.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let (name, from) = (text("x-dc-name"), text("x-dc-from"));
+        crate::sendto::transfer_begin(k, if name.is_empty() { "A file" } else { &name }, if from.is_empty() { "another device" } else { &from }, false, total);
+    }
     let written = async {
         use futures_util::StreamExt;
         use tokio::io::AsyncWriteExt;
-        let mut f = tokio::fs::File::create(&incoming).await?;
         let mut stream = body.into_data_stream();
         let mut n: u64 = 0;
+        if in_pieces {
+            let mut f = std::fs::File::create(&incoming)?;
+            let mut pieces = crate::sendto::Pieces::default();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(std::io::Error::other)?;
+                pieces.feed(&chunk, &mut f)?;
+                if let Some(k) = &bar.0 {
+                    crate::sendto::transfer_add(k, chunk.len() as u64);
+                }
+            }
+            n = pieces.whole.ok_or_else(|| std::io::Error::other("it stopped before its end"))?;
+            f.set_len(n)?;
+            drop(f);
+            tokio::fs::rename(&incoming, &target).await?;
+            return Ok::<u64, std::io::Error>(n);
+        }
+        let mut f = tokio::fs::File::create(&incoming).await?;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(std::io::Error::other)?;
             n += chunk.len() as u64;
             f.write_all(&chunk).await?;
+            if let Some(k) = &bar.0 {
+                crate::sendto::transfer_add(k, chunk.len() as u64);
+            }
         }
         f.flush().await?;
         drop(f);
@@ -652,7 +773,12 @@ async fn upload(headers: HeaderMap, axum::extract::Path((stage, kind)): axum::ex
     }
     .await;
     match written {
-        Ok(n) => Json(serde_json::json!({ "bytes": n })).into_response(),
+        Ok(n) => {
+            if let Some(k) = &bar.0 {
+                crate::sendto::transfer_end(k, "");
+            }
+            Json(serde_json::json!({ "bytes": n })).into_response()
+        }
         Err(e) => {
             let _ = std::fs::remove_file(&incoming);
             (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response()
@@ -729,6 +855,7 @@ pub async fn serve(port: u16, mut stop: tokio::sync::watch::Receiver<bool>) -> R
         .route("/api/control", post(control))
         .route("/api/take", post(take))
         .route("/api/offer", post(offer))
+        .route("/api/script", post(script).layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)))
         .route("/api/upload/{stage}/{kind}", axum::routing::put(upload).layer(axum::extract::DefaultBodyLimit::disable()))
         .with_state(Arc::new(Shared { fails: Mutex::new((Instant::now(), 0)) }));
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))

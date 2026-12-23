@@ -1,4 +1,83 @@
-# Download Craft 0.12.2
+# Download Craft 0.12.3
+
+**Android users of 0.12.2:** the update card stayed on Home even when you
+were up to date. Update to this version and it goes away.
+
+## What's new
+
+- **See what is being sent.** Sending between phone and PC now shows a
+  progress bar on both sides. Sending the same thing twice by accident is
+  no longer possible.
+- **Send to phone from the browser.** The Download File Info window has a
+  **Send to phone** button.
+- **Try it on your PC.** When a download fails on the phone and a PC is
+  paired, the phone offers to hand it over.
+- **Remote control is simpler on the PC:** a switch, Add a device and My
+  devices. The Classic layout's Options has a Remote control tab too.
+- **Faster audio on Android.** Converting to MP3 is several times faster,
+  and shows the percent, a filling bar and the time left.
+- **Android list tabs:** four whole tabs across the screen; swipe the list
+  to move between them.
+- **Android browser, videos:** the video sheet lists the page's qualities
+  with a picture and size. With a paired PC reachable, you choose whether
+  to download on the phone or on the PC.
+- **Android browser, scripts:** a new install sheet, a simpler editor with
+  copy, paste and clear, more details in the script list, and a badge in
+  the address bar with the number of scripts running on the page.
+- **Sheets follow your finger** when you pull them down, everywhere in the
+  Android app.
+- **Drop a user script on the PC window** (a `.js` file) to install it in
+  your paired phone's browser.
+
+## Fixes
+
+- An unfinished download sent from the phone to the PC started again from
+  zero; it now carries on. Only the parts that have arrived are sent.
+- The Android app thought it was still 0.12.1 after updating to 0.12.2.
+- Received downloads no longer open the Add download sheet.
+- Android showed a download speed while converting or joining a file.
+- Sending keeps going when the phone's app is in the background.
+- Windows: dragging a finished download into Explorer works, the picture
+  under the mouse stays whole, and the list no longer scrolls by itself
+  afterwards.
+- A slow window that is still working is no longer reported as frozen.
+- Browser extension 0.11.50: after an update, one sleeping tab no longer
+  holds up all the others.
+
+## Install
+
+**Windows 10/11.** Run `DownloadCraft-0.12.3-windows-x64-setup.exe` (installs
+for your user, no administrator rights), or extract
+`DownloadCraft-0.12.3-windows-x64-portable.zip` and run `download_craft.exe`.
+Windows on ARM: `DownloadCraft-0.12.3-windows-arm64-setup.exe`; 32-bit
+Windows: `DownloadCraft-0.12.3-windows-x86-setup.exe`. Windows 7/8.1
+(64-bit): extract `DownloadCraft-0.12.3-windows-x64-win7.zip`. Already
+installed: About → Check again.
+
+**macOS 12+.** Unzip `DownloadCraft-0.12.3-macos-Universal.zip` and move
+`Download Craft.app` into Applications. This build is not notarized: right-click
+→ Open the first time.
+
+**Linux (glibc 2.28+).** x86-64: `downloadcraft_0.12.3_amd64.deb` (Ubuntu,
+Debian, Mint), `downloadcraft-0.12.3-1.x86_64.rpm` (Fedora, openSUSE),
+`downloadcraft-0.12.3-1-x86_64.pkg.tar.zst` (Arch) or
+`DownloadCraft-0.12.3-x86_64.AppImage`. ARM64:
+`downloadcraft_0.12.3_arm64.deb`, `downloadcraft-arm64-0.12.3-1.aarch64.rpm`
+or `DownloadCraft-arm64-0.12.3.AppImage`.
+
+**Android 8+ (preview).** Open `DownloadCraft-0.12.3-android.apk` on your
+phone and allow installing it.
+
+**Browser extensions.** Firefox: install
+[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
+or load `DownloadCraft-Firefox-0.11.50.xpi` from
+`about:debugging#/runtime/this-firefox`. Edge: install
+[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
+Chrome and Brave: extract `DownloadCraft-Chrome-0.11.50.zip` and load the
+extracted folder in `chrome://extensions`. With the app running, the
+extension updates itself.
+
+# Earlier: Download Craft 0.12.2
 
 ## What's new
 
@@ -48,39 +127,6 @@
 **Android users of 0.12.1:** that preview was signed with a temporary key,
 so uninstall it once and install this APK. Updates after this one install
 in place from inside the app.
-
-## Install
-
-**Windows 10/11.** Run `DownloadCraft-0.12.2-windows-x64-setup.exe` (installs
-for your user, no administrator rights), or extract
-`DownloadCraft-0.12.2-windows-x64-portable.zip` and run `download_craft.exe`.
-Windows on ARM: `DownloadCraft-0.12.2-windows-arm64-setup.exe`; 32-bit
-Windows: `DownloadCraft-0.12.2-windows-x86-setup.exe`. Windows 7/8.1
-(64-bit): extract `DownloadCraft-0.12.2-windows-x64-win7.zip`. Already
-installed: About → Check again.
-
-**macOS 12+.** Unzip `DownloadCraft-0.12.2-macos-Universal.zip` and move
-`Download Craft.app` into Applications. This build is not notarized: right-click
-→ Open the first time.
-
-**Linux (glibc 2.28+).** x86-64: `downloadcraft_0.12.2_amd64.deb` (Ubuntu,
-Debian, Mint), `downloadcraft-0.12.2-1.x86_64.rpm` (Fedora, openSUSE),
-`downloadcraft-0.12.2-1-x86_64.pkg.tar.zst` (Arch) or
-`DownloadCraft-0.12.2-x86_64.AppImage`. ARM64:
-`downloadcraft_0.12.2_arm64.deb`, `downloadcraft-arm64-0.12.2-1.aarch64.rpm`
-or `DownloadCraft-arm64-0.12.2.AppImage`.
-
-**Android 8+ (preview).** Open `DownloadCraft-0.12.2-android.apk` on your
-phone and allow installing it.
-
-**Browser extensions.** Firefox: install
-[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
-or load `DownloadCraft-Firefox-0.11.49.xpi` from
-`about:debugging#/runtime/this-firefox`. Edge: install
-[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
-Chrome and Brave: extract `DownloadCraft-Chrome-0.11.49.zip` and load the
-extracted folder in `chrome://extensions`. With the app running, the
-extension updates itself.
 
 # Earlier: Download Craft 0.12.1
 
