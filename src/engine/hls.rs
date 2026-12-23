@@ -1376,9 +1376,12 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), want);
         assert!(mutex_guard(&shared.note).clone().unwrap().starts_with("1 of 60 pieces"));
         gone.store(4, Ordering::SeqCst);
-        // Several times: which piece ends first differs, the reason must not.
-        for i in 0..12 {
-            let r = download_hls(&format!("{base}/list.m3u8"), &dir.join(format!("b{i}.ts")), 8, &EngineOpts::default(), &Arc::new(SharedState::new())).await;
+        // Several at once: which piece ends first differs, the reason must not.
+        let tries = (0..12).map(|i| {
+            let (url, to) = (format!("{base}/list.m3u8"), dir.join(format!("b{i}.ts")));
+            async move { download_hls(&url, &to, 8, &EngineOpts::default(), &Arc::new(SharedState::new())).await }
+        });
+        for r in futures_util::future::join_all(tries).await {
             let e = r.unwrap_err().to_string();
             assert!(e.contains("404"), "{e}");
         }
