@@ -248,6 +248,13 @@ pub struct DownloadItem {
     pub username: String,
     #[serde(default)]
     pub password: String,
+    /// This download's own proxy ("" = the one in Settings; "direct" = none).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proxy: String,
+    /// Android: the folder on a card or USB drive the finished file is copied
+    /// to ("" = none, or it is there).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub move_to: String,
     #[serde(default)]
     pub resumable: bool,
     /// Optional expected SHA-256 hex digest for integrity verification.
@@ -545,6 +552,8 @@ impl DownloadItem {
             extra_headers: std::collections::BTreeMap::new(),
             username: String::new(),
             password: String::new(),
+            proxy: String::new(),
+            move_to: String::new(),
             resumable: false,
             checksum_sha256: String::new(),
             description: String::new(),
@@ -2181,12 +2190,21 @@ fn write_queue(path: &std::path::Path, items: &[DownloadItem]) -> Result<(), Str
     atomic_write(path, json.as_bytes()).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// Whether a finished file is where it was saved (on Android also in a folder
+/// only the document interface opens).
+pub fn is_there(path: &std::path::Path) -> bool {
+    #[cfg(target_os = "android")]
+    return crate::android::there(path);
+    #[cfg(not(target_os = "android"))]
+    path.exists()
+}
+
 /// Is this row effectively gone — a failure, or a "Completed" row whose file
 /// no longer exists? Such an entry must never block a fresh capture.
 fn entry_is_dead(d: &DownloadItem) -> bool {
     match &d.status {
         Status::Failed(_) => true,
-        Status::Completed => !d.dest_path().exists(),
+        Status::Completed => !is_there(&d.dest_path()),
         _ => false,
     }
 }
@@ -2413,6 +2431,9 @@ fn append_to_queue_at(path: &std::path::Path, item: &mut DownloadItem) -> Append
         items[pos].extra_headers = std::mem::take(&mut item.extra_headers);
         items[pos].username = std::mem::take(&mut item.username);
         items[pos].password = std::mem::take(&mut item.password);
+        if !item.proxy.trim().is_empty() {
+            items[pos].proxy = std::mem::take(&mut item.proxy);
+        }
         let checksum_changed = items[pos].checksum_sha256 != item.checksum_sha256;
         items[pos].checksum_sha256 = std::mem::take(&mut item.checksum_sha256);
         items[pos].pair_url = std::mem::take(&mut item.pair_url);

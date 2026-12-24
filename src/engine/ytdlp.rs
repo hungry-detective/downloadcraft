@@ -105,14 +105,38 @@ pub(crate) fn with_extras(format: String, pref: &str, x: &VideoExtras, can_merge
         let cap = quality_cap(pref).map(|h| format!("[height<={h}]")).unwrap_or_default();
         f = format!("bv*[vcodec^=avc1]{cap}+ba[acodec^=mp4a]/b[vcodec^=avc1][acodec^=mp4a]{cap}/{f}");
     }
+    if x.av1 && can_merge {
+        let cap = quality_cap(pref).map(|h| format!("[height<={h}]")).unwrap_or_default();
+        f = format!("bv*[vcodec^=av01]{cap}+ba[acodec^=mp4a]/bv*[vcodec^=av01]{cap}+ba/{f}");
+    }
     if !x.lang.is_empty() {
-        let l = &x.lang;
-        let tagged = f.replace("+ba", &format!("+ba[language^={l}]")).replace("ba[ext=m4a]/ba/b", &format!("ba[language^={l}][ext=m4a]/ba[language^={l}]/ba[ext=m4a]/ba/b"));
-        if tagged != f {
-            f = format!("{tagged}/{f}");
-        }
+        f = with_lang(&f, &x.lang);
     }
     f
+}
+
+/// The format asking for the sound in language `l` first, then as it was.
+pub(crate) fn with_lang(f: &str, l: &str) -> String {
+    let has = format!("ba[language^={l}]");
+    let tagged: Vec<String> = if f.starts_with("ba") {
+        // The sound alone: each of its choices in that language.
+        f.split('/').filter_map(|c| c.strip_prefix("ba").map(|rest| format!("{has}{rest}"))).collect()
+    } else {
+        f.split('/').filter(|c| c.contains("+ba")).map(|c| c.replace("+ba", &format!("+{has}"))).collect()
+    };
+    if tagged.is_empty() { f.to_string() } else { format!("{}/{f}", tagged.join("/")) }
+}
+
+/// Whether the sound yt-dlp took (`got`) is not in the language asked for.
+pub(crate) fn sound_missing(asked: &str, got: Option<&str>) -> bool {
+    let family = |l: &str| l.split('-').next().unwrap_or("").to_ascii_lowercase();
+    !asked.is_empty() && !got.is_some_and(|g| g.split('+').any(|g| family(g) == family(asked)))
+}
+
+fn note_sound(asked: &str, info: &serde_json::Value, shared: &SharedState) {
+    if sound_missing(asked, info.get("language").and_then(|v| v.as_str())) {
+        shared.set_note(format!("no sound in \"{asked}\" was found: the video's usual sound was taken"));
+    }
 }
 
 /// A menu quality that asks for HDR ("2160p60 HDR").
@@ -699,48 +723,7 @@ pub(crate) async fn ytdlp_direct(
     cookies: Option<&std::path::Path>,
     source_ip: Option<std::net::IpAddr>,
 ) -> Result<()> {
-    let mut cmd = tokio::process::Command::new(exe);
-    cmd.kill_on_drop(true);
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd.arg("--no-playlist").arg("--no-warnings").arg("-j").arg("-f").arg(format);
-    if let Some(ip) = source_ip {
-        cmd.arg("--source-address").arg(ip.to_string());
-    }
-    if let Some((name, path)) = js_runtime_path() {
-        cmd.arg("--js-runtimes").arg(format!("{name}:{}", path.display()));
-    }
-    if let Some(jar) = cookies {
-        cmd.arg("--cookies").arg(jar);
-    }
-    if !opts.referer.trim().is_empty() {
-        cmd.arg("--referer").arg(opts.referer.trim());
-    }
-    if opts.captured_headers.applies_to(url) {
-        for (name, value) in &opts.captured_headers.headers {
-            cmd.arg("--add-header").arg(format!("{name}:{value}"));
-        }
-    }
-    if let Some(p) = opts.effective_proxy(url) {
-        cmd.arg("--proxy").arg(p);
-    }
-    if crate::engine::ignore_cert_errors() || opts.ignore_certs {
-        cmd.arg("--no-check-certificates");
-    }
-    if opts.impersonate {
-        cmd.arg("--impersonate").arg("chrome");
-    }
-    if !opts.ytdlp_user_agent.is_empty() {
-        cmd.arg("--user-agent").arg(&opts.ytdlp_user_agent);
-    }
-    cmd.arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
-    // Its own process group / job, like the download itself: stopping the
-    // download stops yt-dlp and everything it started (JS runtime, merger).
-    #[cfg(unix)]
-    cmd.process_group(0);
+    let mut cmd = ytdlp_ask(exe, url, format, opts, cookies, source_ip);
     shared.set_phase("Getting info");
     let child = cmd.spawn().map_err(|e| anyhow!("yt-dlp launch: {e}"))?;
     let _tree = crate::platform::HelperProcessTree::attach(&child)
@@ -751,7 +734,14 @@ pub(crate) async fn ytdlp_direct(
     if shared.cancelled.load(Ordering::SeqCst) {
         return Err(anyhow!("cancelled"));
     }
-    let info: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| anyhow!("yt-dlp named no file"))?;
+    let info: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| {
+        // Its own words, not only that it failed.
+        let said = String::from_utf8_lossy(&out.stderr);
+        match said.lines().rev().find(|l| l.starts_with("ERROR")) {
+            Some(l) => anyhow!("yt-dlp named no file: {}", l.chars().take(300).collect::<String>()),
+            None => anyhow!("yt-dlp named no file"),
+        }
+    })?;
     if info.get("is_live").and_then(|v| v.as_bool()).unwrap_or(false) {
         return Err(anyhow!("a live stream"));
     }
@@ -796,10 +786,35 @@ pub(crate) async fn ytdlp_direct(
     }
     shared.external_helper.store(false, Ordering::SeqCst);
     job_log(&opts.log_key, format!("yt-dlp found the file; the app downloads it over {} connections", connections.clamp(1, 32)));
+    // Started before its details were read: named after the video now, not
+    // after its address ("Chunk8-jurw", with no extension).
+    let (facts, _) = facts_of(&info);
+    let named;
+    let dest = if opts.allow_rename && named_by_link(dest, url) && !facts.title.is_empty() {
+        named = crate::model::conflict_free_dest(&dest.with_file_name(facts.file_name("")));
+        if let Some(n) = named.file_name() {
+            mutex_guard(&shared.resolved_name).replace(n.to_string_lossy().into_owned());
+        }
+        &named
+    } else {
+        dest
+    };
+    if !facts.thumb.is_empty() {
+        mutex_guard(&shared.thumb).get_or_insert(facts.thumb);
+    }
+    note_sound(&opts.extras.lang, &info, shared);
     let mut legs = urls.into_iter();
     let video = legs.next().unwrap_or_default();
     let audio = legs.next();
     download_adaptive_as(video, audio, dest.clone(), connections, o, shared.clone(), true).await
+}
+
+/// Whether `dest` has only a placeholder's name or the last part of the
+/// page's address, no title.
+pub(crate) fn named_by_link(dest: &std::path::Path, url: &str) -> bool {
+    let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let link = crate::model::filename_from_url(url);
+    crate::model::is_fallback_filename(&name) || name == link || name.strip_suffix(".mp4").is_some_and(|s| s == link || s.starts_with("download_"))
 }
 
 /// yt-dlp's `--print` line (`dcinfo@{...}`) as JSON. A field yt-dlp has
@@ -823,6 +838,7 @@ pub(crate) async fn download_with_ytdlp(
     shared.ytdlp_tried.store(true, Ordering::SeqCst);
     // Copied out: the progress reader runs on its own task.
     let is_part = opts.part.is_some();
+    let asked_lang = opts.extras.lang.clone();
     let trust_length = youtube_id(url).is_some();
     wait_if_paused(shared).await?;
     if let Some(parent) = dest.parent() {
@@ -850,9 +866,9 @@ pub(crate) async fn download_with_ytdlp(
         && !is_part
         && !wants_audio_only(&opts.quality_pref)
         && !split_extras(&opts.quality_pref).1.subs_only
-        && dest.file_name().is_some_and(|n| crate::model::is_fallback_filename(&n.to_string_lossy()));
+        && named_by_link(dest, url);
     let jar = write_cookie_jar(&opts.cookie, &cookie_domain(url)).await?;
-    let mut cmd = tokio::process::Command::new(exe);
+    let mut cmd = tokio::process::Command::from(ytdlp_command(exe));
     cmd.kill_on_drop(true);
     #[cfg(windows)]
     {
@@ -865,7 +881,7 @@ pub(crate) async fn download_with_ytdlp(
     // The app's own copy is fetched here when nothing else exists, so a first
     // 1080p download sets itself up instead of quietly capping at 720p.
     let mut merge_ffmpeg = ffmpeg_path();
-    if merge_ffmpeg.is_none() {
+    if merge_ffmpeg.is_none() && !cfg!(target_os = "android") {
         if let Ok(c) = opts.build_client() {
             shared.set_phase("Fetching ffmpeg");
             match ensure_ffmpeg(&c).await {
@@ -893,7 +909,7 @@ pub(crate) async fn download_with_ytdlp(
     } else if vimeo_needs_audio(url) || opts.require_audio {
         audio_required_format(&opts.quality_pref, merge_ffmpeg.is_some())
     } else {
-        ytdlp_format_with(&opts.quality_pref, merge_ffmpeg.is_some())
+        post_format(url, &opts.quality_pref, ytdlp_format_with(&opts.quality_pref, merge_ffmpeg.is_some()))
     };
     let format = with_extras(format, &opts.quality_pref, &opts.extras, merge_ffmpeg.is_some());
     let x = &opts.extras;
@@ -902,7 +918,10 @@ pub(crate) async fn download_with_ytdlp(
     // the app downloads what it found over every connection, with resume.
     // (Not for MKV, chapters or subtitles only: yt-dlp's own steps.)
     if !wants_audio_only(&opts.quality_pref) && !is_playlist_url(url) && !opts.overwrite_existing && opts.part.is_none() && !(x.mkv || x.chapters || x.subs_only) {
-        match ytdlp_direct(exe, url, dest, &format, connections, opts, shared, jar.as_ref().map(|j| j.0.as_path()), source_ip).await {
+        // A phone has no FFmpeg for yt-dlp to join with, but the app joins
+        // what it downloads itself.
+        let phone = cfg!(target_os = "android").then(|| post_format(url, &opts.quality_pref, phone_format(&opts.quality_pref))).map(|f| if x.lang.is_empty() { f } else { with_lang(&f, &x.lang) });
+        match ytdlp_direct(exe, url, dest, phone.as_deref().unwrap_or(&format), connections, opts, shared, jar.as_ref().map(|j| j.0.as_path()), source_ip).await {
             Ok(()) => return Ok(()),
             Err(e) if e.to_string() == "cancelled" => return Err(e),
             Err(e) => {
@@ -916,7 +935,7 @@ pub(crate) async fn download_with_ytdlp(
         .arg("--abort-on-unavailable-fragments")
         .arg("--no-simulate")
         .arg("--print")
-        .arg("before_dl:dcinfo@{\"duration\":%(duration)j,\"acodec\":%(acodec)j,\"live\":%(is_live)j,\"manifest\":%(manifest_url)j}")
+        .arg("before_dl:dcinfo@{\"duration\":%(duration)j,\"acodec\":%(acodec)j,\"live\":%(is_live)j,\"language\":%(language)j,\"manifest\":%(manifest_url)j}")
         .arg("--print").arg("after_move:dcfile@%(filepath)j")
         .arg("--newline")
         // `--print` implies quiet mode, which hides progress: without this
@@ -1040,7 +1059,14 @@ pub(crate) async fn download_with_ytdlp(
         let l = if x.lang.is_empty() { "en".to_string() } else { x.lang.clone() };
         let langs = format!("{l},{l}-orig,{l}-US,{l}-GB");
         cmd.arg("--skip-download").arg("--write-subs").arg("--write-auto-subs");
-        cmd.arg("--sub-langs").arg(langs);
+        if crate::engine::is_youtube_page(url) || !x.lang.is_empty() {
+            cmd.arg("--sub-langs").arg(langs);
+        } else if bilibili(url) {
+            // Named "zh-Hans" or "ai-zh"; "danmaku" is the viewers' comments.
+            cmd.arg("--sub-langs").arg("all,-danmaku");
+        }
+        // Other sites: yt-dlp's own choice, English or else the first there
+        // is (a site with no English ended in "no subtitles").
         if merge_ffmpeg.is_some() {
             cmd.arg("--convert-subs").arg("srt");
         }
@@ -1059,7 +1085,7 @@ pub(crate) async fn download_with_ytdlp(
     if crate::model::ui_pref_bool("subtitles", false) && !x.subs_only {
         let langs = crate::model::ui_pref_str("subtitle_langs", "en.*");
         let langs: String = langs.chars().filter(|c| c.is_ascii_alphanumeric() || ",.*-_".contains(*c)).collect();
-        cmd.arg("--write-subs").arg("--sub-langs").arg(if langs.is_empty() { "en.*".to_string() } else { langs });
+        cmd.arg("--write-subs").arg("--sub-langs").arg(site_langs(url, if langs.is_empty() { "en.*" } else { &langs }));
         if merge_ffmpeg.is_some() {
             cmd.arg("--convert-subs").arg("srt");
         }
@@ -1117,6 +1143,7 @@ pub(crate) async fn download_with_ytdlp(
                     progress.set_phase("Downloading the part");
                 }
                 if let Some(info) = ytdlp_info_json(json) {
+                    note_sound(&asked_lang, &info, &progress);
                     // The length is checked against the finished file only
                     // where it is exact (YouTube): other sites round it, or
                     // report the page's video rather than the one saved.
@@ -1237,7 +1264,7 @@ pub(crate) async fn download_with_ytdlp(
         // many videos no longer publish one above 360p at all - yt-dlp then
         // says only "Requested format is not available", which reads like a
         // broken link. Say what actually helps.
-        if merge_ffmpeg.is_none() {
+        if merge_ffmpeg.is_none() && !cfg!(target_os = "android") {
             msg.push_str(
                 " (this video has no single-file format at the quality you asked for - ffmpeg merges video+audio; pick \u{201c}App's own copy\u{201d} under Settings \u{25b8} Plugins \u{25b8} ffmpeg and the app fetches one)",
             );
@@ -1339,4 +1366,101 @@ pub(crate) async fn download_with_ytdlp(
         shared.set_resolution(r);
     }
     Ok(())
+}
+
+fn bilibili(url: &str) -> bool {
+    url::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string())).is_some_and(|h| {
+        ["bilibili.com", "bilibili.tv", "b23.tv"].iter().any(|s| h == *s || h.ends_with(&format!(".{s}")))
+    })
+}
+
+/// The subtitle languages asked for, as this site names them: Bilibili's made
+/// ones are "ai-en", and its "danmaku" (viewers' comments) is no subtitle.
+fn site_langs(url: &str, langs: &str) -> String {
+    if !bilibili(url) {
+        return langs.to_string();
+    }
+    let mut v: Vec<String> = Vec::new();
+    for l in langs.split(',').map(str::trim).filter(|l| !l.is_empty()) {
+        v.push(l.to_string());
+        if !l.starts_with('-') && l != "all" && !l.starts_with("ai-") {
+            v.push(format!("ai-{l}"));
+        }
+    }
+    v.push("-danmaku".into());
+    v.join(",")
+}
+
+#[test]
+fn bilibili_subtitles_have_their_own_names() {
+    assert_eq!(site_langs("https://www.bilibili.com/video/BV1", "en.*,zh"), "en.*,ai-en.*,zh,ai-zh,-danmaku");
+    assert_eq!(site_langs("https://vimeo.com/1", "en.*"), "en.*");
+    assert!(!bilibili("https://notbilibili.com/x"));
+}
+
+/// yt-dlp asked what it would download (`-j`: one line of JSON), as the
+/// download itself would ask.
+pub(crate) fn ytdlp_ask(
+    exe: &std::path::Path,
+    url: &str,
+    format: &str,
+    opts: &EngineOpts,
+    cookies: Option<&std::path::Path>,
+    source_ip: Option<std::net::IpAddr>,
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::from(ytdlp_command(exe));
+    cmd.kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.arg("--no-playlist").arg("--no-warnings").arg("-j").arg("-f").arg(format);
+    if let Some(ip) = source_ip {
+        cmd.arg("--source-address").arg(ip.to_string());
+    }
+    if let Some((name, path)) = js_runtime_path() {
+        cmd.arg("--js-runtimes").arg(format!("{name}:{}", path.display()));
+    }
+    if let Some(jar) = cookies {
+        cmd.arg("--cookies").arg(jar);
+    }
+    if !opts.referer.trim().is_empty() {
+        cmd.arg("--referer").arg(opts.referer.trim());
+    }
+    if opts.captured_headers.applies_to(url) {
+        for (name, value) in &opts.captured_headers.headers {
+            cmd.arg("--add-header").arg(format!("{name}:{value}"));
+        }
+    }
+    if let Some(p) = opts.effective_proxy(url) {
+        cmd.arg("--proxy").arg(p);
+    }
+    if crate::engine::ignore_cert_errors() || opts.ignore_certs {
+        cmd.arg("--no-check-certificates");
+    }
+    if opts.impersonate {
+        cmd.arg("--impersonate").arg("chrome");
+    }
+    if !opts.ytdlp_user_agent.is_empty() {
+        cmd.arg("--user-agent").arg(&opts.ytdlp_user_agent);
+    }
+    cmd.arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    // Its own process group / job, like the download itself: stopping the
+    // download stops yt-dlp and everything it started (JS runtime, merger).
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd
+}
+
+#[cfg(test)]
+#[test]
+fn a_name_from_the_address_gives_way_to_the_title() {
+    let link = "https://www.instagram.com/reel/Chunk8-jurw/";
+    for n in ["Chunk8-jurw", "Chunk8-jurw.mp4", "download_1798053731.bin", "download_1798053731.mp4"] {
+        assert!(named_by_link(std::path::Path::new(n), link), "{n}");
+    }
+    for n in ["Gingerton.mp4", "My Chunk8-jurw.mp4"] {
+        assert!(!named_by_link(std::path::Path::new(n), link), "{n}");
+    }
 }

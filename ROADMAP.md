@@ -56,10 +56,6 @@ reimplement the idea, never copy its code):
   many links at once, a PC-extension-like video sheet in the browser,
   arm64 + armv7 + x86_64 in one APK. Tested on a real phone (Redmi Note
   10 Pro, Android 13). Left:
-  - yt-dlp as the fallback (**next version**): Python inside the app
-    (python.org's Android build), yt-dlp as a separate file that updates by
-    itself without a new app version, our own readers first, the app
-    browser's cookies passed on;
   - Facebook "My Day" (stories): picture and sound joined, with the app
     browser's sign-in (needs the owner's account to test);
   - RAR (UnRAR does not cross-build);
@@ -75,3 +71,17 @@ reimplement the idea, never copy its code):
 ## Browser stores
 
 - **Chrome Web Store:** skipped (the owner's choice: it costs money).
+
+## Shipped in 0.13.0, not tried for real yet
+
+- YouTube sign-in with a real account; a WebM (4K) join of a live YouTube video
+  on the phone (YouTube refused this network that night); AV1 on a phone that
+  plays it.
+- The speed of two networks at once (only the Wi-Fi here has internet; the
+  split over two addresses is tested on this PC).
+- macOS (FFmpeg's quarantine mark, network folders); Bilibili subtitles that
+  need a login.
+- The new recorder at 4K, and in a call with a real second person (tried: real
+  YouTube at 720p60, and a Meet room with test voices). Firefox still records the old way (it drops frames
+  and bits of sound).
+- "Refresh download address" has no page on the phone.

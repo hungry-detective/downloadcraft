@@ -269,7 +269,33 @@ pub(crate) fn queue_picker(ctx: &egui::Context, id: &str, at: Pos2, names: &[Str
     out
 }
 
+/// One YouTube video's page.
+fn is_video(url: &str) -> bool {
+    engine::is_youtube_page(url) && !engine::is_youtube_list(url) && engine::youtube_id(url).is_some_and(|id| id.len() == 11)
+}
+
+/// The qualities offered for videos (empty = the best there is).
+const VIDEO_Q: [(&str, &str); 9] =
+    [("", "Best"), ("2160p", "4K"), ("1440p", "1440p"), ("1080p", "1080p"), ("720p", "720p"), ("480p", "480p"), ("360p", "360p"), ("m4a", "M4A"), ("mp3", "MP3")];
+const VIDEO_C: [(&str, &str, &str); 3] = [
+    ("", "Any codec", "What the site offers first"),
+    (" +compat", "H.264", "Plays on every TV and phone (up to 1080p on YouTube)"),
+    (" +av1", "AV1", "The smallest file; needs a newer player"),
+];
+
+/// The quality and file name a video gets: ("1080p +av1", "Title.mp4").
+fn video_choice(name: &str, q: &str, codec: &str) -> (String, String) {
+    if q == "m4a" || q == "mp3" {
+        let stem = name.strip_suffix(".mp4").unwrap_or(name);
+        return (q.to_string(), format!("{stem}.{q}"));
+    }
+    (format!("{q}{codec}").trim().to_string(), name.to_string())
+}
+
 struct LinksApp {
+    /// Quality and codec for every checked video.
+    video_q: &'static str,
+    video_c: &'static str,
     /// The queue picker is open at this point.
     queue_pick: Option<Pos2>,
     /// The queue the checked links join ("" = Main).
@@ -347,6 +373,7 @@ impl LinksApp {
             .iter()
             .enumerate()
             .take(PROBE_MAX)
+            .filter(|(_, r)| !is_video(&r.url))
             .map(|(i, r)| (i, r.url.clone()))
             .collect();
         self.probes_left = jobs.len();
@@ -463,6 +490,12 @@ impl LinksApp {
             item.description = r.text.clone();
             item.total_bytes = r.size;
             item.queue = self.target_queue.clone();
+            if let Some(id) = engine::youtube_id(&r.url).filter(|_| is_video(&r.url)) {
+                let (quality, file) = video_choice(&item.filename, self.video_q, self.video_c);
+                item.quality_pref = quality;
+                item.filename = file;
+                item.thumb = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
+            }
             match crate::model::append_to_queue(&mut item) {
                 crate::model::AppendResult::Added(id) => added.push(id),
                 crate::model::AppendResult::AlreadyQueued(_) => already += 1,
@@ -829,6 +862,45 @@ impl LinksApp {
 
     // ------------------------------------------------------------- footer --
 
+    /// Quality and codec for the checked videos; only when there are videos.
+    fn video_row(&mut self, ui: &mut egui::Ui) {
+        if !self.rows.iter().any(|r| is_video(&r.url)) {
+            return;
+        }
+        let t = pl();
+        let chip = |ui: &mut egui::Ui, label: &str, on: bool, live: bool| {
+            let w = crate::shaped::width(ui.painter(), label, &reg(11.5)) + 22.0;
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), if live { Sense::click() } else { Sense::hover() });
+            let (fill, bd, fg) = if on && live {
+                (t.primary.gamma_multiply(0.14), t.primary, t.primary)
+            } else if resp.hovered() && live {
+                (t.surface_lt, t.card_bd, t.txt)
+            } else {
+                (t.surface, t.card_bd, if live { t.dim } else { t.dim.gamma_multiply(0.5) })
+            };
+            ui.painter().rect(r, 13.0, fill, Stroke::new(1.0_f32, bd), egui::StrokeKind::Inside);
+            ui.painter().stext(r.center(), Align2::CENTER_CENTER, label, reg(11.5), fg);
+            resp
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            ui.label(egui::RichText::new("Videos").font(reg(11.5)).color(t.dim));
+            for (key, label) in VIDEO_Q {
+                if chip(ui, label, self.video_q == key, true).clicked() {
+                    self.video_q = key;
+                }
+            }
+            ui.add_space(10.0);
+            let picture = !matches!(self.video_q, "m4a" | "mp3");
+            for (key, label, tip) in VIDEO_C {
+                if chip(ui, label, self.video_c == key, picture).on_hover_text(tip).clicked() {
+                    self.video_c = key;
+                }
+            }
+        });
+        ui.add_space(8.0);
+    }
+
     fn footer(&mut self, ui: &mut egui::Ui) {
         let t = pl();
         let checked: Vec<&Row> = self.rows.iter().filter(|r| r.checked && self.visible(r)).collect();
@@ -1133,6 +1205,13 @@ pub fn run() -> eframe::Result<()> {
             if crate::model::is_fallback_filename(&name) {
                 name = page_name(&l.url, &l.text);
             }
+            // A video of a playlist: its title is known, and asking YouTube
+            // for hundreds of pages at once only gets this network blocked.
+            if is_video(&l.url) {
+                let title = if l.text.trim().is_empty() { "YouTube video" } else { l.text.trim() };
+                let name = format!("{}.mp4", engine::sanitize_filename(title));
+                return Row { url: l.url, text: l.text, name, guessed_name: false, kind: Kind::Video, size: None, checked: true, probe: Probe::Done };
+            }
             let (_, html, image) = type_of(&name, None);
             let kind = Kind::of(&name, html, image);
             // Files start checked; pages and links to other sites do not.
@@ -1148,6 +1227,8 @@ pub fn run() -> eframe::Result<()> {
             .expect("tokio runtime"),
     );
     let mut app = LinksApp {
+        video_q: "",
+        video_c: "",
         page_url: batch.page_url,
         title: if package.is_empty() { batch.title } else { format!("Package: {package}") },
         cookie: batch.cookie,
@@ -1272,6 +1353,7 @@ impl eframe::App for LinksApp {
             self.toolbar(ui);
         });
         egui::TopBottomPanel::bottom("links_bottom").frame(frame).show_separator_line(false).show(ctx, |ui| {
+            self.video_row(ui);
             self.footer(ui);
         });
         egui::CentralPanel::default()
@@ -1283,6 +1365,16 @@ impl eframe::App for LinksApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playlist_videos_take_the_chosen_quality_and_codec() {
+        assert!(is_video("https://www.youtube.com/watch?v=abcdefghijk"));
+        assert!(!is_video("https://www.youtube.com/playlist?list=PL12345") && !is_video("https://x.com/a.mp4"));
+        assert_eq!(video_choice("A.mp4", "1080p", " +av1"), ("1080p +av1".into(), "A.mp4".into()));
+        assert_eq!(video_choice("A.mp4", "", " +compat"), ("+compat".into(), "A.mp4".into()));
+        assert_eq!(video_choice("A.mp4", "mp3", " +av1"), ("mp3".into(), "A.mp3".into()));
+        assert_eq!(video_choice("A.mp4", "", ""), (String::new(), "A.mp4".into()));
+    }
 
     #[test]
     fn types_come_from_content_type_then_name() {

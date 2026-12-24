@@ -1,6 +1,7 @@
 //! Android's `rfd`: the "..." buttons through Android's own pickers (the
 //! app's Java side, `Platform.call("pick_folder" / "pick_file" / "save_path")`).
-//! The call waits on this thread while Android shows the picker on its own.
+//! The call waits for the answer, so never make it on the thread that draws:
+//! Android waits for that one before it goes on (`platform::ask_path`).
 use std::path::{Path, PathBuf};
 
 #[derive(Default, Clone, Debug)]

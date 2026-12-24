@@ -19,7 +19,7 @@ impl CraftApp {
         if let Some(pos) = self.downloads.iter().position(|d| d.url == url) {
             let dead = match &self.downloads[pos].status {
                 Status::Failed(_) => true,
-                Status::Completed => !self.downloads[pos].dest_path().exists(),
+                Status::Completed => !crate::model::is_there(&self.downloads[pos].dest_path()),
                 _ => false,
             };
             if !dead {
@@ -346,6 +346,8 @@ impl CraftApp {
                 self.push_log(format!("Could not open the progress window for #{id}: {e}"));
             }
         }
+        #[cfg(target_os = "android")]
+        self.keep_near(idx);
         // The live limit is the task's only cap: make it current first.
         self.refresh_speed_limit();
         let item = self.downloads[idx].clone();
@@ -390,9 +392,9 @@ impl CraftApp {
             captured_headers: crate::engine::CapturedHeaders::for_url(&item.url, &item.extra_headers).with_rule_headers(&item.url, rule.header_pairs()),
             username: item.username.clone(),
             password: item.password.clone(),
-            proxy_url: match rule.proxy.trim() {
-                "" => self.proxy_url.clone(),
-                p => p.to_string(),
+            proxy_url: match (item.proxy.trim(), rule.proxy.trim()) {
+                ("", "") => self.proxy_url.clone(),
+                ("", p) | (p, _) => p.to_string(),
             },
             // A background download keeps the name its Download window shows,
             // so Start can reveal it as it is (a rename would move its file).
@@ -411,10 +413,12 @@ impl CraftApp {
             mirrors: item.mirrors.clone(),
             http2: false,
             any_ip: false,
+            bind_to: None,
             impersonate: false,
             ytdlp_user_agent: String::new(),
             digest: Default::default(),
             extras: Default::default(),
+            video_id: String::new(),
             ignore_certs: rule.ignore_certs,
             part: None,
         };
@@ -697,35 +701,100 @@ impl CraftApp {
         rows.into_iter().map(|d| d.id).collect()
     }
 
-    /// Move one queued row up (-1) or down (+1) in the pump's order by nudging
-    /// its priority past the neighbour's. Ties keep creation order, so an
-    /// untouched queue still runs oldest-first.
+    /// Move one queued row up (-1) or down (+1) among the rows of its own
+    /// queue. (It used to change places with the next row of any queue, so
+    /// with two queues a click could seem to do nothing.)
     pub(crate) fn move_in_queue(&mut self, id: u64, dir: i32) {
-        let order = self.queued_order();
-        let Some(pos) = order.iter().position(|x| *x == id) else {
-            return;
-        };
+        let Some((queue, mut order)) = self.own_queue_order(id) else { return };
+        let Some(pos) = order.iter().position(|x| *x == id) else { return };
         let target = pos as i32 + dir;
         if target < 0 || target as usize >= order.len() {
             return;
         }
-        let other = order[target as usize];
-        let other_prio = self
-            .downloads
-            .iter()
-            .find(|d| d.id == other)
-            .map(|d| d.priority)
-            .unwrap_or(0);
-        let new_prio = if dir < 0 { other_prio + 1 } else { other_prio - 1 };
-        if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
-            d.priority = new_prio;
+        order.swap(pos, target as usize);
+        self.set_queue_order(&queue, &order);
+        self.push_log(format!("Moved #{} {} the queue.", id, if dir < 0 { "up" } else { "down" }));
+    }
+
+    /// Put a queued row in front of `before` (`None`: last) in its queue.
+    pub(crate) fn move_in_queue_before(&mut self, id: u64, before: Option<u64>) {
+        let Some((queue, mut order)) = self.own_queue_order(id) else { return };
+        if before == Some(id) {
+            return;
+        }
+        order.retain(|x| *x != id);
+        let at = before.and_then(|b| order.iter().position(|x| *x == b)).unwrap_or(order.len());
+        order.insert(at, id);
+        self.set_queue_order(&queue, &order);
+        self.push_log(format!("Moved #{id} to place {} in the queue.", at + 1));
+    }
+
+    /// The queue of `id` and its waiting rows, first to start first.
+    fn own_queue_order(&self, id: u64) -> Option<(String, Vec<u64>)> {
+        let queue = self.queue_of(self.downloads.iter().find(|d| d.id == id)?).to_string();
+        let order = self.queued_order().into_iter().filter(|i| self.downloads.iter().any(|d| d.id == *i && self.queue_of(d) == queue)).collect();
+        Some((queue, order))
+    }
+
+    /// Give the waiting rows of one queue this order; the other queues' keep
+    /// theirs.
+    fn set_queue_order(&mut self, queue: &str, order: &[u64]) {
+        let all = self.queued_order();
+        let mine: Vec<bool> = all.iter().map(|i| self.downloads.iter().any(|d| d.id == *i && self.queue_of(d) == queue)).collect();
+        for (i, id) in in_new_order(&all, &mine, order).into_iter().enumerate() {
+            if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
+                d.priority = (all.len() - i) as i64;
+            }
         }
         self.save_queue();
-        self.push_log(format!(
-            "Moved #{} {} the queue.",
-            id,
-            if dir < 0 { "up in" } else { "down in" }
-        ));
+    }
+
+    /// The selected downloads that are not finished or running, for
+    /// "Download one by one", in the list's order.
+    pub(crate) fn one_by_one_ids(&self) -> Vec<u64> {
+        let waits = |d: &DownloadItem| {
+            !matches!(d.status, Status::Completed)
+                && self.tasks.get(&d.id).is_none_or(|t| t.shared.paused.load(Ordering::SeqCst) && !t.shared.live.load(Ordering::SeqCst))
+        };
+        self.visible_ids().into_iter().filter(|id| self.downloads.iter().any(|d| d.id == *id && d.selected && waits(d))).collect()
+    }
+
+    /// Put the selected downloads in a queue that takes one at a time, and
+    /// start it. The Queues window changes their order or stops it.
+    pub(crate) fn download_one_by_one(&mut self) {
+        const NAME: &str = "One by one";
+        let ids = self.one_by_one_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let q = match self.queues.iter().position(|q| q.name == NAME) {
+            Some(i) => i,
+            None => {
+                self.queues.push(crate::model::QueueDef { name: NAME.to_string(), max: 1, ..Default::default() });
+                self.queues.len() - 1
+            }
+        };
+        for id in &ids {
+            // A paused transfer would hold the queue's only place: closed,
+            // it goes on from its data when its turn comes.
+            if self.tasks.contains_key(id) {
+                self.cancel_task(*id);
+            }
+            if let Some(d) = self.downloads.iter_mut().find(|d| d.id == *id) {
+                d.queue = NAME.to_string();
+                d.status = Status::Queued;
+                d.held = false;
+            }
+        }
+        // After what waits in it already.
+        let mut order: Vec<u64> = self.own_queue_order(ids[0]).map(|o| o.1).unwrap_or_default();
+        order.retain(|i| !ids.contains(i));
+        order.extend(&ids);
+        self.set_queue_order(NAME, &order);
+        self.queues[q].running = true;
+        self.save_ui_state();
+        self.push_log(format!("{} download(s) go one by one (Queues → {NAME}).", ids.len()));
+        self.fill_next();
     }
 
     /// Drag a row of the Queues panel's list to a new place: press on the
@@ -1394,6 +1463,25 @@ fn same_drive(a: &std::path::Path, b: &std::path::Path) -> bool {
         use std::os::unix::fs::MetadataExt;
         let dev = |p: &std::path::Path| p.ancestors().find_map(|x| std::fs::metadata(x).ok()).map(|m| m.dev());
         dev(a) == dev(b)
+    }
+}
+
+/// `all` with the rows marked `mine` put in the order of `order`; the others
+/// stay where they are.
+fn in_new_order(all: &[u64], mine: &[bool], order: &[u64]) -> Vec<u64> {
+    let mut next = order.iter().copied();
+    all.iter().zip(mine).map(|(id, m)| if *m { next.next().unwrap_or(*id) } else { *id }).collect()
+}
+
+#[cfg(test)]
+mod order_tests {
+    #[test]
+    fn a_queue_is_reordered_without_moving_the_others() {
+        // 1, 3, 5 are one queue's; 2, 4 another's.
+        let all = [1, 2, 3, 4, 5];
+        let mine = [true, false, true, false, true];
+        assert_eq!(super::in_new_order(&all, &mine, &[5, 1, 3]), [5, 2, 1, 4, 3]);
+        assert_eq!(super::in_new_order(&all, &mine, &[1, 3, 5]), all);
     }
 }
 

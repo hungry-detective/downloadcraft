@@ -347,8 +347,11 @@ const PHONE_HIDDEN_CARDS: &[&str] = &[
 
 /// Pages a phone shows: Appearance, Layout, Download Engine, Proxy / Socks,
 /// Categories & Rules. (Progress bar and Download complete style desktop
-/// windows; Plugins, Browser Integration, Sounds and Updates are the PC's.)
-const PHONE_PANES: &[usize] = &[0, PANE_LAYOUT, 3, 6, 7, PANE_REMOTE];
+/// windows; Browser Integration and Sounds are the PC's.) Then yt-dlp and
+/// FFmpeg (the phone's own Plugins page), Remote control, and About in the
+/// place of the PC's Updates.
+const PHONE_PANES: &[usize] = &[0, PANE_LAYOUT, 3, 6, 7, PANE_YTDLP, PANE_REMOTE, PANE_ABOUT];
+const PANE_ABOUT: usize = 9;
 
 /// The phone's settings show their list of pages (false: one page).
 static PHONE_LIST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -357,14 +360,33 @@ static PHONE_LIST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 const PANE_LAYOUT: usize = 1;
 
 fn phone_pane(i: usize) -> (&'static str, &'static str) {
-    if i == PANE_LAYOUT { (PANES[i].0, "Layout") } else { PANES[i] }
+    match i {
+        PANE_LAYOUT => (PANES[i].0, "Layout"),
+        PANE_ABOUT => (PANES[i].0, "About and updates"),
+        PANE_YTDLP => (PANES[i].0, "yt-dlp and FFmpeg"),
+        _ => PANES[i],
+    }
 }
 
 /// The built-in font's name as each system knows it.
 const DEFAULT_FONT_LABEL: &str = if cfg!(windows) { "Default (Segoe UI)" } else { "Default" };
 
+/// Drawn for a phone: narrow, and without what only a PC has.
+fn on_phone() -> bool {
+    #[cfg(test)]
+    if AS_PHONE.with(|c| c.get()) {
+        return true;
+    }
+    crate::app::phone_mode()
+}
+
+#[cfg(test)]
+thread_local! {
+    static AS_PHONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn card_hidden(title: &str) -> bool {
-    if cfg!(target_os = "android") && PHONE_HIDDEN_CARDS.contains(&title) {
+    if on_phone() && PHONE_HIDDEN_CARDS.contains(&title) {
         return true;
     }
     CARD_SKIP.with(|c| c.borrow().is_some_and(|t| t.contains(&title)))
@@ -1098,6 +1120,11 @@ struct SettingsApp {
     /// Updates page cards expanded.
     open_updates: bool,
     open_version: bool,
+    /// "Older versions": open, the list, and the one asked about.
+    open_older: bool,
+    older: Option<Result<Vec<(String, String)>, String>>,
+    older_rx: Option<std::sync::mpsc::Receiver<Result<Vec<(String, String)>, String>>>,
+    older_ask: String,
 }
 
 /// Probe the helper, and optionally re-download it first, off the UI thread.
@@ -1267,6 +1294,10 @@ fn build_app(pane: usize) -> SettingsApp {
         host_status: None,
         open_updates: true,
         open_version: true,
+        open_older: false,
+        older: None,
+        older_rx: None,
+        older_ask: String::new(),
     };    if all_open {
         app.open_storage = true;
         app.open_perf = true;
@@ -1281,6 +1312,14 @@ fn build_app(pane: usize) -> SettingsApp {
 #[cfg(target_os = "android")]
 pub fn android_screen() -> Box<dyn eframe::App> {
     Box::new(build_app(0))
+}
+
+/// Settings on Android, open on About.
+#[cfg(target_os = "android")]
+pub fn android_about() -> Box<dyn eframe::App> {
+    let app = build_app(PANE_ABOUT);
+    PHONE_LIST.store(false, std::sync::atomic::Ordering::Relaxed);
+    Box::new(app)
 }
 
 /// Close Settings: its window on the desktop, its screen on Android.
@@ -1805,6 +1844,8 @@ impl SettingsApp {
             return;
         }
         let mut save_now = false;
+        // These two have nothing to save.
+        if list || !matches!(self.pane, PANE_ABOUT | PANE_YTDLP) {
         egui::TopBottomPanel::bottom("phone_settings_foot")
             .exact_height(if self.notice.is_empty() { 72.0 } else { 96.0 })
             .frame(egui::Frame::new().fill(t.bg).inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 12 }))
@@ -1823,6 +1864,7 @@ impl SettingsApp {
                     save_now = true;
                 }
             });
+        }
         if save_now {
             let saved = save(&self.s);
             self.notice = if saved { "Saved".to_string() } else { "Could not write settings.".to_string() };
@@ -1857,7 +1899,7 @@ impl SettingsApp {
                             }
                         }
                         ui.add_space(10.0);
-                        hint(ui, "Settings that are only about the PC (windows, the browser extension, helpers, updates) are not shown on the phone.");
+                        hint(ui, "Settings that are only about the PC (its windows, the browser extension) are not shown on the phone.");
                     });
                 } else {
                     let pane = self.pane;
@@ -1873,12 +1915,186 @@ impl SettingsApp {
                                 3 => self.pane_engine(ui),
                                 6 => self.pane_proxy(ui),
                                 PANE_REMOTE => phone_remote_page(ui),
+                                PANE_YTDLP => self.phone_tools_page(ui),
+                                PANE_ABOUT => self.phone_about_page(ui),
                                 _ => self.pane_rules(ui),
                             }
                             ui.add_space(24.0);
                         });
                 }
             });
+    }
+
+    /// The phone's yt-dlp and FFmpeg page: which yt-dlp is here, how new it
+    /// is and a check for a newer one; and why there is no FFmpeg to update.
+    fn phone_tools_page(&mut self, ui: &mut Ui) {
+        let t = tok();
+        let panel = |ui: &mut Ui, f: &mut dyn FnMut(&mut Ui)| {
+            egui::Frame::new().fill(t.card).stroke(Stroke::new(1.0_f32, t.border)).corner_radius(16.0).inner_margin(16.0).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                f(ui);
+            });
+        };
+        ui.add_space(10.0);
+        let mut ask = false;
+        let here = self.ytdlp.as_ref().and_then(|i| i.version.clone()).or_else(|| {
+            // Read out of the file: asking the program takes seconds.
+            let id = egui::Id::new("phone_ytdlp_version");
+            ui.data(|d| d.get_temp::<Option<String>>(id)).unwrap_or_else(|| {
+                let v = crate::engine::ytdlp_managed_path().and_then(|p| crate::engine::version_inside(&p));
+                ui.data_mut(|d| d.insert_temp(id, v.clone()));
+                v
+            })
+        });
+        panel(ui, &mut |ui| {
+            wrapped(ui, "yt-dlp", semi(16.0), t.text);
+            ui.add_space(4.0);
+            if cfg!(all(target_os = "android", target_pointer_width = "32")) {
+                wrapped(ui, "yt-dlp does not run on 32-bit phones. The app's own readers for YouTube, Facebook, TikTok and X work here.", reg(13.0), t.muted);
+                return;
+            }
+            let line = match &here {
+                Some(v) => format!("Version {v}"),
+                None if self.ytdlp_busy => "Looking\u{2026}".to_string(),
+                None if self.ytdlp.as_ref().is_some_and(|i| i.path.is_some()) => "It is here; its version could not be read.".to_string(),
+                None => "Not here yet. It is fetched the first time a site needs it.".to_string(),
+            };
+            wrapped(ui, line, reg(14.0), t.text);
+            let said = if self.ytdlp_busy {
+                "Checking for a newer version\u{2026}".to_string()
+            } else if self.ytdlp_msg.starts_with("Fetched") {
+                "The newest version is in.".to_string()
+            } else {
+                self.ytdlp_msg.clone()
+            };
+            if !said.is_empty() {
+                ui.add_space(4.0);
+                wrapped(ui, said, reg(13.0), t.muted);
+            }
+            ui.add_space(4.0);
+            wrapped(ui, "Reads the sites the app cannot read by itself. It looks for a new version once a day and updates by itself.", reg(13.0), t.muted);
+            ui.add_space(14.0);
+            if self.ytdlp_busy {
+                ui.vertical_centered(|ui| ui.add(egui::Spinner::new().size(24.0).color(t.accent)));
+            } else if phone_button(ui, if here.is_some() { "Check for a new version" } else { "Get it now" }, true) {
+                ask = true;
+            }
+        });
+        if ask && self.ytdlp_rx.is_none() {
+            self.ytdlp_msg.clear();
+            self.ytdlp_rx = Some(if here.is_some() { ytdlp_update_probe() } else { ytdlp_probe(true) });
+            self.ytdlp_busy = true;
+        }
+        if self.ytdlp_busy {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        ui.add_space(10.0);
+        panel(ui, &mut |ui| {
+            wrapped(ui, "FFmpeg", semi(16.0), t.text);
+            ui.add_space(4.0);
+            wrapped(ui, "Built in: nothing to install or update", reg(14.0), t.text);
+            ui.add_space(4.0);
+            wrapped(
+                ui,
+                "On a PC the app uses the FFmpeg program. On a phone the app does that work itself: it joins picture and sound (MP4 and WebM) and makes MP3 and AAC files. These parts are renewed with the app.",
+                reg(13.0),
+                t.muted,
+            );
+            ui.add_space(4.0);
+            wrapped(ui, format!("Download Craft {}", crate::model::APP_VERSION), reg(13.0), t.muted);
+        });
+    }
+
+    /// The phone's About page: the version, updates (check, how far the
+    /// download is, install) and the project's pages.
+    fn phone_about_page(&mut self, ui: &mut Ui) {
+        use crate::app::phone_update as upd;
+        const REPO: &str = "https://github.com/hungry-detective/downloadcraft";
+        let t = tok();
+        ui.add_space(14.0);
+        let tex = ui.data(|d| d.get_temp::<egui::TextureHandle>(egui::Id::new("about_icon"))).or_else(|| {
+            let img = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).ok()?;
+            let img = egui::ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &img.rgba);
+            let tex = ui.ctx().load_texture("about_icon", img, egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)));
+            ui.data_mut(|d| d.insert_temp(egui::Id::new("about_icon"), tex.clone()));
+            Some(tex)
+        });
+        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 132.0), Sense::hover());
+        let c = r.center().x;
+        if let Some(tex) = tex {
+            let at = Rect::from_center_size(egui::pos2(c, r.top() + 38.0), Vec2::splat(72.0));
+            ui.painter().image(tex.id(), at, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        ui.painter().stext(egui::pos2(c, r.top() + 94.0), Align2::CENTER_CENTER, "Download Craft", semi(20.0), t.text);
+        ui.painter().stext(egui::pos2(c, r.top() + 118.0), Align2::CENTER_CENTER, &format!("Version {}", crate::model::APP_VERSION), reg(13.5), t.muted);
+        ui.add_space(12.0);
+
+        let u = upd::now();
+        egui::Frame::new().fill(t.card).stroke(Stroke::new(1.0_f32, t.border)).corner_radius(16.0).inner_margin(16.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            wrapped(ui, u.title(), semi(16.0), t.text);
+            let detail = u.detail();
+            if !detail.is_empty() {
+                ui.add_space(4.0);
+                wrapped(ui, detail, reg(13.0), t.muted);
+            }
+            if u.busy() {
+                ui.add_space(12.0);
+                let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
+                crate::app::phone_flow::whole_bar(ui.painter(), bar, u.share(), true, true, ui.input(|i| i.time) as f32);
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+            } else {
+                ui.add_space(14.0);
+                // Found, ready or failed on the way: go on. Else: check.
+                match u.button().filter(|_| !u.tag.is_empty()) {
+                    Some(word) => {
+                        if phone_button(ui, word, true) {
+                            upd::ask(true);
+                        }
+                    }
+                    None => {
+                        if phone_button(ui, "Check for updates", true) {
+                            upd::ask(false);
+                        }
+                    }
+                }
+                // The answer comes from the app underneath.
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+            }
+            ui.add_space(14.0);
+            let mut on = self.s.update_check_on;
+            if switch_row(ui, "phone_update_check", &mut on, "Check by itself", "Twice a day. Nothing is installed without asking you.") || on != self.s.update_check_on {
+                self.s.update_check_on = on;
+                crate::model::ui_pref_set_bool("update_check_on", on);
+            }
+        });
+        // The backup reader, which renews itself apart from the app.
+        if cfg!(all(target_os = "android", target_pointer_width = "64")) {
+            let id = egui::Id::new("about_ytdlp");
+            let line = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| {
+                let v = crate::engine::ytdlp_managed_path().and_then(|p| crate::engine::version_inside(&p));
+                let line = match v {
+                    Some(v) => format!("yt-dlp {v}. It updates by itself, once a day."),
+                    None => "yt-dlp is fetched the first time a site needs it.".to_string(),
+                };
+                ui.data_mut(|d| d.insert_temp(id, line.clone()));
+                line
+            });
+            ui.add_space(10.0);
+            ui.vertical_centered(|ui| hint(ui, &line));
+        }
+        ui.add_space(12.0);
+        for (label, url) in [
+            ("What's new", format!("{REPO}/releases/latest")),
+            ("Report a problem", format!("{REPO}/issues")),
+            ("Download Craft on GitHub", REPO.to_string()),
+            ("Licenses", format!("{REPO}/blob/master/NOTICE.md")),
+        ] {
+            if phone_button(ui, label, false) {
+                crate::platform::open_url(&url);
+            }
+            ui.add_space(8.0);
+        }
     }
 
     /// "Find a setting" results in the rail: each the setting's words and,
@@ -3048,13 +3264,13 @@ fn phone_remote_page(ui: &mut Ui) {
     if !crate::model::ui_pref_bool("remote_enabled", false) {
         return;
     }
-    let pcs = crate::sendto::computers();
+    let pcs = crate::sendto::links();
     if !pcs.is_empty() {
         let mut open = true;
         card(ui, "Paired computers", None, &mut open, |ui| {
             let rn_id = egui::Id::new("phone_rename");
             let mut renaming: Option<(String, String)> = ui.data(|d| d.get_temp(rn_id)).flatten();
-            for (i, c) in pcs.iter().enumerate() {
+            for (i, (c, link)) in pcs.iter().enumerate() {
                 if i > 0 {
                     ui.separator();
                 }
@@ -3086,7 +3302,13 @@ fn phone_remote_page(ui: &mut Ui) {
                         let w = (ui.available_width() - bw - 8.0).max(120.0);
                         ui.allocate_ui(Vec2::new(w, 66.0), |ui| {
                             ui.add_space(7.0);
-                            device_row(ui, &c.name, &host_of(&c.address));
+                            let host = host_of(&c.address);
+                            device_row(ui, &c.name, &match link {
+                                crate::sendto::Link::Connected => "Connected".to_string(),
+                                crate::sendto::Link::Forgotten => "Pair it again: it forgot this phone".to_string(),
+                                crate::sendto::Link::Away => "Not reachable now".to_string(),
+                                crate::sendto::Link::Unknown => host,
+                            });
                         });
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 6.0;
@@ -3146,7 +3368,7 @@ fn phone_remote_page(ui: &mut Ui) {
         }
         let found = PHONE_FOUND.lock().unwrap().clone();
         if let Some(found) = found {
-            let paired: Vec<String> = pcs.iter().map(|c| c.address.clone()).collect();
+            let paired: Vec<String> = pcs.iter().map(|c| c.0.address.clone()).collect();
             let fresh: Vec<_> = found.iter().filter(|(_, a)| !paired.contains(a)).collect();
             if fresh.is_empty() {
                 wrapped(ui, if found.is_empty() { "No computer answered. Turn on Remote control on the PC, same Wi-Fi." } else { "Every computer found is already paired." }, reg(11.5), t.text2);
@@ -3328,6 +3550,7 @@ fn remote_page(ui: &mut Ui, port_text: &mut String, phone_key: &mut Option<Strin
         keys: Vec<String>,
         address: Option<String>,
     }
+    let links = crate::sendto::links();
     let mut devs: Vec<Dev> = Vec::new();
     for d in crate::remote::load().devices {
         match devs.iter_mut().find(|x| x.name == d.name) {
@@ -3378,7 +3601,10 @@ fn remote_page(ui: &mut Ui, port_text: &mut String, phone_key: &mut Option<Strin
                         renaming = Some((d.name.clone(), text));
                     }
                 } else {
+                    let link = links.iter().find(|(c, _)| Some(&c.address) == d.address.as_ref()).map(|l| l.1);
                     let sub = match (&d.address, d.keys.is_empty()) {
+                        _ if link == Some(crate::sendto::Link::Forgotten) => "Pair it again: it does not recognise this PC".to_string(),
+                        _ if link == Some(crate::sendto::Link::Connected) => "Connected".to_string(),
                         (Some(_), false) => "Sends and receives".to_string(),
                         (Some(_), true) => "This PC can send to it".to_string(),
                         (None, _) => format!("Controls this PC, paired {}", d.added),
@@ -3586,8 +3812,9 @@ fn site_rules_ui(ui: &mut Ui) {
     });
     if let Some(r) = sel.and_then(|i| rules.get_mut(i)) {
         ui.add_space(6.0);
+        // Beside its label; narrower where the card is (a phone).
+        let w = (ui.available_width() - 150.0).clamp(120.0, 300.0);
         egui::Grid::new("site_rule_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-            let w = 300.0;
             ui.label("Site");
             ui.add(egui::TextEdit::singleline(&mut r.host).desired_width(w).hint_text("example.com"));
             ui.end_row();
@@ -3618,10 +3845,9 @@ fn site_rules_ui(ui: &mut Ui) {
             ui.label("Save to");
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut r.folder).desired_width(w - 80.0).hint_text("where it would go"));
-                if ui.button("Choose\u{2026}").clicked() {
-                    if let Some(f) = rfd::FileDialog::new().pick_folder() {
-                        r.folder = f.to_string_lossy().to_string();
-                    }
+                let pressed = ui.button("Choose\u{2026}").clicked();
+                if let Some(f) = crate::platform::ask_path(ui.ctx(), "site_rule_dir", pressed, || rfd::FileDialog::new().pick_folder()) {
+                    r.folder = f.to_string_lossy().to_string();
                 }
             });
             ui.end_row();
@@ -4355,6 +4581,13 @@ fn checkbox(
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), reg(font_size), t.text);
+    // Longer than its row (a phone's): on two lines, not past the edge.
+    let room = ui.available_width() - box_size - 10.0;
+    let galley = if full && galley.size().x > room {
+        ui.painter().layout(label.to_owned(), reg(font_size), t.text, room.max(60.0))
+    } else {
+        galley
+    };
     let w = if full {
         ui.available_width().max(80.0)
     } else {
@@ -4733,6 +4966,17 @@ fn hotkey_combo(ui: &mut Ui, salt: &str) {
     });
 }
 
+/// A phone's button: across the whole width.
+fn phone_button(ui: &mut Ui, label: &str, primary: bool) -> bool {
+    let t = tok();
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::click());
+    let (fill, fg) = if primary { (t.accent, Color32::WHITE) } else { (t.btn, t.text) };
+    let fill = if resp.is_pointer_button_down_on() { wash(fill, 200) } else { fill };
+    ui.painter().rect_filled(r, 23.0, fill);
+    ui.painter().stext(r.center(), Align2::CENTER_CENTER, crate::i18n::t(label), semi(15.0), fg);
+    resp.clicked()
+}
+
 /// Speeds as internet plans give them (Mbps) instead of bytes (MB/s).
 const SPEED_BITS: &str = "Show speeds in bits (Mbps) instead of bytes (MB/s)";
 
@@ -4995,7 +5239,7 @@ fn field_row(
     let full = ui.available_width();
     // A phone is too narrow for two columns: the label on top, the control
     // across the whole width under it, then its hint.
-    if cfg!(target_os = "android") {
+    if on_phone() {
         let ctrl_h: f32 = 34.0;
         let (lfont, lcol) = legible(label, reg(11.0), t.text2);
         let lsz = crate::shaped::measure(ui.painter(), label, &lfont, Some(full));
@@ -5207,7 +5451,11 @@ fn segmented(ui: &mut Ui, salt: &str, options: &[&str], current: &mut String) ->
                 .layout_no_wrap((*o).to_owned(), reg(10.5), t.text2)
         })
         .collect();
-    let widths: Vec<f32> = gals.iter().map(|g| g.size().x + 24.0).collect();
+    // Closer together when the row is narrow: "hibernate" stood outside.
+    let text: f32 = gals.iter().map(|g| g.size().x).sum();
+    let n = options.len().max(1) as f32;
+    let room = ((ui.available_width() - text - gap * (n - 1.0) - pad * 2.0) / n).clamp(8.0, 24.0);
+    let widths: Vec<f32> = gals.iter().map(|g| g.size().x + room).collect();
     let total: f32 = widths.iter().sum::<f32>() + gap * (options.len() as f32 - 1.0) + pad * 2.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total, seg_h + pad * 2.0), Sense::hover());
     let p = ui.painter();
@@ -5835,7 +6083,8 @@ fn runtime_note(ui: &mut Ui, runtime: Option<&str>) {
     let t = tok();
     let (tail, warn) = runtime_tail(runtime);
     let fg = if warn { pl().warning } else { t.muted };
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    // One line high: on a line of its own it took all the page's height.
+    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 20.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         txt(ui, tail, reg(9.0), fg);
         if let Some(r) = runtime {
@@ -6051,7 +6300,7 @@ impl SettingsApp {
         // (Not on a phone: Android's display size scales the app there.)
         let mut open_size = true;
         let scale = &mut self.s.ui_scale;
-        if !cfg!(target_os = "android") {
+        if !on_phone() {
         card(ui, "Interface size", None, &mut open_size, |ui| {
             let mut apply = false;
             ui.horizontal(|ui| {
@@ -6285,8 +6534,8 @@ impl SettingsApp {
             });
             self.font_job = Some(rx);
         }
-        if pick_file {
-            if let Some(p) = rfd::FileDialog::new().add_filter("Font", &["ttf", "otf"]).pick_file() {
+        {
+            if let Some(p) = crate::platform::ask_path(ui.ctx(), "own_font", pick_file, || rfd::FileDialog::new().add_filter("Font", &["ttf", "otf"]).pick_file()) {
                 match crate::fonts::add_to_library(&p) {
                     Ok(saved) => {
                         self.s.ui_font = saved.to_string_lossy().into_owned();
@@ -6635,8 +6884,8 @@ impl SettingsApp {
                 };
             }
         }
-        if pick_import {
-            if let Some(file) = rfd::FileDialog::new().add_filter("Download Craft backup", &["dcbackup", "zip"]).pick_file() {
+        {
+            if let Some(file) = crate::platform::ask_path(ui.ctx(), "backup_file", pick_import, || rfd::FileDialog::new().add_filter("Download Craft backup", &["dcbackup", "zip"]).pick_file()) {
                 match crate::backup::inspect(&file) {
                     Ok((held, ver)) if !held.is_empty() => {
                         let ticks = held.iter().map(|_| true).collect();
@@ -6678,7 +6927,7 @@ impl SettingsApp {
         // ---- Storage ----
         card(ui, "Storage", None, &mut self.open_storage, |ui| {
             let mut c = field_row(ui, "save_dir", "Save folder", None, None);
-            let iw = (c.available_width() - 34.0).max(60.0);
+            let iw = (c.available_width() - 44.0).max(60.0);
             input_box(
                 &mut c,
                 "engine_save_dir",
@@ -6689,23 +6938,21 @@ impl SettingsApp {
                 if cfg!(windows){"C:\\Downloads"}else{"~/Downloads"},
             );
             c.add_space(6.0);
-            if icon_sq(&mut c, "\u{e2c7}", 28.0, 6.0)
+            let pressed = icon_sq(&mut c, "\u{e2c7}", 28.0, 6.0)
                 .on_hover_text("Browse…")
-                .clicked()
-            {
-                let now = if s.save_dir.trim().is_empty() { crate::model::default_download_dir().to_string_lossy().into_owned() } else { s.save_dir.clone() };
-                if let Some(p) = folder_dialog(&now, "").pick_folder() {
-                    s.save_dir = p.to_string_lossy().to_string();
-                }
+                .clicked();
+            let now = if s.save_dir.trim().is_empty() { crate::model::default_download_dir().to_string_lossy().into_owned() } else { s.save_dir.clone() };
+            if let Some(p) = crate::platform::ask_path(c.ctx(), "save_dir", pressed, move || folder_dialog(&now, "").pick_folder()) {
+                s.save_dir = p.to_string_lossy().to_string();
             }
             let mut c = field_row(ui, "temp_dir", "Temporary folder", None, Some("Unfinished downloads wait here (a fast disk), then move to the save folder. Empty = next to the file."));
-            let iw = (c.available_width() - 34.0).max(60.0);
+            let iw = (c.available_width() - 44.0).max(60.0);
             input_box(&mut c, "engine_temp_dir", &mut s.temp_dir, iw, true, false, "next to the file");
             c.add_space(6.0);
-            if icon_sq(&mut c, "\u{e2c7}", 28.0, 6.0).on_hover_text("Browse…").clicked() {
-                if let Some(p) = folder_dialog(&s.temp_dir, "Temporary folder").pick_folder() {
-                    s.temp_dir = p.to_string_lossy().to_string();
-                }
+            let pressed = icon_sq(&mut c, "\u{e2c7}", 28.0, 6.0).on_hover_text("Browse…").clicked();
+            let now = s.temp_dir.clone();
+            if let Some(p) = crate::platform::ask_path(c.ctx(), "temp_dir", pressed, move || folder_dialog(&now, "Temporary folder").pick_folder()) {
+                s.temp_dir = p.to_string_lossy().to_string();
             }
             ui.add_space(6.0);
             let mut c = field_row(ui, "quota", "Download quota", None, Some("For capped connections: downloads pause once this much arrived within the hours on the right, and resume by themselves. 0 = off."));
@@ -6734,41 +6981,47 @@ impl SettingsApp {
                 11.5,
                 true,
             );
-            ui.add_space(1.0);
-            checkbox(
-                ui,
-                &mut s.double_click_opens,
-                "Double-click a finished download to open it",
-                14.0,
-                11.5,
-                true,
-            );
-            ui.add_space(1.0);
-            checkbox(
-                ui,
-                &mut s.show_complete,
-                "Show the \u{201c}Download complete\u{201d} dialog",
-                14.0,
-                11.5,
-                true,
-            );
+            if !on_phone() {
+                ui.add_space(1.0);
+                checkbox(
+                    ui,
+                    &mut s.double_click_opens,
+                    "Double-click a finished download to open it",
+                    14.0,
+                    11.5,
+                    true,
+                );
+                ui.add_space(1.0);
+                checkbox(
+                    ui,
+                    &mut s.show_complete,
+                    "Show the \u{201c}Download complete\u{201d} dialog",
+                    14.0,
+                    11.5,
+                    true,
+                );
+            }
             ui.add_space(1.0);
             let mut good = crate::model::ui_pref_bool("delete_for_good", false);
             if checkbox(ui, &mut good, DELETE_FOR_GOOD, 14.0, 11.5, true) {
                 crate::model::ui_pref_set_bool("delete_for_good", good);
             }
-            ui.add_space(1.0);
-            let mut quiet = crate::model::ui_pref_bool("quiet_when_busy", true);
-            if checkbox(ui, &mut quiet, QUIET_WHEN_BUSY, 14.0, 11.5, true) {
-                crate::model::ui_pref_set_bool("quiet_when_busy", quiet);
+            if !on_phone() {
+                ui.add_space(1.0);
+                let mut quiet = crate::model::ui_pref_bool("quiet_when_busy", true);
+                if checkbox(ui, &mut quiet, QUIET_WHEN_BUSY, 14.0, 11.5, true) {
+                    crate::model::ui_pref_set_bool("quiet_when_busy", quiet);
+                }
             }
             ui.add_space(1.0);
             let mut bits = crate::model::ui_pref_bool("speed_bits", false);
             if checkbox(ui, &mut bits, SPEED_BITS, 14.0, 11.5, true) {
                 crate::model::ui_pref_set_bool("speed_bits", bits);
             }
-            ui.add_space(4.0);
-            hotkey_combo(ui, "s_hotkey");
+            if !on_phone() {
+                ui.add_space(4.0);
+                hotkey_combo(ui, "s_hotkey");
+            }
         });
 
         // ---- Performance ----
@@ -6789,12 +7042,14 @@ impl SettingsApp {
             if slider_row(&mut c, "speed_limit", &mut lim, 0.0, 10000.0) {
                 s.speed_limit_kbps = lim.round() as u64;
             }
-            // Applies at once: the main window re-reads it every two seconds.
-            let mut only_active = crate::model::ui_pref_bool("limit_only_active", false);
-            let was_active = only_active;
-            checkbox(ui, &mut only_active, "Only while I'm using the computer (full speed after a minute away)", 14.0, 11.5, true);
-            if only_active != was_active {
-                crate::model::ui_pref_set_bool("limit_only_active", only_active);
+            if !on_phone() {
+                // Applies at once: the main window re-reads it every two seconds.
+                let mut only_active = crate::model::ui_pref_bool("limit_only_active", false);
+                let was_active = only_active;
+                checkbox(ui, &mut only_active, "Only while I'm using the computer (full speed after a minute away)", 14.0, 11.5, true);
+                if only_active != was_active {
+                    crate::model::ui_pref_set_bool("limit_only_active", only_active);
+                }
             }
             let mut c = field_row(
                 ui,
@@ -7971,6 +8226,40 @@ impl SettingsApp {
             if cfg!(windows) && !adapter.is_empty() {
                 hint(ui, "Torrents listen on this adapter and wait while it is down; their connections to peers follow Windows' own routing, as most VPNs set it.");
             }
+            // Several at once: only when there are two to choose from (or
+            // one was ticked before), and nothing is held to one adapter.
+            let mut share: Vec<String> = crate::model::ui_pref_str("net_share", "").split('|').filter(|s| !s.is_empty()).map(str::to_string).collect();
+            let ready: Vec<&(String, std::net::IpAddr)> = list.iter().filter(|(n, ip)| crate::netlock::usable(ip) || share.contains(n)).collect();
+            if adapter.is_empty() && (ready.len() > 1 || !share.is_empty()) {
+                ui.add_space(8.0);
+                let mut c = field_row(ui, "net_share", "Use several networks at once", None, Some("Tick two or more, such as Wi-Fi and a cable: one download's connections are spread over them, for the speed of both. Each is tried first and left out when it has no internet. Leave a VPN's network out, or tick only that: ticked ones go around it."));
+                let was = share.clone();
+                // Two fit beside the label; more go under it.
+                let mut tick = |ui: &mut Ui, name: &String, wide: bool| {
+                    let mut on = share.contains(name);
+                    checkbox(ui, &mut on, name, 14.0, 11.5, wide);
+                    share.retain(|n| n != name);
+                    if on {
+                        share.push(name.clone());
+                    }
+                };
+                let (beside, under) = ready.split_at(ready.len().min(2));
+                c.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    for (name, _) in beside {
+                        tick(ui, name, false);
+                    }
+                });
+                for (name, _) in under {
+                    tick(ui, name, true);
+                }
+                share.sort();
+                let mut old = was;
+                old.sort();
+                if share != old {
+                    crate::model::ui_pref_set_str("net_share", &share.join("|"));
+                }
+            }
             ui.add_space(8.0);
             let mut c = field_row(ui, "dns_mode", "DNS", None, Some("Who turns server names into addresses. An encrypted one keeps your network from reading or changing the answers."));
             let shown = crate::netlock::DNS_CHOICES.iter().find(|(k, _)| *k == dns).map(|(_, n)| *n).unwrap_or("System's DNS");
@@ -8004,11 +8293,13 @@ impl SettingsApp {
             let mut wd = crate::model::ui_pref_str("torrent_watch_dir", "");
             let wd_was = wd.clone();
             let mut c = field_row(ui, "torrent_watch_dir", "Watch a folder", None, Some("Every .torrent file put in this folder is added and started (then renamed \u{2026}.torrent.added). Empty = off."));
-            input_box(&mut c, "torrent_watch_in", &mut wd, 220.0, true, false, "Off");
-            if c.button("Choose\u{2026}").clicked() {
-                if let Some(f) = folder_dialog(&wd, "Folder to watch").pick_folder() {
-                    wd = f.to_string_lossy().to_string();
-                }
+            let w = (c.available_width() - 44.0).max(60.0);
+            input_box(&mut c, "torrent_watch_in", &mut wd, w, true, false, "Off");
+            c.add_space(6.0);
+            let pressed = icon_sq(&mut c, "\u{e2c7}", 28.0, 6.0).on_hover_text("Choose\u{2026}").clicked();
+            let now = wd.clone();
+            if let Some(f) = crate::platform::ask_path(c.ctx(), "torrent_watch", pressed, move || folder_dialog(&now, "Folder to watch").pick_folder()) {
+                wd = f.to_string_lossy().to_string();
             }
             if wd != wd_was {
                 crate::model::ui_pref_set_str("torrent_watch_dir", wd.trim());
@@ -8312,13 +8603,38 @@ impl SettingsApp {
 
     /// Saved site logins (IDM's "Site Logins").
     fn logins_section(&mut self, ui: &mut Ui) {
-        lbl(ui, "Site logins (used automatically for that site and its subdomains):");
+        let phone = on_phone();
+        if phone {
+            wrapped(ui, "Site logins (used automatically for that site and its subdomains):", reg(12.0), tok().text2);
+        } else {
+            lbl(ui, "Site logins (used automatically for that site and its subdomains):");
+        }
         ui.add_space(8.0);
         let avail = ui.available_width();
         let w = ((avail - 60.0) / 3.0).max(70.0);
         let mut del: Option<usize> = None;
         for i in 0..self.s.logins.len() {
             let l = &mut self.s.logins[i];
+            if phone {
+                // Three boxes do not fit across a phone: the site, then its
+                // name and password under it.
+                let half = ((avail - 32.0) / 2.0).max(70.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    field(ui, &mut l.host, Some((avail - 60.0).max(100.0)), "example.com");
+                    if rule_btn(ui, "\u{e5cd}", true).clicked() {
+                        del = Some(i);
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    field(ui, &mut l.user, Some(half), "user name");
+                    ui.add(egui::TextEdit::singleline(&mut l.pass).password(true).desired_width(half).hint_text("password"));
+                });
+                ui.add_space(12.0);
+                continue;
+            }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 field(ui, &mut l.host, Some(w), "example.com");
@@ -8441,6 +8757,67 @@ impl SettingsApp {
         self.open_updates = open_updates;
         self.s.update_check_on = check;
 
+        // A version somebody liked better: put it back.
+        let mut open_older = self.open_older;
+        if open_older && self.older.is_none() && self.older_rx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.older_rx = Some(rx);
+            std::thread::spawn(move || {
+                let res = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())
+                    .and_then(|rt| rt.block_on(crate::selfupdate::older_versions()).map_err(|e| format!("{e:#}")));
+                let _ = tx.send(res);
+            });
+        }
+        if let Some(rx) = &self.older_rx {
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.older = Some(r);
+                    self.older_rx = None;
+                }
+                Err(_) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(200)),
+            }
+        }
+        let busy = matches!(state.phase.as_str(), "checking" | "installing" | "ready");
+        let mut ask = std::mem::take(&mut self.older_ask);
+        let mut again = false;
+        card(ui, "Older versions", None, &mut open_older, |ui| match &self.older {
+            None => {
+                wrapped(ui, "Asking GitHub for the earlier versions…", reg(11.0), t.muted);
+            }
+            Some(Err(e)) => {
+                wrapped(ui, format!("The list did not arrive: {e}"), reg(11.0), t.muted);
+                again = button(ui, "Try again", false).clicked();
+            }
+            Some(Ok(list)) => {
+                wrapped(ui, "Go back when a new version gives you trouble. Your downloads and settings stay. Automatic updates are turned off.", reg(9.5), t.muted);
+                for (tag, date) in list {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ask == *tag {
+                            if button(ui, &format!("Install {tag}"), true).clicked() {
+                                crate::model::send_app_cmd(serde_json::json!({ "action": "go_back", "tag": tag }));
+                                ask.clear();
+                            }
+                            if button(ui, "Cancel", false).clicked() {
+                                ask.clear();
+                            }
+                        } else if button(ui, "Go back", false).clicked() && !busy {
+                            ask = tag.clone();
+                        }
+                        ui.label(egui::RichText::new(format!("{}  ·  {date}", tag.trim_start_matches('v'))).font(reg(11.0)).color(t.text));
+                    });
+                }
+            }
+        });
+        if again {
+            self.older = None;
+        }
+        self.older_ask = ask;
+        self.open_older = open_older;
+
         let mut open_version = self.open_version;
         let mut go_plugins = false;
         card(ui, "Helpers", None, &mut open_version, |ui| {
@@ -8460,6 +8837,60 @@ impl SettingsApp {
         if go_plugins {
             self.pane = PANE_YTDLP;
         }
+    }
+}
+
+#[cfg(test)]
+mod phone_tests {
+    use super::*;
+
+    /// Every page the phone shows, every card open, on a small phone (360 dp
+    /// at the app's 1.12 zoom): nothing stands past the right edge. One wide
+    /// row in Storage pushed all its boxes out of the screen.
+    #[test]
+    fn phone_pages_stay_inside_the_screen() {
+        const W: f32 = 321.0;
+        AS_PHONE.with(|c| c.set(true));
+        let ctx = egui::Context::default();
+        crate::fonts::install_in(&ctx, false);
+        let mut out = Vec::new();
+        for (pane, proxy) in PHONE_PANES.iter().map(|p| (*p, "manual")).chain([(6, "pac")]) {
+            let mut app = build_app(pane);
+            (app.open_storage, app.open_perf, app.open_network, app.open_complete, app.open_windows) = (true, true, true, true, true);
+            app.font_link_open = true;
+            app.s.speed_windows_on = true;
+            app.s.speed_windows = vec![SpeedWindow { start: "02:00".into(), end: "06:00".into(), limit_kbps: 100 }];
+            app.s.logins = vec![crate::model::SiteLogin::default()];
+            app.s.proxy_mode = proxy.into();
+            app.s.proxy_kind = "http".into();
+            PHONE_LIST.store(false, std::sync::atomic::Ordering::Relaxed);
+            for frame in 0..3 {
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(W, 9000.0));
+                let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let full = ctx.run(raw, |ctx| app.phone_frame(ctx));
+                if frame < 2 {
+                    continue;
+                }
+                assert!(full.shapes.len() > 5, "page {pane} drew nothing");
+                for s in full.shapes {
+                    let mut r = s.shape.visual_bounding_rect();
+                    if !r.is_finite() || r.width() <= 0.0 || r.width() > 5000.0 {
+                        continue;
+                    }
+                    // Text cut off inside its own box is fine.
+                    if s.clip_rect.right() < W - 14.0 {
+                        r = r.intersect(s.clip_rect);
+                    }
+                    let whole = r.left() <= 1.0 && r.right() >= W - 1.0;
+                    if r.right() > W - 8.0 && !whole {
+                        let what = if let egui::Shape::Text(t) = &s.shape { t.galley.text().to_string() } else { "a box".into() };
+                        out.push(format!("page {pane}: {what:?} at y {:.0} ends at {:.0}", r.top(), r.right()));
+                    }
+                }
+            }
+        }
+        AS_PHONE.with(|c| c.set(false));
+        assert!(out.is_empty(), "{} past {W}:\n{}", out.len(), out.join("\n"));
     }
 }
 

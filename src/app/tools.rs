@@ -91,6 +91,7 @@ impl CraftApp {
                 item.cookie = src.cookie.clone();
                 item.username = src.username.clone();
                 item.password = src.password.clone();
+                item.proxy = src.proxy.clone();
                 item.queue = src.queue.clone();
             }
             if self.persist_new_item(&mut item) {
@@ -296,11 +297,22 @@ impl CraftApp {
                     });
                 }
             }
+            #[cfg(target_os = "android")]
+            if !dest.exists() {
+                let p = dest.clone();
+                std::thread::spawn(move || crate::android::tree_delete(&p));
+            }
             for p in Self::part_files(&dest) {
                 let _ = std::fs::remove_file(p);
             }
         }
-        let dest = self.downloads.iter().find(|d| d.id == id).map(|d| d.dest_path());
+        let row = self.downloads.iter().find(|d| d.id == id);
+        // A torrent stopped while it was still making its files makes them
+        // once more after they were deleted: looked at again for 3 s.
+        let torrent = row.filter(|d| crate::torrent::is_torrent(&d.url) && !d.filename.trim().is_empty()).map(|d| d.dest_path());
+        let torrent = torrent.filter(|p| folder.is_some() || !p.is_dir());
+        let dest = row.map(|d| d.dest_path());
+        crate::torrent::stop_sharing(&id.to_string());
         // Stops a running transfer first: a torrent still holds its files.
         self.remove(id);
         // A video's work folders go too (issue #27): its picture and sound
@@ -315,6 +327,16 @@ impl CraftApp {
                         return;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            });
+        }
+        if let Some(p) = torrent {
+            std::thread::spawn(move || {
+                for _ in 0..12 {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    if p.exists() {
+                        let _ = crate::model::delete_user_file(&p);
+                    }
                 }
             });
         }
@@ -381,13 +403,26 @@ impl CraftApp {
     }
 
     /// Probe a URL for size + server filename (used by the Add dialog).
+    /// The picture of the video at `url` (pasted in Add), once it is known.
+    pub(crate) fn picture_of(&self, url: &str) -> Option<String> {
+        if is_youtube_video_link(url) {
+            return crate::engine::youtube_id(url).map(|id| format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"));
+        }
+        let p = self.probe_thumb.lock().unwrap_or_else(|e| e.into_inner());
+        (p.0 == url && !p.1.is_empty()).then(|| p.1.clone())
+    }
+
     pub(crate) fn start_probe(&mut self, url: String) {
         if !is_download_url(&url) {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
         self.probe_rx = Some(rx);
-        self.add_yt_sides.clear();
+        // The same link in another quality keeps its list.
+        if self.add_sides_of != url {
+            self.add_yt_sides.clear();
+            self.add_sides_of = url.clone();
+        }
         self.probing = true;
         self.probe_size = None;
         self.probe_name = None;
@@ -400,9 +435,10 @@ impl CraftApp {
             user_agent: ua,
             timeout_secs: self.timeout_secs,
             proxy_url: self.proxy_url.clone(),
-            quality_pref: self.add_quality.trim().to_string(),
+            quality_pref: self.add_quality_full(),
             ..Default::default()
         };
+        let picture = self.probe_thumb.clone();
         self.rt.spawn(async move {
             let out = match opts.build_client() {
                 Ok(client) => {
@@ -433,7 +469,7 @@ impl CraftApp {
                             // "- YouTube": the page of a video that is not there.
                             let placeholder = title.trim().trim_start_matches('-').trim().eq_ignore_ascii_case("youtube");
                             if !title.trim().is_empty() && !title.starts_with("youtube_") && !placeholder {
-                                let ext = match crate::engine::split_part(&opts.quality_pref).0.to_ascii_lowercase().as_str() {
+                                let ext = match crate::engine::split_part(&crate::engine::split_extras(&opts.quality_pref).0).0.to_ascii_lowercase().as_str() {
                                     "mp3" => "mp3",
                                     "m4a" => "m4a",
                                     "aac" => "aac",
@@ -454,6 +490,24 @@ impl CraftApp {
                             }
                         }
                     }
+                    // A post on Facebook, Instagram, TikTok or X: read as its
+                    // download reads it. The page's own length is no size.
+                    let post = !is_youtube_video_link(&url) && crate::engine::is_post_link(&url);
+                    if post {
+                        total = None;
+                        let named = |f: &crate::engine::PostFacts| Some(f.file_name(&opts.quality_pref)).filter(|n| !n.is_empty());
+                        let early = |f: &crate::engine::PostFacts| {
+                            if !f.thumb.is_empty() {
+                                *picture.lock().unwrap_or_else(|e| e.into_inner()) = (url.clone(), f.thumb.clone());
+                            }
+                            let _ = tx.send((None, named(f), f.sides.clone(), false));
+                        };
+                        if let Some(f) = crate::engine::post_facts(&client, &opts, &url, early).await {
+                            total = f.size;
+                            disp = named(&f).or(disp);
+                            sides = f.sides;
+                        }
+                    }
                     // Page URLs (YouTube watch / generic video pages) answer
                     // HEAD with HTML and no length → resolve the media stream
                     // first so the dialog shows the real size + title (IDM-style).
@@ -463,7 +517,7 @@ impl CraftApp {
                         .unwrap_or(false)
                         || url.contains("youtube.com")
                         || url.contains("youtu.be");
-                    if total.is_none() && is_page {
+                    if total.is_none() && is_page && !post {
                         let shared =
                             std::sync::Arc::new(crate::engine::SharedState::new());
                         if let Some(hit) = crate::engine::resolve_media(&client, &opts, &url, &shared).await

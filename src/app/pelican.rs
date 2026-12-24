@@ -1186,6 +1186,7 @@ impl CraftApp {
         bui.spacing_mut().item_spacing = egui::Vec2::ZERO;
         egui::ScrollArea::vertical()
             .id_salt("pel_rows_scroll")
+            .scroll_source(marquee::scroll_by(ui))
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .show_rows(&mut bui, ROW_H, ids.len(), |ui, range| {
@@ -1245,6 +1246,8 @@ impl CraftApp {
                     }
                     // Last try
                     put(p, cell(6).left() + 8.0, cy, &d.created_at.format("%b %d %H:%M").to_string(), f(BODY), quiet(), ws[6] - 10.0);
+                    self.list_view = Some(view);
+                    self.name_cells.push((id, cell(0).intersect(view)));
                     self.hits.push((HitKind::Row(id), rr.intersect(view)));
                 }
             });

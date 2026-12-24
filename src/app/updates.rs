@@ -60,6 +60,33 @@ impl CraftApp {
         });
     }
 
+    /// Install an older version: automatic updates go off (it would come
+    /// straight back), and the list is kept as this version wrote it.
+    pub(crate) fn go_back_to(&mut self, tag: &str) {
+        if self.update_busy || self.update_restart_ready || !crate::selfupdate::is_version_tag(tag) {
+            return;
+        }
+        crate::model::ui_pref_set_bool("update_auto", false);
+        self.save_queue();
+        if let Some(d) = crate::model::config_dir() {
+            let _ = std::fs::copy(d.join("queue.json"), d.join(format!("queue-{}.json", crate::model::APP_VERSION)));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_rx = Some(rx);
+        self.update_busy = true;
+        self.update_back = true;
+        self.update_status.clear();
+        self.update_asset = None;
+        self.update_found = false;
+        let tag = tag.to_string();
+        self.rt.spawn(async move {
+            let _ = tx.send(match crate::selfupdate::version_asset(&tag).await {
+                Ok(a) => (format!("Going back to {tag}"), Some(a), true),
+                Err(e) => (format!("Update failed: {tag} could not be fetched ({e:#})"), None, false),
+            });
+        });
+    }
+
     /// One-click update of the portable build: download and check the zip,
     /// replace the app's files (all or nothing), restart into the new
     /// version. Anything that cannot be done that way (no portable folder,

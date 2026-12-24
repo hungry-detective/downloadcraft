@@ -340,6 +340,10 @@ fn ui_font_files() -> (String, String) {
 }
 
 pub fn install(cc: &eframe::CreationContext<'_>, primary: bool) {
+    install_in(&cc.egui_ctx, primary);
+}
+
+pub fn install_in(ctx: &egui::Context, primary: bool) {
     let mut defs = egui::FontDefinitions::default();
     let base_families = defs.families.clone();
     defs.font_data.insert(
@@ -376,7 +380,7 @@ pub fn install(cc: &eframe::CreationContext<'_>, primary: bool) {
     fallbacks.push("bundled-bengali".into());
     let mut st = FontState { defs, base_families, fallbacks, has_reg, has_semi, primary, tried: Default::default() };
     st.apply_families();
-    cc.egui_ctx.set_fonts(st.defs.clone());
+    ctx.set_fonts(st.defs.clone());
     *FONTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(st);
 }
 

@@ -810,8 +810,16 @@ pub(crate) async fn segmented(
         max_retries: opts.max_retries.max(1),
         ..dce::Config::default()
     };
-    let (req_client, req_opts) = (client.clone(), opts.clone());
-    let request: dce::RequestFn = Arc::new(move |u: &str| req_opts.get(&req_client, u));
+    // Settings: "Use several networks at once".
+    let mut nets = Vec::new();
+    if connections > 1 && total >= 8 * 1024 * 1024 {
+        nets = super::networks::answering(opts, url, total, crate::netlock::shared()).await;
+        if nets.len() > 1 {
+            let names: Vec<&str> = nets.iter().map(|n| n.name.as_str()).collect();
+            job_log(&opts.log_key, format!("over {} networks at once: {}", nets.len(), names.join(", ")));
+        }
+    }
+    let request = super::networks::requests(client.clone(), opts.clone(), nets);
     let mut dl = dce::Downloader::with_request(request).config(config).limiter(limiter);
     if let Some(gate) = host_gate(url, opts.per_host_conns) {
         dl = dl.connection_gate(gate);

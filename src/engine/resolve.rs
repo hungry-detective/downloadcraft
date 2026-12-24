@@ -135,6 +135,11 @@ pub async fn resolve_media(
                 }
             }
         }
+        // The ways below take whatever sound comes: never in place of the
+        // language that was asked for.
+        if !opts.extras.lang.is_empty() {
+            return None;
+        }
         // Player API first: works off the video id alone, even behind the
         // page wall (verified live: ANDROID client returns direct URLs).
         if let Some(vid) = youtube_id(page_url) {

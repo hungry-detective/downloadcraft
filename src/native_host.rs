@@ -412,6 +412,20 @@ fn recording_name_ok(name: &str, ext: &str) -> bool {
     (ext == "mp4" || ext == "webm") && name.contains("[recording]")
 }
 
+/// Adds a piece to a file. `at`: where it belongs; a piece sent again (its
+/// first answer got lost) then takes the place of itself.
+fn append_piece(path: &std::path::Path, at: Option<u64>, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(path)?;
+    let len = f.metadata()?.len();
+    let from = at.map_or(len, |a| a.min(len));
+    if from < len {
+        f.set_len(from)?;
+    }
+    f.seek(SeekFrom::Start(from))?;
+    f.write_all(bytes)
+}
+
 /// A long recording (a meeting) written to disk as it is made, so the
 /// browser holds none of it: `{"type":"recChunk","fetchId":<id>,"chunk":
 /// <base64>}` appends a piece to `<download folder>/Recordings/.<id>.part`;
@@ -419,7 +433,6 @@ fn recording_name_ok(name: &str, ext: &str) -> bool {
 /// "<title> [recording].mp4", tidies it (FFmpeg, no re-encoding) and lists
 /// it as a finished download. `"action":"abort"` throws the piece file away.
 fn rec_chunk(msg: &Incoming) -> Result<serde_json::Value, String> {
-    use std::io::Write;
     let id: String = msg.fetch_id.as_deref().unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect();
     if id.is_empty() {
         return Err("no recording id".into());
@@ -435,8 +448,7 @@ fn rec_chunk(msg: &Incoming) -> Result<serde_json::Value, String> {
     }
     if let Some(b64) = msg.chunk.as_deref().filter(|c| !c.is_empty()) {
         let bytes = crate::model::base64_decode(b64).ok_or("a piece of the recording was damaged")?;
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&part).map_err(|e| format!("could not write the recording: {e}"))?;
-        f.write_all(&bytes).map_err(|e| format!("could not write the recording: {e}"))?;
+        append_piece(&part, msg.offset, &bytes).map_err(|e| format!("could not write the recording: {e}"))?;
     }
     if !msg.done {
         let len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
@@ -496,6 +508,54 @@ fn tidy_and_list(dest: &std::path::Path, page: &str) {
     let _ = crate::model::record_finished(&mut item);
 }
 
+/// Moves a finished browser file into the app's own folder for its type; the
+/// file's place afterwards (where it was, when it could not be moved).
+fn take_from_downloads(path: std::path::PathBuf) -> std::path::PathBuf {
+    let same = |a: &std::path::Path, b: &std::path::Path| a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a == b);
+    let in_top = dirs::download_dir().zip(path.parent()).is_some_and(|(d, p)| same(&d, p));
+    if !in_top {
+        return path;
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let dir = crate::remote::folder_for(&name);
+    move_into(&path, &dir).unwrap_or(path)
+}
+
+/// Move `path` into `dir` (never over another file).
+fn move_into(path: &std::path::Path, dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    std::fs::create_dir_all(dir).ok()?;
+    if path.parent()?.canonicalize().ok()? == dir.canonicalize().ok()? {
+        return Some(path.to_path_buf());
+    }
+    let to = crate::model::conflict_free_dest(&dir.join(path.file_name()?));
+    if std::fs::rename(path, &to).is_err() {
+        // Another drive: a copy, and the first one goes only when it is whole.
+        let len = std::fs::metadata(path).ok()?.len();
+        if std::fs::copy(path, &to).ok() != Some(len) {
+            let _ = std::fs::remove_file(&to);
+            return None;
+        }
+        let _ = std::fs::remove_file(path);
+    }
+    Some(to)
+}
+
+#[cfg(test)]
+#[test]
+fn a_page_made_file_is_moved_and_never_over_another() {
+    let d = std::env::temp_dir().join(format!("dc-take-{}", std::process::id()));
+    let to = d.join("Documents");
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::write(d.join("a.pdf"), b"new").unwrap();
+    std::fs::write(to.join("a.pdf"), b"old").unwrap();
+    let got = move_into(&d.join("a.pdf"), &to).unwrap();
+    assert_eq!(std::fs::read(&got).unwrap(), b"new");
+    assert_eq!(std::fs::read(to.join("a.pdf")).unwrap(), b"old");
+    assert!(!d.join("a.pdf").exists());
+    assert_eq!(move_into(&got, &to).unwrap(), got, "already there");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 fn record_browser_download(msg: &Incoming) -> Result<(), String> {
     let url = msg.url.clone().filter(|u| u.starts_with("http")).unwrap_or_default();
     let path = std::path::PathBuf::from(msg.filename.clone().unwrap_or_default());
@@ -513,6 +573,10 @@ fn record_browser_download(msg: &Incoming) -> Result<(), String> {
     if !inside(dirs::download_dir()) && !inside((!save.trim().is_empty()).then(|| std::path::PathBuf::from(save.trim()))) {
         return Err("only files in a download folder can be listed".into());
     }
+    // A file the page made itself (a blob), just saved by the browser: it goes
+    // where the app keeps its files. Only from the top of the browser's
+    // Downloads: a folder the user picked in "Save as" is their choice.
+    let path = if msg.action.as_deref() == Some("take") { take_from_downloads(path) } else { path };
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).ok_or("no file name")?;
     let dir = path.parent().map(|d| d.to_string_lossy().to_string()).ok_or("no folder")?;
     let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -763,10 +827,21 @@ fn write_message(reply: &Reply) {
             v["ext_dir"] = serde_json::json!(dir.display().to_string());
         }
     }
-    if let Some(rid) = *CURRENT_RID.lock().unwrap_or_else(|e| e.into_inner()) {
+    write_answer(v);
+}
+
+/// An answer to the message in hand, with its request id: without it the
+/// extension waits 20 s and sends the same message again (each piece of a
+/// call's recording was written twice).
+fn write_answer(v: serde_json::Value) {
+    write_value(&with_rid(v, *CURRENT_RID.lock().unwrap_or_else(|e| e.into_inner())));
+}
+
+fn with_rid(mut v: serde_json::Value, rid: Option<u64>) -> serde_json::Value {
+    if let Some(rid) = rid {
         v["rid"] = serde_json::json!(rid);
     }
-    write_value(&v);
+    v
 }
 
 fn write_value(v: &serde_json::Value) {
@@ -1215,7 +1290,7 @@ pub fn run() -> eframe::Result<()> {
                 Err(e) => write_message(&Reply::err(e)),
             },
             "recChunk" => match rec_chunk(&msg) {
-                Ok(v) => write_value(&v),
+                Ok(v) => write_answer(v),
                 Err(e) => write_message(&Reply::err(e)),
             },
             "pageFetchChunk" => match page_fetch_chunk(&msg) {
@@ -1395,6 +1470,20 @@ mod media_tests {
         assert_eq!(file_part(r"C:\Users\me\Downloads\b.exe").as_deref(), Some("b.exe"));
         assert_eq!(file_part("plain.txt").as_deref(), Some("plain.txt"));
         assert_eq!(file_part("/home/me/"), None);
+    }
+
+    #[test]
+    fn a_recording_piece_sent_twice_is_kept_once() {
+        let p = std::env::temp_dir().join(format!("dc-piece-{}.part", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        append_piece(&p, Some(0), b"head").unwrap();
+        append_piece(&p, Some(4), b"one").unwrap();
+        append_piece(&p, Some(4), b"one, two").unwrap(); // again, with more
+        append_piece(&p, None, b"!").unwrap(); // an older extension
+        assert_eq!(std::fs::read(&p).unwrap(), b"headone, two!");
+        let _ = std::fs::remove_file(&p);
+        let v = with_rid(serde_json::json!({ "ok": true, "size": 4 }), Some(9));
+        assert_eq!((v["rid"].as_u64(), v["ok"].as_bool()), (Some(9), Some(true)));
     }
 
     #[test]

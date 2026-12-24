@@ -20,10 +20,15 @@ mod pelican;
 mod tasks;
 mod add_dialog;
 mod hits;
+mod marquee;
 mod preview_pane;
-mod phone;
+pub(crate) mod phone;
 pub(crate) mod phone_flow;
+pub(crate) mod phone_update;
 mod transfers;
+mod login_dlg;
+#[cfg(target_os = "android")]
+mod to_card;
 mod windows;
 mod panels;
 pub(crate) use theme::*;
@@ -303,6 +308,8 @@ enum ResizeCap {
 /// One line of the right-click menu.
 pub(crate) enum CtxEntry {
     Item { label: String, icon: &'static str, hint: &'static str, act: RowAct, danger: bool },
+    /// Not possible now (the file is gone): grey, and a click does nothing.
+    Off { label: String, icon: &'static str },
     Sep,
     /// Opens `items` (label, short tag, action) to the side.
     Sub { label: String, icon: &'static str, key: u8, items: Vec<(String, &'static str, RowAct)> },
@@ -347,6 +354,8 @@ pub(crate) enum RowAct {
     RefreshAddress,
     /// Move to a queue: 0 = Main, n = the n-th named queue.
     MoveToQueue(u8),
+    /// The selected ones in a queue that takes one at a time.
+    OneByOne,
     /// List a ZIP's files and fetch only the picked ones.
     ZipPick,
     /// Unpack a finished ZIP, RAR or 7z.
@@ -584,6 +593,7 @@ pub struct CraftApp {
     details_id: Option<u64>,
     /// The "Refresh download address" window, for one row.
     refresh_dlg: Option<RefreshDlg>,
+    login_dlg: Option<login_dlg::LoginDlg>,
     probing: bool,
     probe_size: Option<u64>,
     probe_name: Option<String>,
@@ -595,6 +605,10 @@ pub struct CraftApp {
     /// A YouTube link's picture sizes (2160, 1080…): the quality list offers
     /// only these. Empty = not known (every quality is offered).
     add_yt_sides: Vec<u64>,
+    /// The picture of the post pasted in Add: (its link, the picture's).
+    probe_thumb: std::sync::Arc<std::sync::Mutex<(String, String)>>,
+    /// The link they belong to.
+    add_sides_of: String,
     /// A file host's folder being listed (its outcome, for the log).
     host_folder_rx: Option<std::sync::mpsc::Receiver<String>>,
     /// YouTube subscriptions: when they were last looked at, and the look
@@ -603,7 +617,14 @@ pub struct CraftApp {
     subs_rx: Option<std::sync::mpsc::Receiver<Vec<String>>>,
     add_adv: bool,
     /// The Add dialog's quality list (YouTube links) is open.
-    add_quality_open: bool,
+    /// The Add window's Quality and Audio lists are open, and where.
+    add_choice_open: [bool; 2],
+    add_choice_at: Option<egui::Rect>,
+    /// Selecting rows with a drag of the mouse (`marquee.rs`).
+    marquee: Option<marquee::Marquee>,
+    /// Where the list's rows are this frame, and the cells with their names.
+    list_view: Option<egui::Rect>,
+    name_cells: Vec<(u64, egui::Rect)>,
     add_checksum: String,
     /// Add download → advanced: only this part of a video ("2:10", "5:40").
     add_part_from: String,
@@ -668,6 +689,8 @@ pub struct CraftApp {
     /// A newer release exists: only then does the title bar show its update
     /// chip. (An asset URL can be missing while an update still exists.)
     update_found: bool,
+    /// The answer coming is for "go back to this version".
+    update_back: bool,
     update_auto_done: bool,
     /// When GitHub was last asked: the app often runs for days from the tray,
     /// and a check only at launch never saw a release made meanwhile.
@@ -732,11 +755,19 @@ pub struct CraftApp {
     /// from the row every frame threw away each keystroke of "02:30".
     det_start_draft: (u64, String),
     add_user: String,
+    /// This download's own proxy (the Add dialog's advanced part).
+    add_proxy: String,
+    /// "This video, or the whole playlist?" is open; `true` = Download was
+    /// pressed, `false` = Add.
+    list_ask: Option<bool>,
     add_pass: String,
     /// Preferred quality from the extension menu (used by the size probe so
     /// the Add dialog can show the chosen stream's size, and honored by the
     /// engine at download time).
     add_quality: String,
+    /// The sound language picked for a video that has several ("" = its
+    /// original); used only while the link's list holds it (`add_sound`).
+    add_lang: String,
     captured_media: HashMap<String, (u64, bool)>,
     // Details-dialog checksum staging (validated live; see Details tab).
     det_sum: String,
@@ -896,6 +927,7 @@ impl CraftApp {
             tray_checked: None,
             details_id: None,
             refresh_dlg: None,
+            login_dlg: None,
             probing: false,
             probe_size: None,
             probe_name: None,
@@ -903,12 +935,18 @@ impl CraftApp {
             probe_wait: None,
             probe_rx: None,
             add_yt_sides: Vec::new(),
+            probe_thumb: Default::default(),
+            add_sides_of: String::new(),
             host_folder_rx: None,
             // The first look a minute after start (not while it opens).
             subs_checked_at: Some(Instant::now() - crate::subs::EVERY + std::time::Duration::from_secs(60)),
             subs_rx: None,
             add_adv: false,
-            add_quality_open: false,
+            add_choice_open: [false; 2],
+            add_choice_at: None,
+            marquee: None,
+            list_view: None,
+            name_cells: Vec::new(),
             add_checksum: String::new(),
             add_part_from: String::new(),
             add_part_to: String::new(),
@@ -956,6 +994,7 @@ impl CraftApp {
             helpers_started: false,
             update_state_sent: String::new(),
             update_found: false,
+            update_back: false,
             update_auto_done: false,
             update_checked_at: None,
             speed_hist: std::collections::HashMap::new(),
@@ -987,8 +1026,11 @@ impl CraftApp {
             add_mirrors: Vec::new(),
             det_start_draft: (u64::MAX, String::new()),
             add_user: String::new(),
+            add_proxy: String::new(),
+            list_ask: None,
             add_pass: String::new(),
             add_quality: String::new(),
+            add_lang: String::new(),
             captured_media: HashMap::new(),
             det_sum: String::new(),
             det_more: false,
@@ -1090,6 +1132,39 @@ pub(crate) fn open_path(path: &std::path::Path, reveal: bool) { crate::platform:
 /// Show `path` selected in the file manager.
 #[cfg(windows)]
 fn select_in_file_manager(path: &std::path::Path) {
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        if !select_in_open_window(&path) {
+            select_by_explorer(&path);
+        }
+    });
+}
+
+/// The shell's own way: an Explorer window already open at that folder comes
+/// to the front with the file selected, instead of one more window each time.
+#[cfg(windows)]
+fn select_in_open_window(path: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+    let shown = path.display().to_string().replace('/', "\\");
+    let wide: Vec<u16> = std::ffi::OsStr::new(&shown).encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let com = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) >= 0;
+        let id = ILCreateFromPathW(wide.as_ptr());
+        let ok = !id.is_null() && SHOpenFolderAndSelectItems(id, 0, std::ptr::null(), 0) >= 0;
+        if !id.is_null() {
+            ILFree(id);
+        }
+        if com {
+            CoUninitialize();
+        }
+        ok
+    }
+}
+
+#[cfg(windows)]
+fn select_by_explorer(path: &std::path::Path) {
     use std::os::windows::process::CommandExt;
     // `/select,"<path>"` has to reach Explorer *verbatim*. Built as one
     // `Command::arg`, Rust escapes the quotes (`\"`), which Explorer does not
@@ -1730,6 +1805,103 @@ const YT_QUALITIES: [(&str, &str); 10] = [
     ("aac", "Audio (AAC)"),
 ];
 
+impl CraftApp {
+    /// The sound language picked for the link in Add, "" for the original.
+    fn add_sound(&self) -> String {
+        let known = !self.add_lang.is_empty() && crate::youtube::sound_tracks(self.add_url.trim()).iter().any(|(c, _)| *c == self.add_lang);
+        if known { self.add_lang.clone() } else { String::new() }
+    }
+
+    /// How much taller than its plain form the Add window is: the gear's panel.
+    fn add_extra_h(&self) -> f32 {
+        if self.add_adv { DM_PANEL_H + 14.0 } else { 0.0 }
+    }
+
+    /// The quality picked in Add, with its sound language on it.
+    fn add_quality_full(&self) -> String {
+        match self.add_sound() {
+            l if l.is_empty() => self.add_quality.trim().to_string(),
+            l => crate::engine::with_sound(&self.add_quality, &l),
+        }
+    }
+}
+
+/// Whether the Add windows offer a quality for this link: a YouTube video, or
+/// a post on Facebook, Instagram, TikTok, X or Reddit.
+pub(crate) fn has_qualities(url: &str) -> bool {
+    is_youtube_video_link(url) || crate::engine::is_post_link(url)
+}
+
+/// What a quality weighs, when it was read ("" when not).
+pub(crate) fn quality_size(url: &str, key: &str) -> String {
+    let side = match key {
+        "" => crate::youtube::known_sides(url).first().copied(),
+        "m4a" => Some(0),
+        k => k.strip_suffix('p').and_then(|n| n.parse().ok()),
+    };
+    side.and_then(|s| crate::youtube::known_size(url, s)).map(format_bytes).unwrap_or_default()
+}
+
+/// The rows of the quality list: the video's sizes, and the sound alone.
+pub(crate) fn quality_rows(url: &str, offered: &[(String, String)]) -> Vec<crate::dm::Choice> {
+    offered
+        .iter()
+        .map(|(k, l)| {
+            let sound = matches!(k.as_str(), "mp3" | "m4a" | "aac");
+            crate::dm::Choice {
+                icon: if sound { IC_MUSIC } else { IC_HD },
+                name: if sound { k.to_uppercase() } else { l.clone() },
+                small: quality_size(url, k),
+                col: sound as usize,
+            }
+        })
+        .collect()
+}
+
+/// The rows of the sound language list; the first is the original.
+pub(crate) fn sound_rows(tracks: &[(String, String)]) -> Vec<crate::dm::Choice> {
+    tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| crate::dm::Choice {
+            icon: if i == 0 { IC_SOUND } else { IC_LANG },
+            name: plain_language(&t.1).to_string(),
+            small: crate::i18n::t(if i == 0 { "Original" } else { "Dub" }).to_string(),
+            col: 0,
+        })
+        .collect()
+}
+
+/// "English (original)" is "English": the list says the rest beside it.
+fn plain_language(name: &str) -> &str {
+    match name.rsplit_once(" (") {
+        Some((n, tail)) if tail.eq_ignore_ascii_case("original)") => n,
+        _ => name.strip_suffix(" original").unwrap_or(name),
+    }
+}
+
+/// The qualities to offer for `url`, (key, label): YouTube's usual list, or
+/// just what a post comes in (its sizes are often odd ones, like 576p).
+pub(crate) fn qualities_of(url: &str, sides: &[u64]) -> Vec<(String, String)> {
+    let own = |k: &str, l: &str| (k.to_string(), l.to_string());
+    if is_youtube_video_link(url) {
+        return YT_QUALITIES.iter().filter(|(k, _)| yt_quality_offered(k, sides)).map(|(k, l)| own(k, l)).collect();
+    }
+    let mut v = vec![own("", "Best")];
+    v.extend(sides.iter().filter(|s| **s >= 144).map(|s| (format!("{s}p"), format!("{s}p"))));
+    v.push(own("m4a", "Audio (M4A)"));
+    v.push(own("mp3", "Audio (MP3)"));
+    v
+}
+
+#[test]
+fn posts_offer_their_own_qualities() {
+    let keys = |u: &str, s: &[u64]| qualities_of(u, s).into_iter().map(|q| q.0).collect::<Vec<_>>();
+    assert_eq!(keys("https://x.com/a/status/1790000000000000000", &[1080, 576]), ["", "1080p", "576p", "m4a", "mp3"]);
+    assert_eq!(keys("https://www.youtube.com/watch?v=abcdefghijk", &[720, 360]), ["", "720p", "360p", "m4a", "mp3", "aac"]);
+    assert!(!has_qualities("https://example.com/a.zip"));
+}
+
 /// A quality of `YT_QUALITIES` the video has: Best and the sound always;
 /// a size only when the video is offered in it (all of them while the
 /// sizes are not known yet).
@@ -1926,7 +2098,8 @@ pub(crate) fn release_left(raw: &mut egui::RawInput) {
 impl eframe::App for CraftApp {
     /// After a drag out of the window the button's release never came (the
     /// system ran the drag): the list then followed the mouse as if held.
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        crate::platform::test_mouse(ctx, raw);
         if std::mem::take(&mut self.lost_release) {
             release_left(raw);
         }
@@ -2057,6 +2230,8 @@ impl eframe::App for CraftApp {
         // Borderless window: the edges resize it (see `handle_window_edges`).
         self.handle_window_edges(ctx);
         self.hits.clear();
+        self.list_view = None;
+        self.name_cells.clear();
         while let Ok(url) = self.clipboard_rx.try_recv() {
             if !self.downloads.iter().any(|d| d.url == url)
                 && self.clipboard_url.as_deref() != Some(url.as_str())
@@ -2236,6 +2411,25 @@ impl eframe::App for CraftApp {
         // (`main.rs` turns the OS caption off). Dragging and Aero snap go
         // through the OS move loop, the resize strips through
         // `handle_window_edges`.
+
+        // For checks: DOWNLOAD_CRAFT_ADD=<link> opens Add with that link (and
+        // DOWNLOAD_CRAFT_OPEN_ALL=1 or 2 its Quality or Audio list).
+        #[cfg(not(target_os = "android"))]
+        {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                if let Ok(link) = std::env::var("DOWNLOAD_CRAFT_ADD") {
+                    if phone::phone_mode() {
+                        self.phone_take_link(&link);
+                    } else {
+                        self.add_url = link;
+                        self.show_add = true;
+                        let which = std::env::var("DOWNLOAD_CRAFT_OPEN_ALL").unwrap_or_default();
+                        self.add_choice_open = [which == "1", which == "2"];
+                    }
+                }
+            });
+        }
 
         // Android (or DOWNLOAD_CRAFT_PHONE=1): the phone layout instead of
         // the desktop's title bar, side list and table (`phone.rs`).
@@ -2419,6 +2613,7 @@ impl eframe::App for CraftApp {
         self.queues_modal(ctx);
 
         self.draw_refresh_dialog(ctx);
+        self.draw_login_dialog(ctx);
         self.details_window(ctx);
 
         self.about_window(ctx);

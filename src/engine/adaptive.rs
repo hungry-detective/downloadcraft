@@ -157,6 +157,21 @@ pub(crate) fn with_stream_facts(
     }
 }
 
+/// The biggest picture YouTube has of a video, into `to`.
+async fn fetch_cover(client: reqwest::Client, id: String, to: PathBuf) {
+    let get = async {
+        for size in ["maxresdefault", "sddefault", "hqdefault"] {
+            let r = client.get(format!("https://i.ytimg.com/vi/{id}/{size}.jpg")).send().await.ok()?;
+            if r.status().is_success() {
+                let b = r.bytes().await.ok()?;
+                return tokio::fs::write(&to, &b).await.ok();
+            }
+        }
+        None
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(8), get).await;
+}
+
 pub(crate) async fn download_adaptive_inner(
     video_url: String,
     audio_url: Option<String>,
@@ -179,10 +194,13 @@ pub(crate) async fn download_adaptive_inner(
     // Merging needs ffmpeg: resolve (and, for the app's own copy, fetch it)
     // BEFORE any bytes move, not after two quarter-gigabyte legs finish.
     // Progressive (single-file) qualities never reach this path.
-    // An MP4 pair on YouTube names its types in its links; the app joins it
-    // itself (`mp4join`), so FFmpeg is fetched only if that ever fails.
-    let mp4_link = |u: &str| is_googlevideo_url(u) && u.contains("mime=") && u.contains("%2Fmp4");
-    let own_join = mp4_link(&video_url) && audio_url.as_deref().is_some_and(mp4_link);
+    // A pair on YouTube names its types in its links; two of a kind the app
+    // joins itself (`mp4join`, `webmjoin`), so FFmpeg is fetched only if that
+    // ever fails.
+    let own_join = ["%2Fmp4", "%2Fwebm"].iter().any(|kind| {
+        let of_kind = |u: &str| is_googlevideo_url(u) && u.contains("mime=") && u.contains(kind);
+        of_kind(&video_url) && audio_url.as_deref().is_some_and(of_kind)
+    });
     if audio_url.as_deref().map(|u| u.starts_with("http")).unwrap_or(false)
         && ffmpeg_path().is_none()
         && !own_join
@@ -295,6 +313,12 @@ pub(crate) async fn download_adaptive_inner(
     }
     let stop_join = StopJoin(Arc::new(AtomicBool::new(false)));
     let joined = work.join("joined");
+    // YouTube's picture of the video goes inside the file (Settings: "cover
+    // picture, chapters and title"); fetched beside the download, never
+    // waited for longer than a moment.
+    let cover = has_audio && crate::model::ui_pref_bool("embed_meta", true);
+    let cover = Some(opts.video_id.clone()).filter(|v| !v.is_empty()).or_else(|| youtube_id(&opts.referer)).filter(|id| cover && id.len() == 11 && is_googlevideo_url(&video_url));
+    let cover = cover.map(|id| tokio::spawn(fetch_cover(client.clone(), id, work.join(mp4join::COVER))));
     let joining = match (v_total, a_total) {
         (Some(vt), Some(at)) if has_audio && vt > 0 && at > 0 && dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) => {
             let leg = |path: &PathBuf, total: u64, sub: &Arc<SharedState>| {
@@ -313,7 +337,12 @@ pub(crate) async fn download_adaptive_inner(
             };
             let legs = [leg(&v_dest, vt, &sv), leg(&a_dest, at, &sa)];
             let (stop, out) = (stop_join.0.clone(), joined.clone());
-            Some(tokio::task::spawn_blocking(move || mp4join::follow(&legs, &out, &|| stop.load(Ordering::SeqCst))))
+            Some(tokio::spawn(async move {
+                if let Some(c) = cover {
+                    let _ = c.await;
+                }
+                tokio::task::spawn_blocking(move || mp4join::follow(&legs, &out, &|| stop.load(Ordering::SeqCst))).await.unwrap_or_else(|e| Err(anyhow!("{e}")))
+            }))
         }
         _ => None,
     };

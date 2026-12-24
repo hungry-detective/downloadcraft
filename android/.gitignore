@@ -4,3 +4,4 @@ app/build/
 local.properties
 rust/target/
 app/src/main/jniLibs/
+app/src/main/assets/python.zip

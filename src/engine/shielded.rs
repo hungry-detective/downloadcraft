@@ -60,7 +60,7 @@ impl Slice {
 /// yt-dlp fetching `url` into `out`, from byte `from` (to `to`, inclusive,
 /// when given), as a browser (handshake, cookies, user agent, headers).
 fn copy_cmd(exe: &std::path::Path, url: &str, out: &std::path::Path, from: u64, to: Option<u64>, opts: &EngineOpts, jar: Option<&std::path::Path>) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(exe);
+    let mut cmd = tokio::process::Command::from(ytdlp_command(exe));
     cmd.kill_on_drop(true);
     #[cfg(windows)]
     {

@@ -15,8 +15,14 @@ impl CraftApp {
         // here, so the dialog lives in the main canvas like before).
         // The concept is a fixed-size dialog; only the advanced panel makes
         // it taller (the concept draws that collapsed).
-        let adv_h = if self.add_adv { DM_PANEL_H + 14.0 } else { 0.0 };
-        let card_h = if in_window { DM_H + adv_h } else { (DM_H + adv_h).min((ctx.screen_rect().height() * 0.94).max(300.0)) };
+        let extra_h = self.add_extra_h();
+        let card_h = if in_window { DM_H + extra_h } else { (DM_H + extra_h).min((ctx.screen_rect().height() * 0.94).max(300.0)) };
+        // A click on an open list is the list's, not of what is under it.
+        if let (Some(list), Some(q)) = (self.add_choice_at.take(), self.man.pos()) {
+            if list.contains(q) {
+                self.man.consume();
+            }
+        }
         // In its own window the card fills the window; in the main canvas it
         // floats centred over the list.
         let mut body = |ui: &mut egui::Ui| {
@@ -98,33 +104,57 @@ impl CraftApp {
                     egui::pos2(url_box.max.x - 33.0, url_box.min.y + 5.0),
                     egui::Vec2::splat(28.0),
                 );
-                dm_field(
+                crate::dm::dm_field_after(
                     ui,
                     "add_url",
                     url_box,
+                    38.0,
                     url_btn.min.x - 6.0,
                     &mut self.add_url,
                     "https://…",
                     false,
                 );
+                crate::dm::field_icon(&p, url_box, IC_LINK);
                 self.hits.push((HitKind::Field("add_url"), url_box));
                 dm_icon_btn(&p, &self.man, url_btn, DmIcon::Clipboard, 14.0, 1.5, pl().dm_dim);
                 self.hits.push((HitKind::Btn(ButtonId::AddPaste), url_btn));
-                // ---- row 2: save folder + carets | size chip ----
-                let path_box = at(DM_X, DM_ROW2, DM_PATH_W, DM_BOX_H);
+                // ---- row 2: save folder | quality and size ----
+                let url = self.add_url.trim().to_string();
+                let video = has_qualities(&url);
+                let bounds = egui::Rect::from_min_max(egui::pos2(card.min.x + 6.0, card.min.y + 42.0), egui::pos2(card.max.x - DM_X, card.max.y - 6.0));
+                let offered = if video { qualities_of(&url, &self.add_yt_sides) } else { Vec::new() };
+                let now = offered.iter().position(|(k, _)| k.eq_ignore_ascii_case(self.add_quality.trim())).unwrap_or(0);
+                let choices = quality_rows(&url, &offered);
+                // The list knows a quality's size before the check of the
+                // link is through.
+                let listed = choices.get(now).map(|c| c.small.clone()).filter(|s| !s.is_empty() && (pbusy || psize.is_none_or(|s| s == 0)));
+                let known = listed.is_some() || !pbusy && psize.filter(|s| *s > 0).is_some();
+                let size = if let Some(s) = listed { s } else if pbusy { "\u{2026}".to_string() } else { psize.filter(|s| *s > 0).map(format_bytes).unwrap_or_else(|| "\u{2014}".to_string()) };
+                let text = match choices.get(now) {
+                    Some(c) => format!("{} \u{b7} {size}", c.name),
+                    None => size,
+                };
+                // A plain file's icon says what it is (archive, program...).
+                let icon = choices.get(now).map(|c| c.icon).unwrap_or_else(|| file_icon(category_of(self.add_file.trim())));
+                let [open_q, open_s] = &mut self.add_choice_open;
+                let shown = crate::dm::Chip { icon, text: &text, many: choices.len() > 1, busy: pbusy && !known, known };
+                let chip = crate::dm::choice_chip(ui, "add_quality", egui::pos2(o.x + DM_X + DM_W_IN, o.y + DM_ROW2), DM_BOX_H, DM_SIZE_W, &shown, open_q);
+                let (pick, at_q) = crate::dm::choice_list(ui, "add_quality", chip, &choices, ["Video", "Sound only"], now, open_q, bounds);
+                let path_box = egui::Rect::from_min_max(egui::pos2(o.x + DM_X, chip.min.y), egui::pos2(chip.min.x - 8.0, chip.max.y));
                 let caret_btn = egui::Rect::from_min_size(
                     egui::pos2(path_box.max.x - 33.0, path_box.min.y + 5.0),
                     egui::Vec2::splat(28.0),
                 );
                 let folder_btn = egui::Rect::from_min_size(
-                    egui::pos2(caret_btn.min.x - 28.0, caret_btn.min.y),
+                    egui::pos2(path_box.min.x + 6.0, caret_btn.min.y),
                     egui::Vec2::splat(28.0),
                 );
-                dm_field(
+                crate::dm::dm_field_after(
                     ui,
                     "add_dir",
                     path_box,
-                    folder_btn.min.x - 6.0,
+                    38.0,
+                    caret_btn.min.x - 6.0,
                     &mut self.add_dir,
                     "Save folder",
                     false,
@@ -137,166 +167,51 @@ impl CraftApp {
                 if self.man.clicked(&caret_btn) {
                     self.add_recent_open = !self.add_recent_open;
                 }
-                // size chip: grid mark, size, and a tick once the probe is in
-                let chip = at(DM_X + DM_PATH_W + 8.0, DM_ROW2, DM_SIZE_W, DM_BOX_H);
-                dm_box(&p, chip);
-                // What is being downloaded, with the left panel's own
-                // icons in the text colour (light on dark, dark on
-                // light): a video, music (a YouTube link as MP3/M4A
-                // too), an archive, a program, a picture, a document.
-                let kind = if is_youtube_video_link(self.add_url.trim()) {
-                    if matches!(self.add_quality.trim().to_ascii_lowercase().as_str(), "mp3" | "m4a" | "aac") { "Music" } else { "Video" }
-                } else {
-                    category_of(self.add_file.trim())
-                };
-                p.stext(
-                    egui::pos2(chip.min.x + 21.0, chip.center().y),
-                    egui::Align2::CENTER_CENTER,
-                    file_icon(kind),
-                    crate::fonts::icon(17.0),
-                    pl().dm_txt,
-                );
-                let known = !pbusy && psize.filter(|s| *s > 0).is_some();
-                let yt = is_youtube_video_link(self.add_url.trim());
-                let size_part: String = if pbusy {
-                    "…".to_string()
-                } else {
-                    psize
-                        .filter(|s| *s > 0)
-                        .map(format_bytes)
-                        .unwrap_or_else(|| "—".to_string())
-                };
-                // A YouTube link: the box names the quality too, and a
-                // click on it picks another.
-                let sz_txt: String = if yt {
-                    let q = YT_QUALITIES
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(self.add_quality.trim()))
-                        .map(|(k, l)| match *k {
-                            "" => "Best",
-                            "m4a" => "M4A",
-                            "mp3" => "MP3",
-                            "aac" => "AAC",
-                            _ => l.split(' ').next().unwrap_or(l),
-                        })
-                        .unwrap_or("Best");
-                    // The arrow is drawn as an icon: the font has no "▾"
-                    // and showed a box.
-                    format!("{q} · {size_part}")
-                } else {
-                    size_part
-                };
-                if yt && self.man.clicked(&chip) {
-                    self.add_quality_open = !self.add_quality_open;
-                }
-                if !yt {
-                    self.add_quality_open = false;
-                }
-
-                if self.add_quality_open {
-                    let mut pick: Option<String> = None;
-                    let shown = egui::Area::new(egui::Id::new("add_quality_list"))
-                        .order(egui::Order::Tooltip)
-                        // Compact rows, kept inside the dialog: in its own
-                        // window the list was cut off at the window's edge.
-                        // It opens below the chip when it fits, else as low
-                        // as it fits, and scrolls when even that is short.
-                        .fixed_pos({
-                            let n = YT_QUALITIES.iter().filter(|(k, _)| yt_quality_offered(k, &self.add_yt_sides)).count() as f32;
-                            let list_h = n * 24.0 + 14.0;
-                            let floor = card.max.y - 6.0;
-                            egui::pos2(chip.min.x, (chip.max.y + 4.0).min(floor - list_h).max(card.min.y + 42.0))
-                        })
-                        .show(ui.ctx(), |ui| {
-                            egui::Frame::popup(ui.style()).fill(pl().dm_card).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                                ui.set_min_width(chip.width() - 12.0);
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
-                                ui.spacing_mut().interact_size.y = 24.0;
-                                let room = (card.max.y - 6.0 - ui.min_rect().min.y - 12.0).max(72.0);
-                                egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
-                                for (k, l) in YT_QUALITIES {
-                                    // Only the sizes this video has.
-                                    if !yt_quality_offered(k, &self.add_yt_sides) {
-                                        continue;
-                                    }
-                                    let on = k.eq_ignore_ascii_case(self.add_quality.trim());
-                                    let r = ui.add_sized(egui::vec2(ui.available_width(), 24.0), egui::Button::selectable(on, l));
-                                    if r.clicked() {
-                                        pick = Some(k.to_string());
-                                    }
-                                }
-                                });
-                            });
-                        });
-                    let _ = shown;
-                    if let Some(k) = pick {
-                        self.add_quality_open = false;
-                        if k != self.add_quality {
-                            self.add_quality = k;
-                            // The size follows the quality: measure again.
-                            self.stop_add_prestart(None);
-                            self.probe_done_for.clear();
-                        }
-                    }
-                }
-                let g = p.layout_no_wrap(sz_txt, crate::fonts::reg(11.0), pl().dm_txt);
-                let mut tw = g.size().x;
-                let tx = chip.min.x + 37.0;
-                p.galley(
-                    egui::pos2(tx, chip.center().y - g.size().y * 0.5),
-                    g,
-                    pl().dm_txt,
-                );
-                if yt {
-                    dm_icon(
-                        &p,
-                        egui::Rect::from_center_size(egui::pos2(tx + tw + 10.0, chip.center().y), egui::Vec2::splat(10.0)),
-                        DmIcon::Chevron,
-                        pl().dm_dim,
-                        2.0,
-                    );
-                    tw += 14.0;
-                }
-                if pbusy {
-                    // The size and qualities are being read: a turning ring.
-                    let a = (ui.input(|i| i.time) as f32 * 300.0) % 360.0;
-                    dm_arc(&p, egui::pos2(chip.max.x - 18.0, chip.center().y), 6.0, a, a + 270.0, egui::Stroke::new(1.8_f32, DM_ACC()));
-                    ui.ctx().request_repaint();
-                }
-                if known {
-                    dm_icon(
-                        &p,
-                        egui::Rect::from_min_size(
-                            egui::pos2(tx + tw + 8.0, chip.min.y + 13.0),
-                            egui::Vec2::splat(12.0),
-                        ),
-                        DmIcon::Check,
-                        DM_OK,
-                        2.5,
-                    );
-                }
                 // ---- row 3: filename + refresh + advanced ----
-                let file_box = at(DM_X, DM_ROW3, DM_FILE_W, DM_BOX_H);
-                let refr_btn = egui::Rect::from_min_size(
-                    egui::pos2(file_box.max.x + 8.0, file_box.min.y),
-                    egui::Vec2::splat(38.0),
-                );
-                let gear_btn = egui::Rect::from_min_size(
-                    egui::pos2(refr_btn.max.x + 8.0, refr_btn.min.y),
-                    egui::Vec2::splat(38.0),
-                );
-                dm_field(
-                    ui,
-                    "add_file",
-                    file_box,
-                    file_box.max.x - 13.0,
-                    &mut self.add_file,
-                    "Filename",
-                    false,
-                );
+                let gear_btn = at(DM_X + DM_W_IN - 38.0, DM_ROW3, 38.0, 38.0);
+                let refr_btn = gear_btn.translate(egui::vec2(-46.0, 0.0));
+                // The language of a video's sound, when it has several.
+                let tracks = if video { crate::youtube::sound_tracks(&url) } else { Vec::new() };
+                // The first is the original: nothing to ask for.
+                let on = tracks.iter().position(|t| !self.add_lang.is_empty() && t.0 == self.add_lang).unwrap_or(0);
+                let sounds = sound_rows(&tracks);
+                let mut file_r = refr_btn.min.x - 8.0;
+                let (mut pick_s, mut at_s) = (None, None);
+                if sounds.len() > 1 {
+                    let shown = crate::dm::Chip { icon: IC_SOUND, text: &sounds[on].name, many: true, busy: false, known: false };
+                    let chip = crate::dm::choice_chip(ui, "add_sound", egui::pos2(file_r, refr_btn.min.y), DM_BOX_H, 0.0, &shown, open_s);
+                    (pick_s, at_s) = crate::dm::choice_list(ui, "add_sound", chip, &sounds, ["", ""], on, open_s, bounds);
+                    file_r = chip.min.x - 8.0;
+                }
+                self.add_choice_at = at_q.or(at_s);
+                let mut changed = false;
+                if let Some(i) = pick.filter(|i| *i != now) {
+                    self.add_quality = offered[i].0.clone();
+                    changed = true;
+                }
+                if let Some(i) = pick_s.filter(|i| *i != on) {
+                    self.add_lang = if i == 0 { String::new() } else { tracks[i].0.clone() };
+                    changed = true;
+                }
+                if changed {
+                    // The size follows them: measure again.
+                    self.stop_add_prestart(None);
+                    self.probe_done_for.clear();
+                }
+                let file_box = egui::Rect::from_min_max(egui::pos2(o.x + DM_X, refr_btn.min.y), egui::pos2(file_r, refr_btn.max.y));
+                // The video's picture before its name, or what kind of file it is.
+                let sound = choices.get(now).is_some_and(|c| c.col == 1);
+                let tile = name_tile(file_box, video);
+                // The turning circle at the right keeps its own place.
+                let naming = pbusy && (self.add_file.trim().is_empty() || self.add_file == self.add_file_auto);
+                let name_r = file_box.max.x - if naming { 36.0 } else { 13.0 };
+                crate::dm::dm_field_after(ui, "add_file", file_box, tile.max.x - file_box.min.x + 9.0, name_r, &mut self.add_file, "Filename", false);
+                let picture = if video { self.picture_of(&url) } else { None };
+                if !picture.is_some_and(|u| self.paint_picture(ui.ctx(), &p, u, url.clone(), tile)) {
+                    name_icon(&p, tile, if sound { "Music" } else if video { "Video" } else { category_of(self.add_file.trim()) });
+                }
                 self.hits.push((HitKind::Field("add_file"), file_box));
-                if pbusy && (self.add_file.trim().is_empty() || self.add_file == self.add_file_auto) {
+                if naming {
                     // The real name is on its way (a video's title).
                     let a = (ui.input(|i| i.time) as f32 * 300.0) % 360.0;
                     dm_arc(&p, egui::pos2(file_box.max.x - 22.0, file_box.center().y), 6.0, a, a + 270.0, egui::Stroke::new(1.8_f32, DM_ACC()));
@@ -374,6 +289,10 @@ impl CraftApp {
                     dm_field(ui, "add_pto", r_pt, r_pt.max.x - 13.0, &mut self.add_part_to, "to (2:10)", false);
                     self.hits.push((HitKind::Field("add_pto"), r_pt));
                     cy += DM_BOX_H + 8.0;
+                    let r_px = egui::Rect::from_min_size(egui::pos2(cx, cy), egui::vec2(cw, DM_BOX_H));
+                    dm_field(ui, "add_proxy", r_px, r_px.max.x - 13.0, &mut self.add_proxy, "Proxy for this download (host:port, socks5://…, or direct for none)", false);
+                    self.hits.push((HitKind::Field("add_proxy"), r_px));
+                    cy += DM_BOX_H + 8.0;
                     let ow = egui::Rect::from_min_size(egui::pos2(cx, cy), egui::vec2(cw, 22.0));
                     let cbx = egui::Rect::from_min_size(
                         egui::pos2(ow.min.x, ow.center().y - 8.0),
@@ -407,32 +326,28 @@ impl CraftApp {
                     self.hits.push((HitKind::Check(CheckId::AddOverwrite), ow));
                 }
                 // ---- actions (manual hit table, as before) ----
-                let act_y = DM_ACT + adv_h;
+                let act_y = DM_ACT + extra_h;
                 let add_btn = at(DM_X, act_y, 100.0, 36.0);
-                dm_btn_flat(&p, &self.man, add_btn, "Add");
+                dm_btn_icon(&p, &self.man, add_btn, IC_ADD, "Add");
                 self.hits.push((HitKind::Btn(ButtonId::AddAdd), add_btn));
+                // Send to a paired phone or computer instead of downloading
+                // here; Download after it.
+                let devices = crate::sendto::computers();
+                let sends = !devices.is_empty() && !self.add_url.trim().is_empty();
                 let dl_btn = egui::Rect::from_min_size(
-                    egui::pos2(add_btn.max.x + 8.0, add_btn.min.y),
+                    egui::pos2(add_btn.max.x + if sends { 146.0 } else { 8.0 }, add_btn.min.y),
                     egui::vec2(140.0, 36.0),
                 );
                 dm_gradient(&p, dl_btn, DM_RAD, DM_ACC(), DM_ACC2());
                 if self.man.hover(&dl_btn) {
                     p.rect_filled(dl_btn, DM_RAD, egui::Color32::from_white_alpha(22));
                 }
-                p.stext(
-                    dl_btn.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "Download",
-                    crate::fonts::semi(13.0),
-                    egui::Color32::WHITE,
-                );
+                crate::dm::icon_label(&p, dl_btn, IC_DOWNLOAD, "Download", crate::fonts::semi(13.0), egui::Color32::WHITE);
                 self.hits.push((HitKind::Btn(ButtonId::AddDownload), dl_btn));
-                // Send to a paired phone or computer instead of downloading here.
-                let devices = crate::sendto::computers();
-                if !devices.is_empty() && !self.add_url.trim().is_empty() {
-                    let send_btn = egui::Rect::from_min_size(egui::pos2(dl_btn.max.x + 8.0, add_btn.min.y), egui::vec2(130.0, 36.0));
+                if sends {
+                    let send_btn = egui::Rect::from_min_size(egui::pos2(add_btn.max.x + 8.0, add_btn.min.y), egui::vec2(130.0, 36.0));
                     let label = if devices.len() == 1 { "Send to phone" } else { "Send to\u{2026}" };
-                    dm_btn_flat(&p, &self.man, send_btn, label);
+                    dm_btn_icon(&p, &self.man, send_btn, IC_PHONE, label);
                     let resp = ui.interact(send_btn, egui::Id::new("add_send_to"), egui::Sense::click())
                         .on_hover_text(if devices.len() == 1 { format!("Download it on {} instead", devices[0].name) } else { "Download it on a paired device instead".into() });
                     let mut chosen: Option<crate::sendto::Computer> = None;
@@ -451,7 +366,7 @@ impl CraftApp {
                     }
                     if let Some(to) = chosen {
                         let name = to.name.clone();
-                        crate::sendto::send_link_in_background(self.add_url.trim().to_string(), self.add_file.trim().to_string(), self.add_quality.clone(), to);
+                        crate::sendto::send_link_in_background(self.add_url.trim().to_string(), self.add_file.trim().to_string(), self.add_quality_full(), to);
                         self.push_log(format!("Sent to {name}: {}", self.add_url.trim()));
                         self.show_add = false;
                     }
@@ -460,7 +375,7 @@ impl CraftApp {
                     egui::pos2(o.x + DM_W - 17.0 - 100.0, add_btn.min.y),
                     egui::vec2(100.0, 36.0),
                 );
-                dm_btn_flat(&p, &self.man, cancel_btn, "Cancel");
+                dm_btn_icon(&p, &self.man, cancel_btn, IC_CLOSE, "Cancel");
                 self.hits.push((HitKind::Btn(ButtonId::AddCancel), cancel_btn));
         };
         if in_window {
@@ -483,6 +398,7 @@ impl CraftApp {
                 .frame(egui::Frame::new())
                 .show(ctx, |ui| body(ui));
         }
+        self.list_dialog(ctx);
         // The egui X button can't be relied on: keep the flag unless
         // our own Cancel/Add/Download closed it.
         self.show_add = open && self.show_add;
@@ -648,6 +564,7 @@ impl CraftApp {
         self.add_page.clear();
         self.add_thumb.clear();
         self.add_user.clear();
+        self.add_proxy.clear();
         self.add_pass.clear();
     }
 
@@ -695,6 +612,18 @@ impl CraftApp {
             self.push_log("Add download: invalid URL (need http/https).");
             return;
         }
+        // A video started before its title was read: a video's name at least
+        // (its folder goes by that); the download names it after the title.
+        let link_name = filename_from_url(self.add_url.trim());
+        if has_qualities(self.add_url.trim()) && (self.add_file.trim().is_empty() || self.add_file == link_name || crate::model::is_fallback_filename(&self.add_file)) {
+            let ext = match crate::engine::split_extras(&self.add_quality).0.to_ascii_lowercase().as_str() {
+                "mp3" | "audio" => "mp3",
+                "m4a" | "audio-m4a" => "m4a",
+                "aac" | "audio-aac" => "aac",
+                _ => "mp4",
+            };
+            self.add_file = format!("{}.{ext}", link_name.trim_end_matches(".bin"));
+        }
         // A Hugging Face model's page: its files open in the model window
         // (one version picked, checked by SHA-256) instead of the page.
         if crate::hf::is_model_page(self.add_url.trim()) {
@@ -736,18 +665,15 @@ impl CraftApp {
             self.push_log("Listing the folder… a window opens to pick the files.");
             return;
         }
+        // One video of a playlist: which of the two was meant?
+        if !cfg!(target_os = "android") && crate::engine::video_in_list(self.add_url.trim()).is_some() {
+            self.show_add = true;
+            self.list_ask = Some(download);
+            return;
+        }
         // A YouTube playlist or channel: list its videos to pick from.
         if crate::engine::is_youtube_list(self.add_url.trim()) {
-            let url = self.add_url.trim().to_string();
-            let opts = EngineOpts { proxy_url: self.proxy_url.clone(), user_agent: self.user_agent.clone(), ..Default::default() };
-            let (tx, rx) = std::sync::mpsc::channel();
-            let u = url.clone();
-            self.rt.spawn(async move {
-                let _ = tx.send(crate::engine::playlist_entries(&u, &opts).await.map_err(|e| format!("{e:#}")));
-            });
-            self.playlist_rx = Some((url, rx));
-            self.show_add = false;
-            self.push_log("Listing the playlist with yt-dlp… a window opens to pick the videos.");
+            self.list_playlist(self.add_url.trim().to_string());
             return;
         }
         let csum = crate::model::normalize_sha256(&self.add_checksum);
@@ -766,8 +692,8 @@ impl CraftApp {
             }
         };
         let quality_full = match part {
-            Some((a, b)) => format!("{}@part={a:.3}-{b:.3}", self.add_quality.trim()),
-            None => self.add_quality.trim().to_string(),
+            Some((a, b)) => format!("{}@part={a:.3}-{b:.3}", self.add_quality_full()),
+            None => self.add_quality_full(),
         };
         // Same URL already tracked: a live row (queued/downloading/paused, or
         // finished with its file present) blocks a duplicate, but a DEAD row —
@@ -786,7 +712,7 @@ impl CraftApp {
         if let Some(pos) = existing {
             let dead = match &self.downloads[pos].status {
                 Status::Failed(_) => true,
-                Status::Completed => !self.downloads[pos].dest_path().exists(),
+                Status::Completed => !crate::model::is_there(&self.downloads[pos].dest_path()),
                 _ => false,
             };
             if !dead {
@@ -855,6 +781,9 @@ impl CraftApp {
         item.referer = self.add_referer.clone();
         item.page_url = std::mem::take(&mut self.add_page);
         item.thumb = std::mem::take(&mut self.add_thumb);
+        if item.thumb.is_empty() && !is_youtube_video_link(&item.url) {
+            item.thumb = self.picture_of(&item.url).unwrap_or_default();
+        }
         item.cookie = self.add_cookie.clone();
         // Captured headers belong to that one capture: never reuse them for
         // a later manual add.
@@ -863,6 +792,7 @@ impl CraftApp {
         item.mirrors = std::mem::take(&mut self.add_mirrors);
         item.username = self.add_user.clone();
         item.password = self.add_pass.clone();
+        item.proxy = self.add_proxy.trim().to_string();
         item.checksum_sha256 = csum;
         item.overwrite_existing = self.add_overwrite;
         item.quality_pref = quality_full.clone();
@@ -949,6 +879,7 @@ impl CraftApp {
                 self.add_part_from.clear();
                 self.add_part_to.clear();
         self.add_quality.clear();
+        self.add_lang.clear();
         self.clear_add_credentials();
         if finished_early {
             self.push_log(format!("#{id} finished while the dialog was open."));
@@ -968,6 +899,7 @@ impl CraftApp {
         }
         let plain = self.add_quality.trim().is_empty()
             && self.add_mirrors.is_empty()
+            && !crate::engine::is_post_link(&url)
             && !crate::engine::is_stream_manifest(&url, None, "")
             && !crate::engine::is_youtube_page(&url)
             && self.add_browser.as_ref().map_or(true, |b| !b.is_post());
@@ -991,7 +923,7 @@ impl CraftApp {
                 self.user_agent.clone()
             },
             timeout_secs: self.timeout_secs,
-            proxy_url: self.proxy_url.clone(),
+            proxy_url: if self.add_proxy.trim().is_empty() { self.proxy_url.clone() } else { self.add_proxy.trim().to_string() },
             referer: self.add_referer.clone(),
             cookie: self.add_cookie.clone(),
             username: self.add_user.clone(),

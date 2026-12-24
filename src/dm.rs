@@ -118,16 +118,27 @@ pub fn dm_field(
     hint: &str,
     password: bool,
 ) -> egui::Rect {
+    dm_field_after(ui, key, rect, 13.0, text_r, buf, hint, password)
+}
+
+/// [`dm_field`] whose text starts `lead` from the box's left, for an icon there.
+#[allow(clippy::too_many_arguments)]
+pub fn dm_field_after(ui: &mut egui::Ui, key: &str, rect: egui::Rect, lead: f32, text_r: f32, buf: &mut String, hint: &str, password: bool) -> egui::Rect {
     let hint = crate::i18n::t(hint);
     dm_box(ui.painter(), rect);
     let inner = egui::Rect::from_min_max(
-        egui::pos2(rect.min.x + 13.0, rect.min.y + 1.0),
+        egui::pos2(rect.min.x + lead, rect.min.y + 1.0),
         egui::pos2(text_r.max(rect.min.x + 40.0), rect.max.y - 1.0),
     );
     let line = egui::Rect::from_center_size(inner.center(), egui::vec2(inner.width(), 18.0));
     let font = crate::fonts::reg(11.0);
     // A password never needs shaping, and masking a shaped run is not a thing.
     let shape = !password && crate::shaped::needs_shaping(buf);
+    // Too long for the box: "start…end" until it is clicked, the whole text
+    // under the mouse.
+    let short = (!password && !buf.is_empty() && !ui.memory(|m| m.has_focus(egui::Id::new(key))))
+        .then(|| elide_mid(ui.painter(), buf, font.clone(), line.width()))
+        .filter(|s| s != buf);
     let te = egui::TextEdit::singleline(buf)
         .id(egui::Id::new(key))
         .hint_text(hint)
@@ -136,18 +147,23 @@ pub fn dm_field(
         .margin(egui::Margin::ZERO)
         .font(font.clone())
         .desired_width(line.width());
-    ui.scope(|ui| {
+    let resp = ui.scope(|ui| {
         let v = ui.visuals_mut();
-        v.override_text_color = Some(if shape {
+        v.override_text_color = Some(if shape || short.is_some() {
             egui::Color32::TRANSPARENT
         } else {
             pl().dm_txt
         });
         v.weak_text_color = Some(pl().dm_dim);
         v.selection.bg_fill = egui::Color32::from_rgba_premultiplied(59, 130, 246, 90);
-        ui.put(line, te);
+        ui.put(line, te)
     });
-    if shape {
+    if short.is_some() {
+        resp.inner.on_hover_text(buf.as_str());
+    }
+    if let Some(short) = short {
+        ui.painter().with_clip_rect(line.intersect(ui.clip_rect())).stext(line.left_center(), egui::Align2::LEFT_CENTER, short, font, pl().dm_txt);
+    } else if shape {
         crate::shaped::draw(
             &ui.painter().with_clip_rect(line.intersect(ui.clip_rect())),
             line.min,
@@ -158,6 +174,11 @@ pub fn dm_field(
         );
     }
     rect
+}
+
+/// The quiet icon at the left of a field ([`dm_field_after`] with 35).
+pub fn field_icon(p: &egui::Painter, rect: egui::Rect, icon: &str) {
+    p.text(egui::pos2(rect.min.x + 20.0, rect.center().y), egui::Align2::CENTER_CENTER, icon, crate::fonts::icon(16.0), pl().dm_dim);
 }
 
 /// Concept mark: outlined accent circle with a blue download arrow (18px).
@@ -201,6 +222,155 @@ pub enum DmIcon {
     ChevronUp,
     /// Sheet with a folded corner (open the finished file).
     Doc,
+}
+
+/// Icons of the Add windows (Material).
+pub const IC_LINK: &str = "\u{e157}";
+pub const IC_VIDEO: &str = "\u{e02c}";
+pub const IC_HD: &str = "\u{e052}";
+pub const IC_MUSIC: &str = "\u{e405}";
+pub const IC_SOUND: &str = "\u{e050}";
+pub const IC_LANG: &str = "\u{e8e2}";
+pub const IC_ADD: &str = "\u{e145}";
+pub const IC_DOWNLOAD: &str = "\u{e2c4}";
+pub const IC_PHONE: &str = "\u{f05c}";
+pub const IC_CLOSE: &str = "\u{e5cd}";
+
+/// An icon and a label, centred together in a button (the label alone when
+/// both do not fit).
+pub fn icon_label(p: &egui::Painter, r: egui::Rect, icon: &str, label: &str, font: egui::FontId, color: egui::Color32) {
+    let label = crate::i18n::t(label);
+    let w = crate::shaped::width(p, label, &font);
+    let both = 16.0 + 6.0 + w;
+    if both > r.width() - 12.0 {
+        p.stext(r.center(), egui::Align2::CENTER_CENTER, label, font, color);
+        return;
+    }
+    let x = r.center().x - both / 2.0;
+    p.text(egui::pos2(x + 8.0, r.center().y), egui::Align2::CENTER_CENTER, icon, crate::fonts::icon(16.0), color);
+    p.stext(egui::pos2(x + 22.0, r.center().y), egui::Align2::LEFT_CENTER, label, font, color);
+}
+
+/// What a [`choice_chip`] shows.
+pub struct Chip<'a> {
+    pub icon: &'a str,
+    pub text: &'a str,
+    /// It has a list to open.
+    pub many: bool,
+    /// Still being read: a turning ring. Read: a tick.
+    pub busy: bool,
+    pub known: bool,
+}
+
+/// A box as wide as its text, its right top corner at `corner`: nothing in it
+/// is ever cut. A click opens or closes its list.
+pub fn choice_chip(ui: &mut egui::Ui, id: &str, corner: egui::Pos2, h: f32, least: f32, chip: &Chip, open: &mut bool) -> egui::Rect {
+    let p = ui.painter().clone();
+    let pl = crate::app::pl();
+    let g = p.layout_no_wrap(chip.text.to_string(), crate::fonts::semi(11.0), pl.dm_txt);
+    let mark = if chip.busy || chip.known { 20.0 } else { 0.0 };
+    let arrow = if chip.many { 20.0 } else { 0.0 };
+    let w = (36.0 + g.size().x + mark + arrow + 12.0).max(least);
+    let r = egui::Rect::from_min_size(egui::pos2(corner.x - w, corner.y), egui::vec2(w, h));
+    let resp = ui.interact(r, egui::Id::new((id, "box")), egui::Sense::click());
+    dm_box(&p, r);
+    if chip.many {
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, chip.text));
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.hovered() || *open {
+            p.rect_stroke(r, DM_RAD, egui::Stroke::new(1.0_f32, DM_ACC()), egui::StrokeKind::Inside);
+        }
+        if resp.clicked() {
+            *open = !*open;
+        }
+    } else {
+        *open = false;
+    }
+    p.text(egui::pos2(r.min.x + 20.0, r.center().y), egui::Align2::CENTER_CENTER, chip.icon, crate::fonts::icon(16.0), DM_ACC());
+    let x = r.min.x + 36.0;
+    let after = x + g.size().x + 14.0;
+    p.galley(egui::pos2(x, r.center().y - g.size().y / 2.0), g, pl.dm_txt);
+    if chip.busy {
+        let a = (ui.input(|i| i.time) as f32 * 300.0) % 360.0;
+        dm_arc(&p, egui::pos2(after, r.center().y), 6.0, a, a + 270.0, egui::Stroke::new(1.8_f32, DM_ACC()));
+        ui.ctx().request_repaint();
+    } else if chip.known {
+        dm_icon(&p, egui::Rect::from_center_size(egui::pos2(after, r.center().y), egui::Vec2::splat(12.0)), DmIcon::Check, DM_OK, 2.5);
+    }
+    if chip.many {
+        dm_icon(&p, egui::Rect::from_center_size(egui::pos2(r.max.x - 17.0, r.center().y), egui::Vec2::splat(10.0)), DmIcon::Chevron, pl.dm_dim, 2.0);
+    }
+    r
+}
+
+/// One line of a [`choice_list`].
+pub struct Choice {
+    pub icon: &'static str,
+    pub name: String,
+    /// Small text on the right (a size, "Dub").
+    pub small: String,
+    /// The column it stands in (the qualities, the sound alone).
+    pub col: usize,
+}
+
+/// The open list of a [`choice_chip`] at `chip`, its right edge under the
+/// chip's, in one column or two; it stays inside `bounds`. Returns the row
+/// clicked, and where the list is.
+pub fn choice_list(ui: &mut egui::Ui, id: &str, chip: egui::Rect, rows: &[Choice], heads: [&str; 2], now: usize, open: &mut bool, bounds: egui::Rect) -> (Option<usize>, Option<egui::Rect>) {
+    const ROW: f32 = 23.0;
+    const COL: f32 = 178.0;
+    if !*open {
+        return (None, None);
+    }
+    let pl = crate::app::pl();
+    let cols = if rows.iter().any(|r| r.col == 1) { 2 } else { 1 };
+    let head = if heads[0].is_empty() { 0.0 } else { 20.0 };
+    let most = (0..cols).map(|c| rows.iter().filter(|r| r.col == c).count()).max().unwrap_or(0);
+    let h = (most as f32 * ROW + head + 10.0).min(bounds.height());
+    let w = cols as f32 * COL + 10.0;
+    // Below the chip when it fits, else as low as it fits.
+    let top = (chip.max.y + 4.0).min(bounds.max.y - h).max(bounds.min.y);
+    let left = (chip.max.x - w).min(bounds.max.x - w).max(bounds.min.x);
+    let list = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(w, h));
+    let mut picked = None;
+    egui::Area::new(egui::Id::new((id, "list"))).order(egui::Order::Tooltip).fixed_pos(list.min).show(ui.ctx(), |ui| {
+        let (all, _) = ui.allocate_exact_size(list.size(), egui::Sense::click());
+        ui.painter().rect(all, DM_RAD, pl.dm_card, egui::Stroke::new(1.0_f32, pl.dm_box_bd), egui::StrokeKind::Inside);
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(all.shrink(5.0)));
+        egui::ScrollArea::vertical().id_salt((id, "scroll")).auto_shrink([false, false]).show(&mut inner, |ui| {
+            let (body, _) = ui.allocate_exact_size(egui::vec2(cols as f32 * COL, most as f32 * ROW + head), egui::Sense::hover());
+            for c in 0..cols {
+                let x = body.min.x + c as f32 * COL;
+                if head > 0.0 {
+                    ui.painter().stext(egui::pos2(x + 8.0, body.min.y + 10.0), egui::Align2::LEFT_CENTER, crate::i18n::t(heads[c]), crate::fonts::reg(10.5), pl.dm_dim);
+                }
+                for (k, (i, row)) in rows.iter().enumerate().filter(|(_, r)| r.col == c).enumerate() {
+                    let r = egui::Rect::from_min_size(egui::pos2(x, body.min.y + head + k as f32 * ROW), egui::vec2(COL, ROW));
+                    let rr = ui.interact(r, egui::Id::new((id, "row", i)), egui::Sense::click());
+                    rr.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, i == now, &row.name));
+                    if rr.hovered() {
+                        ui.painter().rect_filled(r, 5.0, pl.dm_hover);
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let ink = if i == now { DM_ACC() } else { pl.dm_txt };
+                    ui.painter().text(egui::pos2(r.min.x + 15.0, r.center().y), egui::Align2::CENTER_CENTER, row.icon, crate::fonts::icon(14.0), if i == now { ink } else { pl.dm_dim });
+                    ui.painter().stext(egui::pos2(r.min.x + 29.0, r.center().y), egui::Align2::LEFT_CENTER, &row.name, crate::fonts::reg(11.0), ink);
+                    ui.painter().stext(egui::pos2(r.max.x - 8.0, r.center().y), egui::Align2::RIGHT_CENTER, &row.small, crate::fonts::reg(10.5), pl.dm_dim);
+                    if rr.clicked() {
+                        picked = Some(i);
+                    }
+                }
+            }
+        });
+    });
+    // A press anywhere else closes it.
+    let away = ui.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten()).is_some_and(|q| !list.contains(q) && !chip.contains(q));
+    if picked.is_some() || away {
+        *open = false;
+    }
+    (picked, Some(list))
 }
 
 /// Polyline arc, degrees, screen space (0 = right, 90 = down).
@@ -502,6 +672,11 @@ pub fn btn_flat(p: &egui::Painter, r: egui::Rect, hov: bool, label: &str) {
 }
 
 /// Same outline button with an explicit label colour (destructive actions).
+pub fn btn_icon(p: &egui::Painter, r: egui::Rect, hov: bool, icon: &str, label: &str) {
+    btn_flat(p, r, hov, "");
+    icon_label(p, r, icon, label, crate::fonts::semi(13.0), if hov { pl().dm_txt } else { pl().dm_dim });
+}
+
 pub fn btn_flat_c(
     p: &egui::Painter,
     r: egui::Rect,
@@ -693,17 +868,22 @@ pub fn elide_mid(
         return s.to_string();
     }
     let parts: Vec<&str> = s.graphemes(true).collect();
-    let mut keep = parts.len().saturating_sub(1);
-    while keep > 3 {
+    // The most that fits, by halves: a link can have thousands of letters.
+    let (mut fits, mut too_many) = (3, parts.len());
+    let mut best = "…".to_string();
+    while fits + 1 < too_many {
+        let keep = (fits + too_many) / 2;
         let head = keep.div_ceil(2);
         let tail = keep - head;
         let cut: String = parts[..head].concat() + "…" + &parts[parts.len() - tail..].concat();
         if width(&cut) <= max_w {
-            return cut;
+            fits = keep;
+            best = cut;
+        } else {
+            too_many = keep;
         }
-        keep -= 1;
     }
-    "…".to_string()
+    best
 }
 
 /// A window button in a title bar the app draws itself.

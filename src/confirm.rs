@@ -306,6 +306,14 @@ struct ConfirmApp {
     /// The row the main app is downloading in the background for this
     /// dialog (see `prefetch_in_app`): Download shows it, Cancel drops it.
     prefetch_id: Option<u64>,
+    /// The quality that background download was started with.
+    prefetch_quality: String,
+    /// The Quality and Audio lists are open.
+    sound_open: [bool; 2],
+    /// The video's picture: (its address, being fetched, ready).
+    picture: Option<(String, std::sync::mpsc::Receiver<Option<egui::ColorImage>>, Option<egui::TextureHandle>)>,
+    /// A YouTube video's sound languages are being read.
+    sounds_reading: std::sync::Arc<std::sync::atomic::AtomicBool>,
     url: String,
     filename: String,
     category: String,
@@ -379,6 +387,77 @@ struct ConfirmApp {
     adding_cat: bool,
     new_cat: String,
     custom_cats: Vec<String>,
+}
+
+/// A quality with these choices on it, before any "@part=".
+fn put_extras(base: &str, x: &engine::VideoExtras) -> String {
+    let at = base.find("@part=").unwrap_or(base.len());
+    format!("{}{}{}", base[..at].trim_end(), x.tokens(), &base[at..]).trim().to_string()
+}
+
+/// The name of a quality in the Quality list: "1080p60 +mkv@part=1-9" is
+/// "1080p", the browser's "audio-m4a" is "m4a".
+fn quality_key(pref: &str) -> String {
+    let q = engine::split_part(&engine::split_extras(pref.trim()).0).0.trim().to_ascii_lowercase();
+    match q.as_str() {
+        "audio" | "audio-mp3" => "mp3".into(),
+        "audio-m4a" => "m4a".into(),
+        "audio-aac" => "aac".into(),
+        "best" => String::new(),
+        _ => match q.split_once('p') {
+            Some((n, rest)) if n.parse::<u64>().is_ok() && rest.chars().all(|c| c.is_ascii_digit()) => format!("{n}p"),
+            _ => q,
+        },
+    }
+}
+
+/// `pref` with another quality; its other choices and its part stay.
+fn with_key(pref: &str, key: &str) -> String {
+    let x = engine::split_extras(pref.trim()).1;
+    let part = pref.find("@part=").map(|i| &pref[i..]).unwrap_or("");
+    put_extras(&format!("{key}{part}"), &x)
+}
+
+/// The file's name for another quality: "Clip [1080p].mp4" is
+/// "Clip [720p].mp4", or "Clip.mp3" when only the sound is taken.
+fn name_for_quality(name: &str, key: &str) -> String {
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if (2..=4).contains(&e.len()) && e.chars().all(|c| c.is_ascii_alphanumeric()) => (s, e),
+        _ => (name, ""),
+    };
+    let sound = matches!(key, "mp3" | "m4a" | "aac");
+    let was_sound = matches!(ext.to_ascii_lowercase().as_str(), "mp3" | "m4a" | "aac");
+    let ext = if sound { key } else if was_sound || ext.is_empty() { "mp4" } else { ext };
+    let tag = stem.strip_suffix(']').and_then(|s| s.rsplit_once(" [")).filter(|(_, q)| q.starts_with(|c: char| c.is_ascii_digit()) && q.contains('p'));
+    match tag {
+        Some((s, _)) if sound || key.is_empty() => format!("{s}.{ext}"),
+        Some((s, _)) => format!("{s} [{key}].{ext}"),
+        None => format!("{stem}.{ext}"),
+    }
+}
+
+#[cfg(test)]
+mod choice_tests {
+    use super::*;
+
+    #[test]
+    fn another_quality_keeps_the_rest() {
+        assert_eq!(quality_key("1080p60 +mkv +lang=es@part=1-9"), "1080p");
+        assert_eq!(quality_key("audio-m4a"), "m4a");
+        assert_eq!(quality_key(""), "");
+        let q = with_key("1080p +lang=es@part=1-9", "720p");
+        assert!(q.starts_with("720p") && q.contains("+lang=es") && q.ends_with("@part=1-9"), "{q}");
+        assert_eq!(with_key("1080p", ""), "");
+        assert_eq!(name_for_quality("Clip [1080p].mp4", "720p"), "Clip [720p].mp4");
+        assert_eq!(name_for_quality("Clip [1080p60].mp4", "mp3"), "Clip.mp3");
+        assert_eq!(name_for_quality("Clip.m4a", "1080p"), "Clip.mp4");
+        assert_eq!(name_for_quality("Mr. Bean [HD].mp4", ""), "Mr. Bean [HD].mp4");
+    }
+}
+
+/// The languages this link's sound comes in (see `youtube::sound_tracks`).
+fn engine_sounds(url: &str) -> Vec<(String, String)> {
+    crate::youtube::sound_tracks(url.trim())
 }
 
 const CATEGORIES: &[&str] = &[
@@ -510,7 +589,7 @@ fn options_menu(
 fn path_bar(ui: &mut egui::Ui, rect: egui::Rect, text_r: f32, base: &mut String, edit: &mut u8) {
     let id = egui::Id::new("popup_dir");
     if *edit > 0 || base.trim().is_empty() {
-        dm_field(ui, "popup_dir", rect, text_r, base, "Save folder", false);
+        crate::dm::dm_field_after(ui, "popup_dir", rect, 38.0, text_r, base, "Save folder", false);
         if *edit > 0 {
             if *edit <= 2 {
                 ui.memory_mut(|m| m.request_focus(id));
@@ -529,7 +608,7 @@ fn path_bar(ui: &mut egui::Ui, rect: egui::Rect, text_r: f32, base: &mut String,
     }
     let p = ui.painter().clone();
     dm_box(&p, rect);
-    let inner = egui::Rect::from_min_max(egui::pos2(rect.min.x + 6.0, rect.min.y), egui::pos2(text_r, rect.max.y));
+    let inner = egui::Rect::from_min_max(egui::pos2(rect.min.x + 34.0, rect.min.y), egui::pos2(text_r, rect.max.y));
     let free = ui.interact(inner, egui::Id::new("popup-dir-free"), egui::Sense::click());
     if free.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
@@ -872,6 +951,15 @@ impl ConfirmApp {
         let p = ui.painter().clone();
         p.stext(egui::pos2(cx, lrow + 14.0), egui::Align2::LEFT_CENTER, "Sound language", reg(11.0), pl().dm_dim);
         let field = egui::Rect::from_min_size(egui::pos2(cx + 110.0, lrow), egui::vec2(120.0, 28.0));
+        let tracks = engine_sounds(&self.url);
+        if self.has_choices() && !tracks.is_empty() {
+            // Picked in the window's own Audio box.
+            p.stext(egui::pos2(field.min.x, lrow + 14.0), egui::Align2::LEFT_CENTER, "Pick it beside the file name", reg(11.0), pl().dm_dim);
+            if x != before {
+                self.quality_pref = put_extras(&base, &x);
+            }
+            return;
+        }
         let mut lang = x.lang.clone();
         dm_field(ui, "popup_lang", field, field.max.x - 10.0, &mut lang, "default", false);
         x.lang = lang.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(12).collect();
@@ -883,12 +971,113 @@ impl ConfirmApp {
             pl().dm_dim,
         );
         if x != before {
-            let (head, tail) = match base.find("@part=") {
-                Some(i) => (base[..i].to_string(), base[i..].to_string()),
-                None => (base.clone(), String::new()),
-            };
-            self.quality_pref = format!("{}{}{}", head.trim_end(), x.tokens(), tail).trim().to_string();
+            self.quality_pref = put_extras(&base, &x);
         }
+    }
+
+    /// The row with a video's quality and sound: a YouTube video the app
+    /// fetches itself.
+    fn has_choices(&self) -> bool {
+        !self.pair_url.starts_with("http") && engine::youtube_id(&self.url).is_some() && engine::is_youtube_page(&self.url)
+    }
+
+    /// Another quality or sound was picked: what was started and measured
+    /// for the old one is dropped.
+    fn choose(&mut self, quality: String) {
+        self.quality_pref = quality;
+        self.discard_prefetch();
+        self.pre_tried = false;
+        self.start_probe();
+    }
+
+    /// The quality and size, one box, in the row of the folder; where it is.
+    fn quality_chip(&mut self, ui: &mut egui::Ui, corner: egui::Pos2, h: f32, bounds: egui::Rect) -> egui::Rect {
+        let url = self.url.trim().to_string();
+        let choices = self.has_choices();
+        let known = !self.probing && self.probe_size.filter(|s| *s > 0).is_some();
+        let size = self.probe_size.filter(|s| *s > 0).map(format_bytes);
+        let long = (self.duration_secs > 0).then(|| format_dur(self.duration_secs));
+        let offered = if choices { crate::app::qualities_of(&url, &crate::youtube::known_sides(&url)) } else { Vec::new() };
+        let rows = crate::app::quality_rows(&url, &offered);
+        let key = quality_key(&self.quality_pref);
+        let now = offered.iter().position(|(k, _)| *k == key).unwrap_or(usize::MAX);
+        let text = if choices {
+            // One the browser asked for that is not in the list keeps its name.
+            let name = rows.get(now).map(|r| r.name.clone()).unwrap_or_else(|| engine::quality_label(&key));
+            format!("{name} \u{b7} {}", if self.probing { "\u{2026}".into() } else { size.unwrap_or_else(|| "\u{2014}".into()) })
+        } else if self.probing {
+            "\u{2026}".to_string()
+        } else {
+            match (long, size) {
+                (Some(l), Some(s)) => format!("{l} \u{2022} {s}"),
+                (None, Some(s)) => s,
+                // Streams (HLS/DASH) have no size until assembled; the
+                // duration is the useful fact, as IDM shows it.
+                (Some(l), None) => match self.est_size {
+                    Some(e) => format!("{l} \u{2022} ~{}", format_bytes(e)),
+                    None => l,
+                },
+                (None, None) => "\u{2014}".to_string(),
+            }
+        };
+        let icon = if let Some(r) = rows.get(now) { r.icon } else if self.video_like() { IC_VIDEO } else { crate::app::file_icon(crate::model::category_of(self.filename.trim())) };
+        let shown = crate::dm::Chip { icon, text: &text, many: rows.len() > 1, busy: self.probing, known };
+        let open = &mut self.sound_open[0];
+        let chip = crate::dm::choice_chip(ui, "popup_quality", corner, h, DM_SIZE_W, &shown, open);
+        let (pick, _) = crate::dm::choice_list(ui, "popup_quality", chip, &rows, ["Video", "Sound only"], now, open, bounds);
+        if let Some(i) = pick.filter(|i| *i != now) {
+            let key = &offered[i].0;
+            self.filename = name_for_quality(&self.filename, key);
+            self.choose(with_key(&self.quality_pref, key));
+        }
+        chip
+    }
+
+    /// Paints the picture of a YouTube video in `tile`; false until it is
+    /// here (it is fetched once).
+    fn paint_picture(&mut self, ctx: &egui::Context, p: &egui::Painter, tile: egui::Rect) -> bool {
+        let page = if engine::youtube_id(&self.url).is_some() { &self.url } else { &self.page_url };
+        let Some(id) = engine::youtube_id(page) else { return false };
+        let url = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
+        if self.picture.as_ref().is_none_or(|x| x.0 != url) {
+            let Some(rt) = self.rt.clone() else { return false };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (ask, page, ctx) = (url.clone(), page.clone(), ctx.clone());
+            rt.spawn(async move {
+                let _ = tx.send(crate::app::phone::fetch_thumb(ask, page).await);
+                ctx.request_repaint();
+            });
+            self.picture = Some((url, rx, None));
+        }
+        let Some((_, rx, tex)) = self.picture.as_mut() else { return false };
+        if let Ok(Some(img)) = rx.try_recv() {
+            *tex = Some(ctx.load_texture("popup_picture", img, egui::TextureOptions::LINEAR));
+        }
+        if let Some(t) = tex {
+            crate::app::phone::cover(p, t, tile);
+        }
+        tex.is_some()
+    }
+
+    /// The language of the sound, in the row of the file name, when the video
+    /// has several; where the name's box ends.
+    fn sound_chip(&mut self, ui: &mut egui::Ui, corner: egui::Pos2, h: f32, bounds: egui::Rect) -> f32 {
+        let tracks = if self.has_choices() { engine_sounds(&self.url) } else { Vec::new() };
+        let rows = crate::app::sound_rows(&tracks);
+        if rows.len() < 2 {
+            return corner.x;
+        }
+        let lang = engine::split_extras(self.quality_pref.trim()).1.lang;
+        let on = tracks.iter().position(|t| !lang.is_empty() && t.0.eq_ignore_ascii_case(&lang)).unwrap_or(0);
+        let shown = crate::dm::Chip { icon: IC_SOUND, text: &rows[on].name, many: true, busy: false, known: false };
+        let open = &mut self.sound_open[1];
+        let chip = crate::dm::choice_chip(ui, "popup_sound", corner, h, 0.0, &shown, open);
+        let (pick, _) = crate::dm::choice_list(ui, "popup_sound", chip, &rows, ["", ""], on, open, bounds);
+        if let Some(i) = pick.filter(|i| *i != on) {
+            // The first is the original: nothing to ask for.
+            self.choose(engine::with_sound(&self.quality_pref, if i == 0 { "" } else { &tracks[i].0 }));
+        }
+        chip.min.x - 8.0
     }
 
     /// Extra one-line facts the concept has no place for; shown under the
@@ -999,6 +1188,7 @@ impl ConfirmApp {
         item.prefetch = true;
         if let crate::model::AppendResult::Added(id) = crate::model::append_to_queue(&mut item) {
             request_start(&[id]);
+            self.prefetch_quality = item.quality_pref.clone();
             self.prefetch_id = Some(id);
         }
     }
@@ -1197,13 +1387,26 @@ impl ConfirmApp {
                             }
                         }
                     }
+                    // A post on Facebook, Instagram, TikTok or X pasted or sent
+                    // as its page: its own title and size.
+                    let post = engine::is_post_link(&url) && !ctype.as_deref().is_some_and(|c| c.starts_with("video/") || c.starts_with("audio/"));
+                    if post {
+                        total = None;
+                        if let Some(f) = engine::post_facts(&client, &opts, &url, |_| {}).await {
+                            total = f.size;
+                            let name = f.file_name(&opts.quality_pref);
+                            if !name.is_empty() && disp.as_deref().map_or(true, engine::weak_capture_name) {
+                                disp = Some(name);
+                            }
+                        }
+                    }
                     let is_page = ctype
                         .as_deref()
                         .map(|c| c.contains("text/html"))
                         .unwrap_or(false)
                         || url.contains("youtube.com")
                         || url.contains("youtu.be");
-                    if total.is_none() && is_page {
+                    if total.is_none() && is_page && !post {
                         let shared =
                             std::sync::Arc::new(engine::SharedState::new());
                         if let Some(hit) =
@@ -1278,6 +1481,10 @@ impl ConfirmApp {
         self.waiting_app = None;
         if self.filename.trim().is_empty() {
             self.filename = filename_from_url(&self.url);
+        }
+        // Another quality or sound was picked since it started: begin anew.
+        if self.prefetch_id.is_some() && self.prefetch_quality != self.quality_pref.trim() {
+            self.discard_prefetch();
         }
         if let Some(id) = self.prefetch_id {
             let sent = crate::model::send_app_cmd(serde_json::json!({
@@ -1592,6 +1799,11 @@ pub fn run() -> eframe::Result<()> {
         pre: None,
         pre_tried: false,
         prefetch_id: None,
+        prefetch_quality: String::new(),
+        // For checks: DOWNLOAD_CRAFT_OPEN_ALL=1 or 2 opens one.
+        picture: None,
+        sound_open: [1, 2].map(|n| std::env::var("DOWNLOAD_CRAFT_OPEN_ALL").is_ok_and(|v| v == n.to_string())),
+        sounds_reading: Default::default(),
         probing: false,
         probe_size: known_size,
         est_size: None,
@@ -1620,6 +1832,17 @@ pub fn run() -> eframe::Result<()> {
     // media URLs often 403 off-session).
     if known_size.is_none() {
         app.start_probe();
+    } else if engine::youtube_id(&app.url).is_some() && engine::is_youtube_page(&app.url) {
+        // Only the languages its sound comes in are left to read.
+        let (url, reading) = (app.url.clone(), app.sounds_reading.clone());
+        reading.store(true, std::sync::atomic::Ordering::SeqCst);
+        let opts = EngineOpts { proxy_url: app.proxy_url.clone(), timeout_secs: app.timeout_secs, ..Default::default() };
+        rt.spawn(async move {
+            if let Ok(client) = opts.build_client() {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(20), crate::youtube::video_facts(&client, &url)).await;
+            }
+            reading.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
     }
     let _rt_keepalive = rt;
 
@@ -1706,6 +1929,10 @@ pub fn run() -> eframe::Result<()> {
 }
 
 impl eframe::App for ConfirmApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        crate::platform::test_mouse(ctx, raw);
+    }
+
     /// The window is transparent and frameless: the concept's rounded card is
     /// painted by hand, so the surface behind it must stay clear.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -1961,15 +2188,17 @@ impl eframe::App for ConfirmApp {
                 egui::pos2(url_box.max.x - ib - 5.0, url_box.min.y + inset),
                 egui::Vec2::splat(ib),
             );
-            dm_field(
+            crate::dm::dm_field_after(
                 ui,
                 "popup_url",
                 url_box,
+                38.0,
                 clip_btn.min.x - 6.0,
                 &mut self.url,
                 "https://…",
                 false,
             );
+            crate::dm::field_icon(&p, url_box, IC_LINK);
             let clip_b = ui.interact(clip_btn, egui::Id::new("popup-clip"), egui::Sense::click());
             if clip_b.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1980,17 +2209,22 @@ impl eframe::App for ConfirmApp {
                     let _ = cb.set_text(self.url.clone());
                 }
             }
-            // ---- row 2: save folder | size chip ----
-            let path_box = at(DM_X, row2, DM_PATH_W, bh);
+            // ---- row 2: save folder | quality and size ----
+            let bounds = egui::Rect::from_min_max(egui::pos2(card.min.x + 6.0, o.y + 42.0), egui::pos2(card.max.x - DM_X, card.max.y - 6.0));
+            if self.sounds_reading.load(std::sync::atomic::Ordering::SeqCst) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+            let chip = self.quality_chip(ui, egui::pos2(o.x + DM_X + DM_W_IN, o.y + row2), bh, bounds);
+            let path_box = egui::Rect::from_min_max(egui::pos2(o.x + DM_X, chip.min.y), egui::pos2(chip.min.x - 8.0, chip.max.y));
             let caret_btn = egui::Rect::from_min_size(
                 egui::pos2(path_box.max.x - ib - 4.0, path_box.min.y + inset),
                 egui::Vec2::splat(ib),
             );
             let folder_btn = egui::Rect::from_min_size(
-                egui::pos2(caret_btn.min.x - ib - 2.0, caret_btn.min.y),
+                egui::pos2(path_box.min.x + 6.0, caret_btn.min.y),
                 egui::Vec2::splat(ib),
             );
-            path_bar(ui, path_box, folder_btn.min.x - 6.0, &mut self.save_base, &mut self.path_edit);
+            path_bar(ui, path_box, caret_btn.min.x - 6.0, &mut self.save_base, &mut self.path_edit);
             if self.remember_path {
                 // The field holds the base folder; say where the rule sends it.
                 ui.interact(
@@ -2028,83 +2262,24 @@ impl eframe::App for ConfirmApp {
                     self.save_base = d.to_string_lossy().to_string();
                 }
             }
-            // size chip: grid mark, size (with duration when known), tick
-            let chip = at(DM_X + DM_PATH_W + 8.0, row2, DM_SIZE_W, bh);
-            dm_box(&p, chip);
-            dm_icon(
-                &p,
-                egui::Rect::from_center_size(
-                    egui::pos2(chip.min.x + 21.0, chip.center().y),
-                    egui::Vec2::splat(16.0),
-                ),
-                DmIcon::Grid,
-                // The text's ink: white on dark, black on light.
-                crate::app::pl().dm_txt,
-                0.0,
-            );
-            let known = !self.probing && self.probe_size.filter(|s| *s > 0).is_some();
-            let sz_txt: String = if self.probing {
-                "…".to_string()
-            } else {
-                match self.probe_size.filter(|s| *s > 0) {
-                    Some(sz) if self.duration_secs > 0 => {
-                        format!("{} • {}", format_dur(self.duration_secs), format_bytes(sz))
-                    }
-                    Some(sz) => format_bytes(sz),
-                    // Streams (HLS/DASH) have no size until assembled; the
-                    // duration is the useful fact, as IDM shows it.
-                    None if self.duration_secs > 0 => match self.est_size {
-                        Some(e) => format!("{} • ~{}", format_dur(self.duration_secs), format_bytes(e)),
-                        None => format_dur(self.duration_secs),
-                    },
-                    None => "—".to_string(),
-                }
-            };
-            let g = p.layout_no_wrap(sz_txt, reg(11.0), pl().dm_txt);
-            let tw = g.size().x;
-            let tx = chip.min.x + 37.0;
-            p.galley(egui::pos2(tx, chip.center().y - g.size().y * 0.5), g, pl().dm_txt);
-            if self.probing {
-                // The size and length are being read: a turning ring.
-                let a = (ui.input(|i| i.time) as f32 * 300.0) % 360.0;
-                dm_arc(&p, egui::pos2(chip.max.x - 18.0, chip.center().y), 6.0, a, a + 270.0, egui::Stroke::new(1.8_f32, DM_ACC()));
-                ui.ctx().request_repaint();
-            }
-            if known {
-                dm_icon(
-                    &p,
-                    egui::Rect::from_min_size(
-                        egui::pos2(tx + tw + 8.0, chip.center().y - 6.0),
-                        egui::Vec2::splat(12.0),
-                    ),
-                    DmIcon::Check,
-                    DM_OK,
-                    2.5,
-                );
-            }
             // ---- row 3: filename + refresh + advanced ----
-            let file_box = at(DM_X, row3, DM_W_IN - 2.0 * (bh + 8.0), bh);
-            let refr_btn = egui::Rect::from_min_size(
-                egui::pos2(file_box.max.x + 8.0, file_box.min.y),
-                egui::Vec2::splat(bh),
-            );
-            let gear_btn = egui::Rect::from_min_size(
-                egui::pos2(refr_btn.max.x + 8.0, refr_btn.min.y),
-                egui::Vec2::splat(bh),
-            );
-            dm_field(
-                ui,
-                "popup_file",
-                file_box,
-                file_box.max.x - 13.0,
-                &mut self.filename,
-                "Filename",
-                false,
-            );
+            let gear_btn = at(DM_X + DM_W_IN - bh, row3, bh, bh);
+            let refr_btn = gear_btn.translate(egui::vec2(-bh - 8.0, 0.0));
+            let file_r = self.sound_chip(ui, egui::pos2(refr_btn.min.x - 8.0, refr_btn.min.y), bh, bounds);
+            let file_box = egui::Rect::from_min_max(egui::pos2(o.x + DM_X, refr_btn.min.y), egui::pos2(file_r, refr_btn.max.y));
+            let video = self.video_like();
+            let tile = crate::app::name_tile(file_box, video);
+            // The "name is taken" mark at the right keeps its own place.
+            let taken = self.name_taken_as();
+            let name_r = file_box.max.x - if taken.is_some() { 41.0 } else { 13.0 };
+            crate::dm::dm_field_after(ui, "popup_file", file_box, tile.max.x - file_box.min.x + 9.0, name_r, &mut self.filename, "Filename", false);
+            if !(video && self.paint_picture(&ctx, &p, tile)) {
+                crate::app::name_icon(&p, tile, crate::model::category_of(self.filename.trim()));
+            }
             // A file of this name is already in the folder: say so (it is
             // saved as "name (1)", never over the old one) instead of
             // renaming without a word.
-            if let Some(taken_as) = self.name_taken_as() {
+            if let Some(taken_as) = taken {
                 let mark = egui::Rect::from_center_size(egui::pos2(file_box.max.x - 26.0, file_box.center().y), egui::Vec2::splat(18.0));
                 let warn = egui::Color32::from_rgb(0xE0, 0x9A, 0x2B);
                 p.circle_filled(mark.center(), 8.0, warn.gamma_multiply(0.18));
@@ -2301,8 +2476,13 @@ impl eframe::App for ConfirmApp {
             // ---- actions: Add (queue only) | Download (start) | Cancel ----
             let act_y = act0 + adv_h;
             let add_r = at(DM_X, act_y, 100.0, btn_h);
+            // Send to a paired phone or computer instead of downloading here
+            // (a form download needs this browser's session: not offered);
+            // Download after it.
+            let form = self.browser.as_ref().is_some_and(|b| b.method.eq_ignore_ascii_case("POST"));
+            let sends = !self.devices.is_empty() && !form;
             let dl_r = egui::Rect::from_min_size(
-                egui::pos2(add_r.max.x + 8.0, add_r.min.y),
+                egui::pos2(add_r.max.x + if sends { 146.0 } else { 8.0 }, add_r.min.y),
                 egui::vec2(140.0, btn_h),
             );
             let cancel_r = egui::Rect::from_min_size(
@@ -2316,39 +2496,30 @@ impl eframe::App for ConfirmApp {
             let rad = if pic { btn_h / 2.0 } else { DM_RAD };
             if pic {
                 let (gf, ge) = crate::complete_scene::glass(dark);
-                for (r, hov, label) in [(add_r, a_b.hovered(), "Add"), (cancel_r, x_b.hovered(), "Cancel")] {
+                for (r, hov, icon, label) in [(add_r, a_b.hovered(), IC_ADD, "Add"), (cancel_r, x_b.hovered(), IC_CLOSE, "Cancel")] {
                     p.rect(r, rad, gf, egui::Stroke::new(1.0_f32, ge), egui::StrokeKind::Inside);
                     if hov {
                         p.rect_filled(r, rad, pl().dm_hover2.gamma_multiply(0.7));
                     }
-                    p.stext(r.center(), egui::Align2::CENTER_CENTER, crate::i18n::t(label).to_string(), semi(12.5), pl().dm_txt);
+                    crate::dm::icon_label(&p, r, icon, label, semi(12.5), pl().dm_txt);
                 }
                 p.rect_stroke(dl_r.expand(4.0), rad + 4.0, egui::Stroke::new(4.0_f32, egui::Color32::from_rgba_unmultiplied(59, 130, 246, 60)), egui::StrokeKind::Inside);
             } else {
-                btn_flat(&p, add_r, a_b.hovered(), "Add");
+                crate::dm::btn_icon(&p, add_r, a_b.hovered(), IC_ADD, "Add");
             }
             dm_gradient(&p, dl_r, rad, DM_ACC(), DM_ACC2());
             if d_b.hovered() {
                 p.rect_filled(dl_r, rad, egui::Color32::from_white_alpha(22));
             }
-            p.stext(
-                dl_r.center(),
-                egui::Align2::CENTER_CENTER,
-                crate::i18n::t("Download"),
-                semi(13.0),
-                egui::Color32::WHITE,
-            );
+            crate::dm::icon_label(&p, dl_r, IC_DOWNLOAD, "Download", semi(13.0), egui::Color32::WHITE);
             if !pic {
-                btn_flat(&p, cancel_r, x_b.hovered(), "Cancel");
+                crate::dm::btn_icon(&p, cancel_r, x_b.hovered(), IC_CLOSE, "Cancel");
             }
             if a_b.hovered() || d_b.hovered() || x_b.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            // Send to a paired phone or computer instead of downloading here
-            // (a form download needs this browser's session: not offered).
-            let form = self.browser.as_ref().is_some_and(|b| b.method.eq_ignore_ascii_case("POST"));
-            if !self.devices.is_empty() && !form {
-                let send_r = egui::Rect::from_min_size(egui::pos2(dl_r.max.x + 8.0, add_r.min.y), egui::vec2(130.0, btn_h));
+            if sends {
+                let send_r = egui::Rect::from_min_size(egui::pos2(add_r.max.x + 8.0, add_r.min.y), egui::vec2(130.0, btn_h));
                 let one = self.devices.len() == 1;
                 let label = if self.send_rx.is_some() { "Sending…" } else if one { "Send to phone" } else { "Send to…" };
                 let s_b = ui.interact(send_r, egui::Id::new("popup-send"), egui::Sense::click());
@@ -2358,9 +2529,9 @@ impl eframe::App for ConfirmApp {
                     if s_b.hovered() {
                         p.rect_filled(send_r, rad, pl().dm_hover2.gamma_multiply(0.7));
                     }
-                    p.stext(send_r.center(), egui::Align2::CENTER_CENTER, crate::i18n::t(label).to_string(), semi(12.5), pl().dm_txt);
+                    crate::dm::icon_label(&p, send_r, IC_PHONE, label, semi(12.5), pl().dm_txt);
                 } else {
-                    btn_flat(&p, send_r, s_b.hovered(), label);
+                    crate::dm::btn_icon(&p, send_r, s_b.hovered(), IC_PHONE, label);
                 }
                 if s_b.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);

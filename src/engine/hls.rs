@@ -216,6 +216,56 @@ pub(crate) fn parse_hex_iv(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+/// Some sites put a tiny picture (PNG, JPEG, GIF, BMP, WebP) in front of every
+/// piece, so an image host carries it. The joined file then opened as a 1x1
+/// picture. Only a piece that starts as a picture and holds a real one
+/// (MPEG-TS packets or an MP4 fragment) further in is cut.
+pub(crate) fn without_fake_picture(mut data: Vec<u8>) -> Vec<u8> {
+    let picture = data.starts_with(b"\x89PNG")
+        || data.starts_with(&[0xFF, 0xD8, 0xFF])
+        || data.starts_with(b"GIF8")
+        || data.starts_with(b"BM")
+        || (data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP"));
+    if !picture {
+        return data;
+    }
+    let ts = |at: usize| {
+        let mut n = 0;
+        let mut i = at;
+        while i < data.len() && n < 5 {
+            if data[i] != 0x47 {
+                return false;
+            }
+            i += 188;
+            n += 1;
+        }
+        n >= 3
+    };
+    let mp4 = |at: usize| {
+        let Some(h) = data.get(at..at + 8) else { return false };
+        let size = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as usize;
+        [&b"styp"[..], b"moof", b"sidx", b"ftyp", b"emsg", b"prft"].contains(&&h[4..8]) && size >= 8 && size <= data.len() - at
+    };
+    match (4..data.len().min(2 << 20)).find(|&at| ts(at) || mp4(at)) {
+        Some(at) => data.split_off(at),
+        None => data,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_fake_picture_in_front_of_a_piece_is_cut() {
+    let ts: Vec<u8> = (0..6).flat_map(|n| std::iter::once(0x47).chain(std::iter::repeat_n(n, 187))).collect();
+    let mp4 = [&[0, 0, 0, 24][..], b"styp", &[7; 16], &[0, 0, 0, 12], b"moof", &[1; 4]].concat();
+    // A G in the picture itself is no packet.
+    let png = [&b"\x89PNG\r\n\x1a\n"[..], b"GGG", &[3; 200]].concat();
+    for real in [&ts, &mp4] {
+        assert_eq!(&without_fake_picture([&png[..], real].concat()), real);
+        assert_eq!(&without_fake_picture(real.clone()), real);
+    }
+    assert_eq!(without_fake_picture(png.clone()), png, "a picture and nothing else");
+}
+
 /// AES-128-CBC decrypt (raw blocks, no padding — HLS segments are
 /// block-aligned by the packager). Backed by the vendored FIPS-197
 /// implementation (`crate::aes128`, zero new dependencies).
@@ -753,6 +803,7 @@ pub(crate) async fn download_hls(
                     },
                     _ => data,
                 };
+                let plain = without_fake_picture(plain);
                 // Temp file + rename: a segment file exists only when whole,
                 // so resume can trust any it finds (an abort mid-write used to
                 // leave a short file behind).
@@ -954,6 +1005,7 @@ pub(crate) async fn record_live_hls(
                         (Some(k), Some(v)) => aes128_cbc_decrypt(&data, k, &v)?,
                         _ => data,
                     };
+                    let plain = without_fake_picture(plain);
                     out.write_all(&plain)
                         .await
                         .map_err(|e| anyhow!(io_message(&e)))?;

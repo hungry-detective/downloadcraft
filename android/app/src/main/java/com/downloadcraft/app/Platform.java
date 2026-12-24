@@ -201,10 +201,17 @@ public final class Platform {
                 case "mux": return muxOrConvert(a[0], a[1], a[2]);
                 case "to_pcm": return toPcm(a[0], a[1]);
                 case "to_aac": return toAac(a[0], a[1]);
+                case "native_dir": return ctx.getApplicationInfo().nativeLibraryDir;
                 case "run_js": return runJs(ctx, a[0]);
+                case "cookie": return android.webkit.CookieManager.getInstance().getCookie(a[0]);
+                case "plays_av1": return String.valueOf(playsAv1());
                 case "browser": return openBrowser(ctx, a.length > 0 ? a[0] : "");
                 case "free_space": return freeSpace(a[0]);
                 case "network": return network(ctx);
+                case "tree_holds": return Trees.holds(ctx, a[0]) ? "1" : "";
+                case "tree_there": return Trees.find(ctx, a[0]) != null ? "1" : "";
+                case "tree_put": return Trees.put(ctx, a[0], a[1]);
+                case "tree_delete": return Trees.delete(ctx, a[0]) ? "1" : "";
                 case "scan": MediaScannerConnection.scanFile(ctx, new String[]{a[0]}, null, null); return "";
                 case "toast": main.post(() -> Toast.makeText(ctx, a[0], Toast.LENGTH_LONG).show()); return "";
                 case "pref_get": return prefs(ctx).getString(a[0], null);
@@ -369,8 +376,8 @@ public final class Platform {
     }
 
     static Intent viewIntent(Context ctx, File f, boolean share) {
-        if (!f.exists()) return null;
-        Uri uri = FileProvider.getUriForFile(ctx, ctx.getPackageName() + ".files", f);
+        Uri uri = f.canRead() ? FileProvider.getUriForFile(ctx, ctx.getPackageName() + ".files", f) : Trees.find(ctx, f.getPath());
+        if (uri == null) return null;
         String mime = mimeOf(f.getPath());
         Intent i;
         if (share) {
@@ -402,6 +409,16 @@ public final class Platform {
 
     private static String openFolder(Context ctx, String path) {
         String root = Environment.getExternalStorageDirectory().getPath();
+        Uri doc = Trees.find(ctx, path);
+        if (doc != null) {
+            try {
+                ctx.startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(
+                        DocumentsContract.buildDocumentUri(Trees.STORAGE, DocumentsContract.getDocumentId(doc)), DocumentsContract.Document.MIME_TYPE_DIR)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION));
+                return "";
+            } catch (Exception ignored) {
+            }
+        }
         if (path.startsWith(root)) {
             String rel = path.substring(root.length()).replaceAll("^/+", "");
             Uri uri = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:" + rel);
@@ -639,10 +656,11 @@ public final class Platform {
         String base = vol.equals("primary") ? Environment.getExternalStorageDirectory().getPath() : "/storage/" + vol;
         File dir = rel.isEmpty() ? new File(base) : new File(base, rel);
         if (!writable(dir)) {
-            for (Card c : cards) {
-                if (!c.volume.equals(vol)) continue;
-                main.post(() -> Toast.makeText(ctx, "Android doesn't let apps save into that folder. Saving to " + c.dir.getPath() + " instead.", Toast.LENGTH_LONG).show());
-                return c.dir.getPath();
+            // Any other folder on a card or USB drive: finished files are
+            // copied there through Android's document interface.
+            if (Trees.STORAGE.equals(tree.getAuthority())) {
+                Trees.remember(ctx, dir.getPath(), tree);
+                if (Trees.find(ctx, dir.getPath()) != null) return dir.getPath();
             }
             main.post(() -> Toast.makeText(ctx, "Android doesn't let apps save into that folder. Pick Download or a folder inside it.", Toast.LENGTH_LONG).show());
             return null;
@@ -852,6 +870,26 @@ public final class Platform {
         String again = mux(video, aac, out);
         new File(aac).delete();
         return again.isEmpty() ? "" : r;
+    }
+
+    /** The biggest AV1 picture (its shorter side) a hardware decoder here takes; 0 = none. */
+    private static int playsAv1() {
+        int most = 0;
+        for (android.media.MediaCodecInfo c : new android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
+            if (c.isEncoder()) continue;
+            String name = c.getName().toLowerCase();
+            boolean soft = android.os.Build.VERSION.SDK_INT >= 29 ? !c.isHardwareAccelerated()
+                    : name.startsWith("omx.google.") || name.startsWith("c2.android.");
+            if (soft) continue;
+            for (String type : c.getSupportedTypes()) {
+                if (!type.equalsIgnoreCase("video/av01")) continue;
+                android.media.MediaCodecInfo.VideoCapabilities v = c.getCapabilitiesForType(type).getVideoCapabilities();
+                for (int side : new int[]{720, 1080, 1440, 2160, 4320}) {
+                    if (side > most && v.isSizeSupported(side * 16 / 9, side)) most = side;
+                }
+            }
+        }
+        return most;
     }
 
     // ---- sound conversion (MP3 and AAC without FFmpeg) ----

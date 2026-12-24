@@ -507,6 +507,52 @@ fn linux_kind() -> &'static str {
     }
 }
 
+/// The releases older than this app, newest first: (tag, date). At most ten,
+/// and only those with a file for this system.
+pub async fn older_versions() -> Result<Vec<(String, String)>> {
+    let list = release_json("?per_page=40").await?;
+    Ok(older_than(&list, crate::model::APP_VERSION))
+}
+
+fn older_than(list: &serde_json::Value, current: &str) -> Vec<(String, String)> {
+    let word = |r: &serde_json::Value, k: &str| r.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r.get("draft").and_then(|d| d.as_bool()) != Some(true) && pick_asset(r).is_some())
+        .map(|r| (word(r, "tag_name"), word(r, "published_at").chars().take(10).collect()))
+        .filter(|(tag, _)| is_version_tag(tag) && crate::model::is_newer_version(tag.trim_start_matches('v'), current))
+        .take(10)
+        .collect()
+}
+
+/// "v0.12.3": what our releases are called, and nothing else goes in a link.
+pub fn is_version_tag(tag: &str) -> bool {
+    let n: Vec<&str> = tag.strip_prefix('v').unwrap_or("").split('.').collect();
+    n.len() == 3 && n.iter().all(|p| !p.is_empty() && p.len() < 5 && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// This system's file of the release `tag`.
+pub async fn version_asset(tag: &str) -> Result<Asset> {
+    if !is_version_tag(tag) {
+        anyhow::bail!("not a version: {tag}");
+    }
+    pick_asset(&release_json(&format!("/tags/{tag}")).await?).ok_or_else(|| anyhow::anyhow!("{tag} has no file for this system"))
+}
+
+async fn release_json(rest: &str) -> Result<serde_json::Value> {
+    let api = std::env::var("DOWNLOAD_CRAFT_RELEASES_API").unwrap_or_else(|_| "https://api.github.com/repos/hungry-detective/downloadcraft/releases".into());
+    let client = reqwest::Client::builder()
+        .user_agent(format!("download_craft/{}", crate::model::APP_VERSION))
+        .timeout(std::time::Duration::from_secs(20))
+        .build()?;
+    let r = client.get(format!("{api}{rest}")).header("Accept", "application/vnd.github+json").send().await?;
+    if r.status().as_u16() == 403 || r.status().as_u16() == 429 {
+        anyhow::bail!("GitHub is busy for this connection, try again in an hour");
+    }
+    Ok(r.error_for_status()?.json().await?)
+}
+
 /// This system's asset of a GitHub release JSON (Windows: the portable
 /// zip; Mac: the macOS zip; Linux: the AppImage, .deb or .rpm), with its
 /// checksum.
@@ -541,6 +587,31 @@ pub fn pick_asset_for_cpu(v: &serde_json::Value, os: &str, kind: &str, arch: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_versions_are_listed_for_this_system_only() {
+        let rel = |tag: &str, file: &str| {
+            serde_json::json!({"tag_name": tag, "published_at": "2026-12-01T10:00:00Z",
+                "assets": [{"name": file, "size": 5, "browser_download_url": format!("https://example.com/{file}")}]})
+        };
+        let ours = |v: &str| match std::env::consts::OS {
+            "macos" => format!("DownloadCraft-{v}-macos-Universal.zip"),
+            "linux" => format!("DownloadCraft-{v}-linux-x86_64.AppImage"),
+            _ => format!("DownloadCraft-{v}-windows-x64-portable.zip"),
+        };
+        let list = serde_json::json!([
+            rel("v0.12.5", &ours("0.12.5")),
+            rel("v0.12.4", &ours("0.12.4")),
+            rel("v0.12.3", &ours("0.12.3")),
+            rel("v0.12.2", "notes.txt"),
+            rel("nightly", &ours("0.1.0")),
+        ]);
+        if cfg!(windows) {
+            assert_eq!(older_than(&list, "0.12.4"), vec![("v0.12.3".to_string(), "2026-12-01".to_string())]);
+        }
+        assert!(is_version_tag("v0.12.3"));
+        assert!(!is_version_tag("v0.12.3/../x") && !is_version_tag("0.12.3") && !is_version_tag("v1.2"));
+    }
     use std::io::Write;
 
     /// A real release from GitHub, the new way and the one-connection way

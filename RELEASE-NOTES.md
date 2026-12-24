@@ -1,4 +1,73 @@
-# Download Craft 0.12.4
+# Download Craft 0.13.0
+
+## What's new
+
+- **Add download and Download File Info, redesigned.** The video's picture and
+  title, the real size and every quality are there before you download, with
+  buttons to add it, download it or send it to your phone.
+- **Choose the sound language.** When a video has dubs, pick the one you want,
+  on the PC and on the phone. Without a choice you get the original sound.
+- **A much better recorder.** Recording a playing video or a call in Chrome and
+  Edge now keeps the picture smooth and the sound whole.
+- **Android: yt-dlp is built in** and updates itself, so the phone reaches the
+  same 1,000+ sites as the PC (64-bit phones). The app also updates itself.
+- **Android: folders on an SD card or a USB drive.** Finished downloads are
+  copied there.
+- **Posts from Facebook, Instagram, TikTok and X** show their title, picture,
+  qualities and size when you paste the link.
+- **Select rows by dragging the mouse** over the list, drag rows into order in
+  the Queues window, and right-click several to download them one by one (#61).
+- **A sign-in box** opens when a server asks for a name and password.
+- **Several networks at once:** with two connections to the internet, a download
+  can use both.
+- **4K WebM videos** are joined with their sound without FFmpeg.
+
+## Fixes
+
+- **Call recorder:** Stop and Pause did nothing with the mouse, and the sound
+  could be doubled, with a second "(1)" file.
+- **YouTube with dubs:** a dubbed voice could be downloaded in place of the
+  original.
+- **Android: black screen** when choosing a folder or a file.
+- **Android: Wi-Fi only** did nothing while the Home page was open.
+- A faded notice of the extension kept taking clicks at the bottom of pages.
+- A download started before its title was read is now named after the video.
+- With a bigger interface size, the Add download window could open too small.
+
+## Install
+
+**Windows 10/11.** Run `DownloadCraft-0.13.0-windows-x64-setup.exe` (installs
+for your user, no administrator rights), or extract
+`DownloadCraft-0.13.0-windows-x64-portable.zip` and run `download_craft.exe`.
+Windows on ARM: `DownloadCraft-0.13.0-windows-arm64-setup.exe`; 32-bit
+Windows: `DownloadCraft-0.13.0-windows-x86-setup.exe`. Windows 7/8.1
+(64-bit): extract `DownloadCraft-0.13.0-windows-x64-win7.zip`. Already
+installed: About → Check again.
+
+**macOS 12+.** Unzip `DownloadCraft-0.13.0-macos-Universal.zip` and move
+`Download Craft.app` into Applications. This build is not notarized: right-click
+→ Open the first time.
+
+**Linux (glibc 2.28+).** x86-64: `downloadcraft_0.13.0_amd64.deb` (Ubuntu,
+Debian, Mint), `downloadcraft-0.13.0-1.x86_64.rpm` (Fedora, openSUSE),
+`downloadcraft-0.13.0-1-x86_64.pkg.tar.zst` (Arch) or
+`DownloadCraft-0.13.0-x86_64.AppImage`. ARM64:
+`downloadcraft_0.13.0_arm64.deb`, `downloadcraft-arm64-0.13.0-1.aarch64.rpm`
+or `DownloadCraft-arm64-0.13.0.AppImage`.
+
+**Android 8+ (preview).** Open `DownloadCraft-0.13.0-android.apk` on your
+phone and allow installing it.
+
+**Browser extensions.** Firefox: install
+[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
+or load `DownloadCraft-Firefox-0.11.58.xpi` from
+`about:debugging#/runtime/this-firefox`. Edge: install
+[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
+Chrome and Brave: extract `DownloadCraft-Chrome-0.11.58.zip` and load the
+extracted folder in `chrome://extensions`. With the app running, the
+extension updates itself.
+
+# Earlier: Download Craft 0.12.4
 
 ## What's new
 
@@ -40,39 +109,6 @@
 - TikTok short links open directly.
 - A stream that failed could be shown as "cancelled" and was then not tried
   again; it now gives the real reason.
-
-## Install
-
-**Windows 10/11.** Run `DownloadCraft-0.12.4-windows-x64-setup.exe` (installs
-for your user, no administrator rights), or extract
-`DownloadCraft-0.12.4-windows-x64-portable.zip` and run `download_craft.exe`.
-Windows on ARM: `DownloadCraft-0.12.4-windows-arm64-setup.exe`; 32-bit
-Windows: `DownloadCraft-0.12.4-windows-x86-setup.exe`. Windows 7/8.1
-(64-bit): extract `DownloadCraft-0.12.4-windows-x64-win7.zip`. Already
-installed: About → Check again.
-
-**macOS 12+.** Unzip `DownloadCraft-0.12.4-macos-Universal.zip` and move
-`Download Craft.app` into Applications. This build is not notarized: right-click
-→ Open the first time.
-
-**Linux (glibc 2.28+).** x86-64: `downloadcraft_0.12.4_amd64.deb` (Ubuntu,
-Debian, Mint), `downloadcraft-0.12.4-1.x86_64.rpm` (Fedora, openSUSE),
-`downloadcraft-0.12.4-1-x86_64.pkg.tar.zst` (Arch) or
-`DownloadCraft-0.12.4-x86_64.AppImage`. ARM64:
-`downloadcraft_0.12.4_arm64.deb`, `downloadcraft-arm64-0.12.4-1.aarch64.rpm`
-or `DownloadCraft-arm64-0.12.4.AppImage`.
-
-**Android 8+ (preview).** Open `DownloadCraft-0.12.4-android.apk` on your
-phone and allow installing it.
-
-**Browser extensions.** Firefox: install
-[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
-or load `DownloadCraft-Firefox-0.11.51.xpi` from
-`about:debugging#/runtime/this-firefox`. Edge: install
-[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
-Chrome and Brave: extract `DownloadCraft-Chrome-0.11.51.zip` and load the
-extracted folder in `chrome://extensions`. With the app running, the
-extension updates itself.
 
 # Earlier: Download Craft 0.12.3
 

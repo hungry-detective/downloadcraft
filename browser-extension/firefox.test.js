@@ -50,7 +50,7 @@ test('Firefox respects disabled capture, site filter, size filter and replay gua
 test('every browser package uses the same overlay and takeover code on every OS',()=>{
  for(const platform of ['windows','linux','macos'])for(const browser of ['firefox','chrome']){
   const manifest=JSON.parse(fs.readFileSync(__dirname+(browser==='firefox'?'/manifest-firefox.json':'/manifest.json')));
-  assert.deepEqual(manifest.content_scripts[0].js,['rank.js','content.js'],platform+'/'+browser);
+  assert.deepEqual(manifest.content_scripts[0].js,['rank.js','record.js','content.js'],platform+'/'+browser);
   assert.equal(manifest.content_scripts[0].all_frames,true);
   assert.ok(manifest.permissions.includes('nativeMessaging'));
   assert.ok(manifest.permissions.includes('downloads'));

@@ -201,6 +201,8 @@ impl CraftApp {
                     self.start_self_update();
                 }
                 "check_update" => self.start_update_check(),
+                // Settings, Updates: an older version ("tag").
+                "go_back" => self.go_back_to(c.get("tag").and_then(|x| x.as_str()).unwrap_or("")),
                 // Restart by itself once the running downloads are done.
                 "restart_when_idle" => self.update_auto = true,
                 "restart_update" => {
@@ -259,7 +261,10 @@ impl CraftApp {
                 }
                 "queue_move" => {
                     let dir = c.get("dir").and_then(|x| x.as_i64()).unwrap_or(0).clamp(-1, 1) as i32;
-                    if dir != 0 {
+                    if let Some(before) = c.get("before").and_then(|x| x.as_u64()) {
+                        // Dragged in the Queues window: in front of that row (0: last).
+                        self.move_in_queue_before(id, (before != 0).then_some(before));
+                    } else if dir != 0 {
                         self.move_in_queue(id, dir);
                     }
                 }
@@ -410,6 +415,16 @@ impl CraftApp {
             cmd.creation_flags(0x00000008);
         }
         let _ = cmd.spawn();
+    }
+
+    /// The phone's Settings on its About page (version, updates).
+    pub(crate) fn open_phone_about() {
+        #[cfg(target_os = "android")]
+        crate::android::open_screen(crate::settings::android_about());
+        #[cfg(not(target_os = "android"))]
+        if let Ok(exe) = crate::platform::launch_path() {
+            let _ = std::process::Command::new(exe).args(["--settings", "--pane", "9"]).spawn();
+        }
     }
 
     /// Reload ui.json when the standalone Settings window rewrote it.

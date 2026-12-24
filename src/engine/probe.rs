@@ -357,7 +357,8 @@ pub fn sanitize_filename(s: &str) -> String {
         // Keep the extension, and a closing quality tag (" [1080p]") with it:
         // a long title in a 3-byte script (Bengali) used to cut the tag to
         // " [1" and the 1080p and 720p copies of a reel then shared a name.
-        if let Some(dot) = out.rfind('.') {
+        // A sentence's full stop is no extension ("… games begin. Let the …").
+        if let Some(dot) = out.rfind('.').filter(|d| out.len() - d <= 12 && !out[*d..].contains(' ')) {
             let (stem, ext) = out.split_at(dot);
             let tag_at = stem
                 .rfind(" [")

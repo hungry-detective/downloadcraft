@@ -1030,6 +1030,7 @@ impl CraftApp {
                 ui.scope(|ui| {
                         egui::ScrollArea::both()
                             .id_salt("dl_v")
+                            .scroll_source(marquee::scroll_by(ui))
                             .max_height(body_h)
                             .auto_shrink([false, false])
                             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
@@ -1146,6 +1147,7 @@ impl CraftApp {
                                             pl().card_bd.gamma_multiply(if ledger { 0.8 } else { 0.55 }),
                                         ),
                                     );
+                                    self.list_view = Some(view);
                                     self.hits.push((HitKind::Row(id), rrect.intersect(view)));
                             // Cells painted at explicit sub-rects: pure
                             // paint, no widgets, no cursor use — the row
@@ -1160,6 +1162,7 @@ impl CraftApp {
                                 );
                                 match col {
                                     SortCol::Name => {
+                                        self.name_cells.push((id, crect.intersect(view)));
                                         name_cell(
                                             &p,
                                             crect,

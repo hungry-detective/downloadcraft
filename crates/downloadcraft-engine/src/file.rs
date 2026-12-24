@@ -29,7 +29,24 @@ pub(crate) fn set_len(path: &Path, len: u64) -> std::io::Result<()> {
 
 /// Flush written data to the disk (before the journal claims it is there).
 pub(crate) fn sync(path: &Path) -> std::io::Result<()> {
-    OpenOptions::new().write(true).open(path)?.sync_data()
+    let f = OpenOptions::new().write(true).open(path)?;
+    match f.sync_data() {
+        // macOS asks the drive itself (F_FULLFSYNC), which network folders
+        // (SMB) and some USB drives refuse: the ordinary flush, then.
+        #[cfg(target_os = "macos")]
+        Err(_) => {
+            use std::os::fd::AsRawFd;
+            extern "C" {
+                fn fsync(fd: i32) -> i32;
+            }
+            if unsafe { fsync(f.as_raw_fd()) } == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+        r => r,
+    }
 }
 
 pub(crate) fn open_writer(path: &Path) -> std::io::Result<File> {

@@ -15,6 +15,8 @@ impl CraftApp {
                     }
                 }
             }
+            ButtonId::LoginGo => self.apply_login(),
+            ButtonId::LoginCancel => self.login_dlg = None,
             ButtonId::RfApply => self.apply_typed_link(),
             ButtonId::RfCancel => {
                 crate::model::set_refresh_wait(None);
@@ -517,6 +519,10 @@ impl CraftApp {
             }
             v.push(CtxEntry::Sub { label: t("Move to queue"), icon: MI_PLAYLIST_ADD, key: 1, items: sub });
         }
+        // Several waiting ones selected: one after another, in this order.
+        if d.selected && self.one_by_one_ids().len() > 1 {
+            v.push(item("Download one by one", MI_REORDER, "", OneByOne));
+        }
         // Paired computers (Settings → Send to another computer).
         let pcs = crate::sendto::computers();
         // A torrent from a local .torrent file takes the file along.
@@ -541,6 +547,19 @@ impl CraftApp {
             "Remove + file to Trash"
         };
         v.push(CtxEntry::Item { label: t(del), icon: MI_DELETE_FOREVER, hint: "", act: RemoveFile, danger: true });
+        // A finished file that is gone: what needs it is grey.
+        if self.missing.contains(&d.id) {
+            for e in &mut v {
+                let off = match e {
+                    CtxEntry::Item { label, icon, act: OpenFile | Extract | VerifyChecksum, .. } => Some((label.clone(), *icon)),
+                    CtxEntry::Sub { label, icon, key: 0, .. } => Some((label.clone(), *icon)),
+                    _ => None,
+                };
+                if let Some((label, icon)) = off {
+                    *e = CtxEntry::Off { label, icon };
+                }
+            }
+        }
         v
     }
 
@@ -584,6 +603,14 @@ impl CraftApp {
                             let col = if danger { pl().error } else if hov { pl().txt } else { pl().txt.gamma_multiply(0.85) };
                             ctx_row(p, r, icon, &label, hint, col, false);
                             self.hits.push((HitKind::CtxItem(act, id), r));
+                            y += ROW;
+                        }
+                        CtxEntry::Off { label, icon } => {
+                            let r = egui::Rect::from_min_size(egui::pos2(rect.min.x + PAD, y), egui::vec2(W - PAD * 2.0, ROW));
+                            if self.man.hover(&r) {
+                                self.ctx_sub = None;
+                            }
+                            ctx_row(p, r, icon, &label, "", pl().dim.gamma_multiply(0.6), false);
                             y += ROW;
                         }
                         CtxEntry::Sub { label, icon, key, items } => {
@@ -662,6 +689,10 @@ impl CraftApp {
                     }
                 }
             }
+        }
+        // A drag over the list selects the rows it touches (`marquee.rs`).
+        if self.marquee_step(ctx) {
+            return;
         }
         // Drag finished downloads out of the list, as from Explorer: onto
         // a folder, the desktop, a chat. A press that began on a finished
@@ -1094,6 +1125,7 @@ impl CraftApp {
                                 self.scheduler_enabled = !self.scheduler_enabled;
                                 crate::model::ui_pref_set_bool("scheduler_enabled", self.scheduler_enabled);
                             }
+                            CheckId::LoginKeep => self.login_keep_toggle(),
                             CheckId::SchedWake => {
                                 self.scheduler_wake = !self.scheduler_wake;
                                 crate::model::ui_pref_set_bool("scheduler_wake", self.scheduler_wake);

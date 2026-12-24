@@ -48,6 +48,21 @@ pub(crate) fn file_tile(p: &egui::Painter, tile: egui::Rect, cat: &str) {
     p.text(tile.center(), egui::Align2::CENTER_CENTER, file_icon(cat), crate::fonts::icon(tile.width() * 0.55), c);
 }
 
+/// Where the picture of a file stands in its name's box: wide for a video,
+/// else square.
+pub(crate) fn name_tile(field: egui::Rect, video: bool) -> egui::Rect {
+    let h = (field.height() - 10.0).min(28.0);
+    let w = if video { h * 16.0 / 9.0 } else { h };
+    egui::Rect::from_min_size(egui::pos2(field.min.x + 5.0, field.center().y - h / 2.0), egui::vec2(w, h))
+}
+
+/// The file's kind in that place, in the list's icon and colour.
+pub(crate) fn name_icon(p: &egui::Painter, tile: egui::Rect, cat: &str) {
+    let c = cat_color(cat);
+    p.rect_filled(tile, 5.0, c.gamma_multiply(0.18));
+    p.text(tile.center(), egui::Align2::CENTER_CENTER, file_icon(cat), crate::fonts::icon(tile.height() * 0.62), c);
+}
+
 /// Standard modal dialog frame (dark card, 1px border, rounded).
 pub(crate) fn modal_frame() -> egui::Frame {
     egui::Frame::new()
@@ -66,7 +81,7 @@ pub(crate) fn modal_width(ctx: &egui::Context, max_w: f32) -> f32 {
 
 /// Advanced ("settings") panel height. The concept draws it collapsed, so this
 /// part is app design rendered in the concept's own tokens (see `crate::dm`).
-pub(crate) const DM_PANEL_H: f32 = 224.0;
+pub(crate) const DM_PANEL_H: f32 = 224.0 + DM_BOX_H + 8.0;
 
 
 /// Concept icon button: hover wash plus glyph. Input stays on the manual hit
@@ -101,6 +116,11 @@ pub(crate) fn dm_btn_flat(p: &egui::Painter, man: &ManState, r: egui::Rect, labe
     crate::dm::btn_flat(p, r, man.hover(&r), label);
 }
 
+
+/// [`dm_btn_flat`] with an icon before its label.
+pub(crate) fn dm_btn_icon(p: &egui::Painter, man: &ManState, r: egui::Rect, icon: &str, label: &str) {
+    crate::dm::btn_icon(p, r, man.hover(&r), icon, label);
+}
 
 /// Manual slider painted in the concept's tokens. Geometry comes from
 /// `slider_track`, so the manual drag handling stays exact.
@@ -347,6 +367,9 @@ pub(crate) enum ButtonId {
     RfOpen,
     RfApply,
     RfCancel,
+    /// "This site needs a login" (`login_dlg.rs`).
+    LoginGo,
+    LoginCancel,
 }
 
 /// Why a failure means the link itself is dead (and a fresh one from the
@@ -383,6 +406,7 @@ pub(crate) struct RefreshDlg {
 /// Checkbox identity for manual routing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum CheckId {
+    LoginKeep,
     SchedWake,
     CatFold,
     Tray,

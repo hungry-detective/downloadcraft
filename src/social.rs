@@ -47,6 +47,10 @@ pub struct Found {
     pub video: String,
     pub audio: Option<String>,
     pub height: u32,
+    /// Every height it comes in, best first.
+    pub heights: Vec<u32>,
+    /// The video's size, when the page names it.
+    pub size: Option<u64>,
     pub referer: String,
     /// Cookies the video's server wants (TikTok's CDN wants the page's).
     pub cookie: String,
@@ -111,6 +115,14 @@ fn pick_height(heights: &[u32], want: u32) -> Option<usize> {
     idx.iter().copied().filter(|i| heights[*i] <= want).max_by_key(|i| heights[*i]).or_else(|| idx.into_iter().min_by_key(|i| heights[*i]))
 }
 
+/// The heights a post comes in, best first, each once.
+fn ladder(heights: &[u32]) -> Vec<u32> {
+    let mut v: Vec<u32> = heights.iter().copied().filter(|h| *h > 0).collect();
+    v.sort_by(|a, b| b.cmp(a));
+    v.dedup();
+    v
+}
+
 fn client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder().user_agent(UA).timeout(std::time::Duration::from_secs(25)).build()?)
 }
@@ -170,12 +182,15 @@ async fn read_x(url: &str, want: u32) -> Result<Found> {
     if v.get("__typename").and_then(|t| t.as_str()) == Some("TweetTombstone") || v.as_object().is_some_and(|o| o.is_empty()) {
         return Err(anyhow!("X does not show this post without signing in"));
     }
-    let media = v.get("mediaDetails").and_then(|m| m.as_array()).cloned().unwrap_or_default();
-    // The first video of the post (a post may also hold pictures).
-    let video = media
-        .iter()
-        .find(|m| matches!(m.get("type").and_then(|t| t.as_str()), Some("video") | Some("animated_gif")))
-        .ok_or_else(|| anyhow!("this post has no video"))?;
+    // ".../status/<id>/video/2": that one of the post's pictures and videos.
+    let nth = u
+        .path_segments()
+        .and_then(|s| {
+            let s: Vec<&str> = s.collect();
+            s.windows(2).find(|w| w[0] == "video").and_then(|w| w[1].parse::<usize>().ok())
+        })
+        .unwrap_or(0);
+    let (v, video) = x_video(&v, nth).ok_or_else(|| anyhow!("this post has no video"))?;
     let variants: Vec<(String, u32)> = video
         .pointer("/video_info/variants")
         .and_then(|a| a.as_array())
@@ -196,10 +211,23 @@ async fn read_x(url: &str, want: u32) -> Result<Found> {
         video: variants[i].0.clone(),
         audio: None,
         height: variants[i].1,
+        heights: ladder(&heights),
+        size: None,
         referer: "https://x.com/".into(),
         cookie: String::new(),
         // The video's poster.
-        thumb: v.pointer("/mediaDetails/0/media_url_https").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+        thumb: video.get("media_url_https").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+    })
+}
+
+/// The post's video (its `nth` picture or video when that is one, else its
+/// first), or the video of the post it quotes; with the post it is in.
+fn x_video(post: &Value, nth: usize) -> Option<(&Value, &Value)> {
+    let is_video = |m: &&Value| matches!(m.get("type").and_then(|t| t.as_str()), Some("video") | Some("animated_gif"));
+    [Some(post), post.get("quoted_tweet")].into_iter().flatten().find_map(|p| {
+        let media = p.get("mediaDetails")?.as_array()?;
+        let video = nth.checked_sub(1).and_then(|i| media.get(i)).filter(is_video).or_else(|| media.iter().find(is_video))?;
+        Some((p, video))
     })
 }
 
@@ -216,7 +244,7 @@ fn x_height(link: &str) -> u32 {
 
 /// A title from a post's text: its first line without links, else who
 /// posted it, else `fallback`.
-fn post_title(text: &str, user: &str, fallback: &str) -> String {
+pub(crate) fn post_title(text: &str, user: &str, fallback: &str) -> String {
     let line: String = text
         .lines()
         .find(|l| !l.trim().is_empty())
@@ -352,17 +380,24 @@ async fn read_tiktok(url: &str, want: u32) -> Result<Found> {
     if q.iter().any(|x| x.2) {
         q.retain(|x| x.2);
     }
-    let (link, height) = if q.is_empty() {
+    let all = ladder(&q.iter().map(|x| x.1).collect::<Vec<_>>());
+    let (link, height, size) = if q.is_empty() {
         let l = video.get("playAddr").and_then(|p| p.as_str()).filter(|p| p.starts_with("http")).ok_or_else(|| anyhow!("this video has no link"))?;
-        (l.to_string(), video.get("height").and_then(|h| h.as_u64()).unwrap_or(0) as u32)
+        (l.to_string(), video.get("height").and_then(|h| h.as_u64()).unwrap_or(0) as u32, 0)
     } else {
         let heights: Vec<u32> = q.iter().map(|x| x.1).collect();
         let best = pick_height(&heights, want).unwrap_or(0);
         // Of the qualities at that height, the biggest file (the best bitrate).
         let h = q[best].1;
         let x = q.iter().filter(|x| x.1 == h).max_by_key(|x| x.3).unwrap_or(&q[best]);
-        (x.0.clone(), x.1)
+        (x.0.clone(), x.1, x.3)
     };
+    let thumb = ["cover", "originCover", "dynamicCover"]
+        .iter()
+        .filter_map(|k| video.get(*k)?.as_str())
+        .find(|u| u.starts_with("https://"))
+        .unwrap_or("")
+        .to_string();
     let user = item.pointer("/author/uniqueId").and_then(|s| s.as_str()).unwrap_or("");
     let desc = item.get("desc").and_then(|s| s.as_str()).unwrap_or("");
     let cookie = if link.starts_with("https://www.tiktok.com/") {
@@ -370,7 +405,7 @@ async fn read_tiktok(url: &str, want: u32) -> Result<Found> {
     } else {
         jar.iter().filter(|(k, _)| !k.starts_with("_waf")).map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
     };
-    Ok(Found { title: post_title(desc, user, "TikTok video"), video: link, audio: None, height, referer: "https://www.tiktok.com/".into(), cookie, thumb: String::new() })
+    Ok(Found { title: post_title(desc, user, "TikTok video"), video: link, audio: None, height, heights: all, size: (size > 0).then_some(size), referer: "https://www.tiktok.com/".into(), cookie, thumb })
 }
 
 // --------------------------------------------------------- Facebook ----
@@ -437,7 +472,8 @@ fn json_str(html: &str, key: &str) -> Option<String> {
 /// H.264).
 fn dash_reps(xml: &str) -> Vec<(String, u32, u64, bool, bool)> {
     let attr = |tag: &str, name: &str| -> Option<String> {
-        let p = format!("{name}=\"");
+        // The space keeps "width" out of "bandwidth".
+        let p = format!(" {name}=\"");
         let at = tag.find(&p)? + p.len();
         let len = tag[at..].find('"')?;
         Some(tag[at..at + len].to_string())
@@ -455,7 +491,12 @@ fn dash_reps(xml: &str) -> Vec<(String, u32, u64, bool, bool)> {
             let mime = attr(head, "mimeType").unwrap_or_default();
             Some((
                 link,
-                attr(head, "height").and_then(|h| h.parse().ok()).unwrap_or(0),
+                // A reel stands upright (1080 x 1920): its shorter side is
+                // the quality, as for every other video.
+                {
+                    let side = |n: &str| attr(head, n).and_then(|h| h.parse::<u32>().ok()).filter(|n| *n > 0);
+                    side("height").map(|h| h.min(side("width").unwrap_or(h))).unwrap_or(0)
+                },
                 attr(head, "bandwidth").and_then(|b| b.parse().ok()).unwrap_or(0),
                 mime.starts_with("audio"),
                 attr(head, "codecs").is_some_and(|c| c.starts_with("avc")),
@@ -554,7 +595,7 @@ async fn read_facebook(url: &str, want: u32, cookie: &str) -> Result<Found> {
             // H.264 plays everywhere (Windows' own player needs an add-on
             // for VP9): it wins at the same height.
             let v = videos.iter().filter(|r| r.1 == h).max_by_key(|r| (r.4, r.2)).unwrap_or(&videos[i]);
-            return Ok(Found { title, video: v.0.clone(), audio: Some(a.0.clone()), height: h, referer: "https://www.facebook.com/".into(), cookie: String::new(), thumb: thumb.clone() });
+            return Ok(Found { title, video: v.0.clone(), audio: Some(a.0.clone()), height: h, heights: ladder(&heights), size: None, referer: "https://www.facebook.com/".into(), cookie: String::new(), thumb: thumb.clone() });
         }
     }
     // The file with sound: HD, else SD.
@@ -563,13 +604,14 @@ async fn read_facebook(url: &str, want: u32, cookie: &str) -> Result<Found> {
     let find = |key: &str| json_str(scope, key).or_else(|| json_str(&html, key));
     let hd = find("browser_native_hd_url").or_else(|| find("playable_url_quality_hd"));
     let sd = find("browser_native_sd_url").or_else(|| find("playable_url"));
+    let all: Vec<u32> = [hd.as_ref().map(|_| 720), sd.as_ref().map(|_| 360)].into_iter().flatten().collect();
     let (link, height) = match (hd, sd) {
         (Some(_), Some(s)) if want > 0 && want < 720 => (s, 360),
         (Some(h), _) => (h, 720),
         (None, Some(s)) => (s, 360),
         (None, None) => return Err(anyhow!("Facebook did not show this video (private, or for signed-in viewers)")),
     };
-    Ok(Found { title, video: link, audio: None, height, referer: "https://www.facebook.com/".into(), cookie: String::new(), thumb: thumb.clone() })
+    Ok(Found { title, video: link, audio: None, height, heights: all, size: None, referer: "https://www.facebook.com/".into(), cookie: String::new(), thumb: thumb.clone() })
 }
 
 #[cfg(test)]
@@ -620,6 +662,9 @@ mod tests {
         assert_eq!(reps.len(), 2);
         assert_eq!(reps[0], ("https://v/1080.mp4?a=1&b=2".into(), 1080, 9, false, false));
         assert!(reps[1].3);
+        // An upright reel: its shorter side, never its "bandwidth".
+        let reel = r#"<Representation id="1" bandwidth="300" mimeType="video/mp4" codecs="avc1" width="576" height="1024"><BaseURL>https://v/r.mp4</BaseURL></Representation>"#;
+        assert_eq!(dash_reps(reel), [("https://v/r.mp4".to_string(), 576, 300, false, true)]);
         let challenge = r#"<p id="wci" class="_wafchallengeid"></p><p id="cs" class="abc"></p>"#;
         assert_eq!(class_of(challenge, "wci").as_deref(), Some("_wafchallengeid"));
         assert_eq!(class_of(challenge, "cs").as_deref(), Some("abc"));
@@ -673,4 +718,19 @@ mod live_share {
             }
         }
     }
+}
+
+#[test]
+fn a_quoted_posts_video_is_found() {
+    let clip = |n: u32| serde_json::json!({"type": "video", "media_url_https": format!("https://p/{n}.jpg")});
+    let photo = serde_json::json!({"type": "photo"});
+    let quoting = serde_json::json!({"text": "look", "mediaDetails": [photo], "quoted_tweet": {"text": "inner", "mediaDetails": [clip(7)]}});
+    let (post, video) = x_video(&quoting, 0).unwrap();
+    assert_eq!(post["text"], "inner");
+    assert_eq!(video["media_url_https"], "https://p/7.jpg");
+    // The second of two, and one asked for that is a picture.
+    let two = serde_json::json!({"mediaDetails": [clip(1), clip(2), photo]});
+    assert_eq!(x_video(&two, 2).unwrap().1["media_url_https"], "https://p/2.jpg");
+    assert_eq!(x_video(&two, 3).unwrap().1["media_url_https"], "https://p/1.jpg");
+    assert!(x_video(&serde_json::json!({"text": "words"}), 0).is_none());
 }

@@ -405,7 +405,9 @@ impl CraftApp {
                 self.start(id);
             }
             RowAct::OpenFile => {
-                if let Some(d) = self.downloads.iter().find(|d| d.id == id) {
+                if self.missing.contains(&id) {
+                    self.push_log("The file is not there any more. Redownload it, or use Find the file.");
+                } else if let Some(d) = self.downloads.iter().find(|d| d.id == id) {
                     open_path(&d.dest_path(), false);
                 }
             }
@@ -427,6 +429,7 @@ impl CraftApp {
                 self.save_queue();
                 self.push_log(format!("Moved {} row(s) to queue {}.", ids.len(), if name.is_empty() { "Main" } else { &name }));
             }
+            RowAct::OneByOne => self.download_one_by_one(),
             RowAct::ZipPick => self.open_zip_pick(id),
             RowAct::ShowProgress => { let _ = Self::spawn_progress(id); }
             RowAct::Extract => {

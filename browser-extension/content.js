@@ -7,7 +7,7 @@
   // Must match manifest version + background.js EXT_VER. The background
   // rejects messages from any other version with a "reload this tab"
   // error, so a stale script can never fail mysteriously.
-  const EXT_VER = "0.11.51";
+  const EXT_VER = "0.11.58";
   // Promise-style calls (the `await api.*` one below) go through this handle
   // so one file serves both engines: Firefox exposes the promise-returning
   // `browser` namespace, Chrome only has `chrome` (promise-capable under MV3).
@@ -383,8 +383,7 @@
       const sz = sizeOf(f);
       if (sz > 0 && !sizes[q]) sizes[q] = { size: sz, dur: durOf(f) };
     }
-    const audio = direct(pr.streamingData.adaptiveFormats)
-      .filter((f) => String(f.mimeType || "").startsWith("audio/"))
+    const audio = direct(DCRank.ownSounds(pr.streamingData.adaptiveFormats))
       .map((f) => {
         const mime = String(f.mimeType || "").split(";")[0];
         return {
@@ -427,9 +426,8 @@
     let audioSize = 0;
     let audioDur = 0;
     let audioBr = -1;
-    for (const f of (pr.streamingData.adaptiveFormats || [])) {
+    for (const f of DCRank.ownSounds(pr.streamingData.adaptiveFormats)) {
       if (!String(f.mimeType || "").startsWith("audio/mp4")) continue;
-      if (f.audioTrack && f.audioTrack.audioIsDefault === false) continue;
       const br = Number(f.bitrate || 0);
       if (br > audioBr && sizeOf(f) > 0) { audioBr = br; audioSize = sizeOf(f); audioDur = durOf(f); }
     }
@@ -1547,14 +1545,15 @@
       host.style.cssText = "position:fixed;left:0;right:0;bottom:24px;z-index:2147483647;display:flex;justify-content:center;pointer-events:none";
       const root = host.attachShadow({ mode: "open" });
       root.innerHTML = `<style>
-        .card{pointer-events:auto;box-sizing:border-box;display:flex;align-items:center;gap:12px;
+        .card{visibility:hidden;box-sizing:border-box;display:flex;align-items:center;gap:12px;
           width:max-content;max-width:min(520px,calc(100vw - 32px));padding:12px 12px 12px 14px;
           border-radius:14px;background:rgba(22,24,34,.92);backdrop-filter:blur(14px) saturate(140%);
           -webkit-backdrop-filter:blur(14px) saturate(140%);border:1px solid rgba(255,255,255,.09);
           box-shadow:0 18px 48px rgba(0,0,0,.45),0 2px 8px rgba(0,0,0,.3);color:#e9eaf2;
           font:13px/1.4 "Segoe UI",system-ui,-apple-system,sans-serif;position:relative;overflow:hidden;
-          transform:translateY(16px) scale(.98);opacity:0;transition:transform .28s cubic-bezier(.2,.9,.3,1.2),opacity .2s}
-        .card.on{transform:none;opacity:1}
+          transform:translateY(16px) scale(.98);opacity:0;transition:transform .28s cubic-bezier(.2,.9,.3,1.2),opacity .2s,visibility .2s}
+        /* Only while it shows: a faded card took every click on its place. */
+        .card.on{transform:none;opacity:1;visibility:visible;pointer-events:auto}
         .ic{flex:none;width:34px;height:34px;border-radius:10px;display:grid;place-items:center}
         .ic svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
         .error .ic{background:rgba(255,92,92,.14);color:#ff8a8a}
@@ -4182,10 +4181,13 @@
   // then tidies the file so its length and seeking work in every player.
   // Protected (DRM) videos cannot be captured, by design: they say so.
   let dcRec = null;
-  function recMime() {
+  // H.264 High with AAC in an MP4 plays everywhere. The level has to fit the
+  // picture (4.0 is 1080p at 30 frames a second, no more).
+  function recMime(w, h) {
     const MR = typeof MediaRecorder !== "undefined" ? MediaRecorder : null;
     if (!MR || !MR.isTypeSupported) return "";
-    for (const t of ["video/mp4;codecs=avc1.640028,mp4a.40.2", "video/mp4;codecs=avc1,mp4a", "video/mp4",
+    const level = DCRank.avcLevel(w || 1920, h || 1080, 60).toString(16).padStart(2, "0");
+    for (const t of [`video/mp4;codecs=avc1.6400${level},mp4a.40.2`, "video/mp4;codecs=avc1.640028,mp4a.40.2", "video/mp4;codecs=avc1,mp4a", "video/mp4",
       "video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"]) {
       if (MR.isTypeSupported(t)) return t;
     }
@@ -4244,6 +4246,7 @@
   }
   // The choice before recording: the whole video, or a part of it.
   function startRecording(video) {
+    DCRecord.warm(video && video.videoWidth, video && video.videoHeight);
     if (!video) { toast("No video to record on this page.", { kind: "info" }); return; }
     if (dcRec) { toast("A video is already being recorded in this tab.", { kind: "info" }); return; }
     openRangePanel(video, {
@@ -4348,11 +4351,11 @@
   }
   // opts.from: seconds to start at (seek first); opts.to: seconds to stop
   // at (0 = the end). No opts.from: record from where it is now.
-  function beginRecording(video, opts) {
+  async function beginRecording(video, opts) {
     opts = opts || {};
     if (!video) { toast("No video to record on this page.", { kind: "info" }); return; }
     if (dcRec) { toast("A video is already being recorded in this tab.", { kind: "info" }); return; }
-    const mime = recMime();
+    const mime = recMime(video.videoWidth, video.videoHeight);
     if (!mime) { toast("This browser cannot record videos."); return; }
     let stream = null;
     try {
@@ -4363,19 +4366,35 @@
     }
     if (!stream) { toast("This browser cannot record videos."); return; }
     const h = video.videoHeight || 720;
-    let rec;
-    try {
+    // Our own recorder (record.js) where the browser can: every picture,
+    // unbroken sound. Else the browser's.
+    let rec = null, unwatch = null;
+    if (video.videoWidth && video.requestVideoFrameCallback) {
+      dcRec = { opening: true };
+      rec = await DCRecord.open({
+        width: video.videoWidth, height: h, fps: 60, quantizer: 26, sound: true, audioBitrate: 256000,
+        bitrate: h >= 1440 ? 24e6 : h >= 1080 ? 12e6 : h >= 720 ? 7e6 : 3e6,
+      });
+      dcRec = null;
+    }
+    if (rec) {
+      const own = (t) => { if (t.kind === "audio") rec.listen(t); };
+      stream.getTracks().forEach(own);
+      // The player went on to another file (an advert, the next video).
+      stream.onaddtrack = (e) => own(e.track);
+      unwatch = DCRecord.watch(video, rec, stream);
+    } else try {
       rec = new MediaRecorder(stream, {
         mimeType: mime,
         videoBitsPerSecond: h >= 1440 ? 16e6 : h >= 1080 ? 8e6 : h >= 720 ? 5e6 : 2.5e6,
-        audioBitsPerSecond: 160000,
+        audioBitsPerSecond: 256000,
       });
     } catch (e) {
       toast("This video can't be recorded: the site protects it.");
       return;
     }
     const chunks = [];
-    const st = { video, rec, chunks, mime, ms: 0, lastTick: 0, timer: 0, badge: null, stopped: false, listeners: [] };
+    const st = { video, rec, stream, unwatch, chunks, mime: unwatch ? rec.mimeType : mime, ms: 0, lastTick: 0, timer: 0, badge: null, stopped: false, listeners: [] };
     dcRec = st;
     const on = (ev, fn) => { video.addEventListener(ev, fn); st.listeners.push([ev, fn]); };
     const playing = () => !video.paused && !video.ended;
@@ -4439,7 +4458,7 @@
   }
   function stopRecording(discard) {
     const st = dcRec;
-    if (!st || st.stopped) return;
+    if (!st || st.stopped || st.opening) return;
     st.stopped = true;
     st.discard = !!discard;
     clearInterval(st.timer);
@@ -4454,7 +4473,9 @@
     if (st.finished) return;
     st.finished = true;
     if (dcRec === st) dcRec = null;
-    try { st.rec.stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+    if (st.unwatch) st.unwatch();
+    st.stream.onaddtrack = null;
+    try { st.stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
     if (st.discard || !st.chunks.length) {
       if (!st.discard) toast("Nothing was recorded: the video did not play.", { kind: "info" });
       return;
@@ -4621,11 +4642,14 @@
       },
     };
     const click = (el, fn) => el.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); fn(); }, true);
+    go.addEventListener("pointerenter", () => { DCRecord.warm(); });
     click(go, () => { startMeetRecording(); });
     click(pause, () => { if (meetRec) meetRec.togglePause(); });
     click(stop, () => { if (meetRec) meetRec.stop(); });
     // A tap on the chip (touch screens have no hover) opens or closes it.
-    click(bar, () => { bar.classList.toggle("open"); });
+    // Not while capturing: that came before Pause and Stop inside it, and
+    // took their clicks.
+    bar.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); bar.classList.toggle("open"); });
     host.__dc = ui;
     (document.body || document.documentElement).appendChild(host);
     ui.show("idle", "");
@@ -4682,7 +4706,7 @@
   // (MediaStreamTrackProcessor) where the browser can: no player that a
   // hidden tab pauses. Elsewhere a muted player of our own.
   function frameSource(track) {
-    const src = { frame: null, video: null, at: 0, w: 0, h: 0, stop() {}, image() { return this.frame || (this.w ? this.video : null); } };
+    const src = { frame: null, video: null, at: 0, w: 0, h: 0, onframe: null, stop() {}, image() { return this.frame || (this.w ? this.video : null); } };
     if (typeof MediaStreamTrackProcessor === "function") {
       try {
         const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
@@ -4697,6 +4721,7 @@
             src.at = performance.now();
             src.w = value.displayWidth;
             src.h = value.displayHeight;
+            if (src.onframe) { try { src.onframe(); } catch (e) { /* next frame */ } }
           }
         })().catch(() => {});
         src.stop = () => {
@@ -4715,6 +4740,7 @@
     src.video = v;
     const mark = () => {
       src.at = performance.now(); src.w = v.videoWidth; src.h = v.videoHeight;
+      if (src.onframe) { try { src.onframe(); } catch (e) { /* next frame */ } }
       if (v.requestVideoFrameCallback && src.video) v.requestVideoFrameCallback(mark);
     };
     if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(mark);
@@ -4752,14 +4778,19 @@
   // extension started) it falls back to recording the tab, into the same
   // fixed frame.
   async function startMeetRecording() {
-    if (meetRec) return;
+    if (meetRec || meetOpening) return;
+    meetOpening = true;
+    try { await openMeetRecording(); } finally { meetOpening = false; }
+  }
+  let meetOpening = false;
+  async function openMeetRecording() {
     const md = navigator.mediaDevices;
     if (!md || typeof MediaRecorder === "undefined" || typeof AudioContext === "undefined") {
       toast("This browser cannot record the meeting.", { kind: "info" });
       return;
     }
     // Made inside the click, so it may play at once.
-    const ac = new AudioContext();
+    const ac = new AudioContext({ sampleRate: 48000 });
     const tabMode = !callTracks().length;
     let display = null;
     if (tabMode) {
@@ -4789,7 +4820,8 @@
     // ---- sound: every voice, your microphone, a limiter ----
     const out = ac.createMediaStreamDestination();
     const limiter = ac.createDynamicsCompressor();
-    limiter.threshold.value = -12; limiter.knee.value = 6; limiter.ratio.value = 12;
+    // Only the loudest peaks: at -12 dB it squeezed ordinary voices too.
+    limiter.threshold.value = -3; limiter.knee.value = 3; limiter.ratio.value = 20;
     limiter.attack.value = 0.003; limiter.release.value = 0.25;
     const master = ac.createGain();
     master.gain.value = 0.95;
@@ -4918,44 +4950,72 @@
         }
       });
     }
-    // The picture leaves as a video track: written frame by frame where the
+    // Our own recorder (record.js) takes each picture as it is drawn. Without
+    // it the picture leaves as a video track: written frame by frame where the
     // browser can (MediaStreamTrackGenerator), else the canvas's own stream.
     let writer = null, outVideo = null;
-    if (typeof MediaStreamTrackGenerator === "function" && typeof VideoFrame === "function") {
+    const own = await DCRecord.open({ width: W, height: H, fps: 60, quantizer: 24, sound: true, bitrate: 8e6, audioBitrate: 192000 });
+    if (own) own.listen(out.stream.getAudioTracks()[0]);
+    else if (typeof MediaStreamTrackGenerator === "function" && typeof VideoFrame === "function") {
       try {
         const gen = new MediaStreamTrackGenerator({ kind: "video" });
         writer = gen.writable.getWriter();
         outVideo = gen;
       } catch (e) { writer = null; }
     }
-    if (!outVideo) outVideo = canvas.captureStream(FPS).getVideoTracks()[0];
-    const push = () => {
+    if (!own && !outVideo) outVideo = canvas.captureStream(FPS).getVideoTracks()[0];
+    const push = (at) => {
+      if (own) {
+        try { own.video(new VideoFrame(canvas, { timestamp: 0 }), at); } catch (e) { /* skip a frame */ }
+        return;
+      }
       if (!writer || (writer.desiredSize !== null && writer.desiredSize <= 0)) return;
-      try { writer.write(new VideoFrame(canvas, { timestamp: Math.round(performance.now() * 1000) })).catch(() => {}); } catch (e) { /* skip a frame */ }
+      try { writer.write(new VideoFrame(canvas, { timestamp: Math.round(at * 1000) })).catch(() => {}); } catch (e) { /* skip a frame */ }
     };
     // The clock runs on the sound card, not on page timers: a hidden tab
     // slows timers down to once a second (or a minute), never sound.
-    let lastDraw = 0, lastRefresh = 0;
+    // Cameras: 30 pictures a second on an even beat (each stamped with its
+    // beat, not with the moment a busy page got to it). A shared screen or a
+    // tab: each of its own pictures the moment it arrives, so none is shown
+    // twice or left out; the beat only steps in while it stands still.
+    const T0 = performance.now(), BEAT = 1000 / FPS;
+    let beat = -1, lastPush = -1e9, lastRefresh = 0, lead = null;
+    const paint = (at) => { lastPush = at; draw(); push(at); };
     const step = () => {
       const now = performance.now();
-      if (now - lastRefresh >= 1000) { lastRefresh = now; try { refresh(); } catch (e) { /* next time */ } }
-      if (now - lastDraw >= 1000 / FPS - 3) { lastDraw = now; try { draw(); push(); } catch (e) { /* next frame */ } }
+      if (now - lastRefresh >= 1000) {
+        lastRefresh = now;
+        try { refresh(); } catch (e) { /* next time */ }
+        const top = scene().share || null;
+        if (lead !== top) {
+          if (lead) lead.src.onframe = null;
+          lead = top;
+          if (lead) lead.src.onframe = () => { const t = performance.now(); if (t - lastPush >= 12) paint(t); };
+        }
+      }
+      const b = Math.floor((now - T0) / BEAT);
+      if (b <= beat) return;
+      beat = b;
+      if (lead && now - lastPush < 200) return;
+      try { paint(Math.max(T0 + b * BEAT, lastPush + 1)); } catch (e) { /* next frame */ }
     };
-    const ticker = ac.createScriptProcessor(1024, 1, 1);
-    const hush = ac.createGain();
+    // On a sound graph of its own: the recorded one is never held up by it.
+    const beatAc = new AudioContext();
+    const ticker = beatAc.createScriptProcessor(256, 1, 1);
+    const hush = beatAc.createGain();
     hush.gain.value = 0;
     ticker.onaudioprocess = step;
-    ticker.connect(hush); hush.connect(ac.destination);
+    ticker.connect(hush); hush.connect(beatAc.destination);
     const backup = setInterval(step, 1000 / FPS);
     try { if (ac.state !== "running") await ac.resume(); } catch (e) { /* plays when it can */ }
     refresh();
-    draw(); push();
+    paint(performance.now());
 
-    const stream = new MediaStream([outVideo, ...out.stream.getAudioTracks()]);
-    const mime = recMime();
-    let rec;
-    try {
-      rec = new MediaRecorder(stream, Object.assign(mime ? { mimeType: mime } : {}, { videoBitsPerSecond: 6000000, audioBitsPerSecond: 160000 }));
+    const stream = own ? null : new MediaStream([outVideo, ...out.stream.getAudioTracks()]);
+    const mime = recMime(W, H);
+    let rec = own;
+    if (!rec) try {
+      rec = new MediaRecorder(stream, Object.assign(mime ? { mimeType: mime } : {}, { videoBitsPerSecond: 6000000, audioBitsPerSecond: 192000 }));
     } catch (e) {
       rec = new MediaRecorder(stream);
     }
@@ -4970,7 +5030,7 @@
     // file from what it already has (all but the last few seconds).
     let line = null;
     try { line = api.runtime.connect({ name: "dcrec:" + recId }); } catch (e) { line = null; }
-    let toDisk = true, sentAny = false, sending = false, failures = 0;
+    let toDisk = true, sentAny = false, sending = false, failures = 0, written = 0;
     const b64 = (blob) => new Promise((res, rej) => {
       const r = new FileReader();
       r.onload = () => res(String(r.result).replace(/^data:[^,]*,/, ""));
@@ -4991,9 +5051,10 @@
       sending = true;
       try {
         const n = chunks.length;
-        const piece = n ? await b64(new Blob(chunks.slice(0, n))) : "";
-        const r = await ask({ type: "recChunk", fetchId: recId, chunk: piece, done: !!last, title: title || "", mime: rec.mimeType || mime });
-        if (r && r.ok) { chunks.splice(0, n); sentAny = true; failures = 0; return r; }
+        const blob = new Blob(chunks.slice(0, n));
+        const piece = n ? await b64(blob) : "";
+        const r = await ask({ type: "recChunk", fetchId: recId, chunk: piece, offset: written, done: !!last, title: title || "", mime: rec.mimeType || mime });
+        if (r && r.ok) { chunks.splice(0, n); written += blob.size; sentAny = true; failures = 0; return r; }
         failures++;
         // The app never answered: keep everything here from now on.
         if (!sentAny && failures >= 2) toDisk = false;
@@ -5027,11 +5088,11 @@
       for (const p of pics.values()) { try { p.src.stop(); } catch (e) { /* gone */ } }
       pics.clear();
       try { if (writer) writer.close().catch(() => {}); } catch (e) { /* closed */ }
-      try { outVideo.stop(); } catch (e) { /* stopped */ }
+      try { if (outVideo) outVideo.stop(); } catch (e) { /* stopped */ }
       // Only what this recorder opened itself: never the call's own tracks.
       try { if (display) display.getTracks().forEach((t) => t.stop()); } catch (e) { /* stopped */ }
       try { if (ownMic) ownMic.getTracks().forEach((t) => t.stop()); } catch (e) { /* stopped */ }
-      try { ac.close(); } catch (e) { /* closed */ }
+      try { ac.close(); beatAc.close(); } catch (e) { /* closed */ }
     };
     rec.onstop = async () => {
       cleanUp();
@@ -5078,7 +5139,9 @@
     };
     // Chrome's own "Stop sharing" (tab recording) ends the recording and saves it.
     if (display) display.getVideoTracks().forEach((t) => t.addEventListener("ended", () => { if (meetRec) meetRec.stop(); }));
+    rec.onerror = () => { if (meetRec) meetRec.stop(); };
     rec.start(1000);
+    if (own) paint(performance.now());
     bar.show("rec", "REC 0:00");
     toast(tabMode
       ? "Recording this tab (this page was open before the recorder could see the call: reload it next time for a clean recording). Stop saves it. Let the others know you are recording."

@@ -56,6 +56,26 @@ pub fn bind_ip() -> Result<Option<IpAddr>, String> {
         .ok_or_else(|| format!("the network adapter \"{name}\" {NOT_CONNECTED}"))
 }
 
+/// The adapters ticked under "Use several networks at once" (`net_share`,
+/// names with "|" between) that are connected now; fewer than two, or an
+/// adapter lock, and there is nothing to share.
+pub fn shared() -> Vec<(String, IpAddr)> {
+    if !chosen().is_empty() {
+        return Vec::new();
+    }
+    let v = ticked(&crate::model::ui_pref_str("net_share", ""), adapters());
+    if v.len() < 2 { Vec::new() } else { v }
+}
+
+fn ticked(pref: &str, all: Vec<(String, IpAddr)>) -> Vec<(String, IpAddr)> {
+    all.into_iter().filter(|(n, ip)| usable(ip) && pref.split('|').any(|p| p == n)).collect()
+}
+
+/// An address the network gave out (169.254.x.x means none did).
+pub fn usable(ip: &IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v) if !v.is_link_local() && !v.is_unspecified())
+}
+
 /// DNS choices: (key saved in ui.json, name shown in Settings).
 pub const DNS_CHOICES: [(&str, &str); 7] = [
     ("system", "System's DNS"),
@@ -157,6 +177,15 @@ pub fn status_line() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_ticked_and_connected_networks_share() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let all = vec![("Wi-Fi".to_string(), ip("192.168.0.4")), ("Ethernet".to_string(), ip("169.254.1.2")), ("USB".to_string(), ip("10.0.0.2"))];
+        let names = |p: &str| ticked(p, all.clone()).into_iter().map(|a| a.0).collect::<Vec<_>>();
+        assert_eq!(names("Wi-Fi|Ethernet|USB"), ["Wi-Fi", "USB"]);
+        assert!(names("").is_empty() && names("Wi").is_empty());
+    }
 
     #[test]
     fn every_encrypted_choice_has_ipv4_servers() {

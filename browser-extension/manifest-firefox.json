@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "__MSG_extName__",
   "default_locale": "en",
-  "version": "0.11.51",
+  "version": "0.11.58",
   "description": "__MSG_extDescription__",
   "permissions": [
     "activeTab",
@@ -41,6 +41,7 @@
       ],
       "js": [
         "rank.js",
+        "record.js",
         "content.js"
       ],
       "all_frames": true,

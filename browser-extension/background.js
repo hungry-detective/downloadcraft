@@ -11,7 +11,7 @@ let lastFallbackError = "";
 // Must match manifest version + content.js EXT_VER. Tabs running an older
 // content script are rejected with a "reload the tab" error instead of
 // failing mysteriously (their extension APIs are gone after a reload).
-const EXT_VER = "0.11.51";
+const EXT_VER = "0.11.58";
 
 // Promise-style calls (the `await api.*` ones below) go through this handle so
 // one file serves both engines: Firefox exposes the promise-returning
@@ -40,6 +40,10 @@ function hostSend(msg) {
   if (typeof DCBridge !== "undefined") return DCBridge.send(msg);
   return api.runtime.sendNativeMessage(HOST, msg);
 }
+// A piece of a call's recording, always through a host of its own: apps up to
+// 0.12.4 answer it without the request's number, so on the live port it timed
+// out and was sent (and written) a second time.
+function sendPiece(msg) { return api.runtime.sendNativeMessage(HOST, msg); }
 // Start the live link now: the start-up ping below already goes through it.
 if (typeof DCBridge !== "undefined") DCBridge.start(HOST);
 
@@ -1094,7 +1098,7 @@ async function refreshTab(t) {
   try {
     await api.scripting.executeScript({
       target: { tabId: t.id },
-      files: ["rank.js", "content.js"],
+      files: ["rank.js", "record.js", "content.js"],
     });
     // Page reader: catches what the open tab loads from now on.
     await api.scripting.executeScript({ target: { tabId: t.id, allFrames: true }, files: ["page-relay.js"] });
@@ -1694,16 +1698,46 @@ try {
     port.onMessage.addListener((m) => { if (m && typeof m === "object") info = Object.assign(info, m); });
     port.onDisconnect.addListener(() => {
       if (info.finished) return;
-      hostSend({ type: "recChunk", fetchId: id, chunk: "", done: true, title: info.title || "Meeting", mime: info.mime || "" }).catch(() => {});
+      sendPiece({ type: "recChunk", fetchId: id, chunk: "", done: true, title: info.title || "Meeting", mime: info.mime || "" }).catch(() => {});
     });
   });
 } catch (e) { /* no ports */ }
+
+// Files a page makes itself (blob: and data: links: ChatGPT, Gemini, Mega,
+// "export" buttons) have no address the app could fetch. The browser saves
+// them, which takes a moment, and the app then takes the finished file into
+// its own folder and list. Without the app the file stays where it is.
+function pageMadeFile(d, cfg) {
+  if (!d || !cfg.autoCapture || d.state !== "complete" || !d.filename) return false;
+  const url = String(d.finalUrl || d.url || "");
+  if (!/^(blob|data):/i.test(url) || skipped(url) || skipped(d.url)) return false;
+  if (d.byExtensionId) return false; // ours, or another extension's own file
+  if (/\[recording\]/i.test(d.filename)) return false; // "Record this video" tidies its own
+  const site = url.startsWith("blob:http") ? url.slice(5) : (d.referrer || "");
+  if (site && hostBlocked(site, cfg.blockHosts)) return false;
+  if (!typeAllowed(cfg, d.filename, "")) return false;
+  const min = Math.max(0, parseInt(cfg.minSizeKB, 10) || 0) * 1024;
+  const size = d.fileSize || d.totalBytes || 0;
+  return !(min > 0 && size > 0 && size < min);
+}
+try {
+  chrome.downloads.onChanged.addListener(async (delta) => {
+    if (!delta.state || delta.state.current !== "complete") return;
+    try {
+      const [d] = await api.downloads.search({ id: delta.id });
+      if (!pageMadeFile(d, await settings())) return;
+      const page = /^https?:/i.test(d.referrer || "") ? d.referrer : null;
+      const r = await hostSend({ type: "record", action: "take", filename: d.filename, pageUrl: page });
+      if (r && r.type !== "error" && !r.error) await api.downloads.erase({ id: d.id });
+    } catch (e) { /* app not installed: the browser's file stays */ }
+  });
+} catch (e) { /* downloads API unavailable */ }
 
 // ---- popup / content-script messages ----
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // A meeting recording written to disk by the app as it is made.
   if (msg && msg.type === "recChunk" && typeof msg.fetchId === "string") {
-    hostSend({ type: "recChunk", fetchId: msg.fetchId, chunk: msg.chunk || "", done: !!msg.done, title: msg.title || "", mime: msg.mime || "", action: msg.action || null, pageUrl: (sender && sender.tab && sender.tab.url) || null })
+    sendPiece({ type: "recChunk", fetchId: msg.fetchId, chunk: msg.chunk || "", offset: Number.isInteger(msg.offset) ? msg.offset : undefined, done: !!msg.done, title: msg.title || "", mime: msg.mime || "", action: msg.action || null, pageUrl: (sender && sender.tab && sender.tab.url) || null })
       .then((r) => sendResponse(r || { ok: false }), (e) => sendResponse({ ok: false, error: String((e && e.message) || e) }));
     return true;
   }
@@ -1772,7 +1806,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               chrome.scripting && chrome.scripting.executeScript) {
             await api.scripting.executeScript({
               target: { tabId: sender.tab.id },
-              files: ["rank.js", "content.js"],
+              files: ["rank.js", "record.js", "content.js"],
             });
             return {
               ok: false,

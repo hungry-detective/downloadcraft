@@ -36,6 +36,23 @@ are kept in the script's header.
 
 - Source: https://github.com/yt-dlp/ejs
 
+## yt-dlp — Unlicense (public domain)
+
+The app downloads yt-dlp (as a separate program) when a site needs it. The
+Android app downloads its zip the same way and runs it with the Python below.
+
+- Source: https://github.com/yt-dlp/yt-dlp
+
+## Python — PSF License Version 2 (Android app only)
+
+The Android app holds the CPython interpreter and its standard library
+(© Python Software Foundation), python.org's own Android build, with OpenSSL
+(Apache-2.0) and the libraries that build lists (bzip2, libffi, xz, zstd;
+SQLite is left out). Its licence is in the library's `LICENSE.txt`.
+
+- Source: https://www.python.org/downloads/android/
+- License: https://docs.python.org/3/license.html
+
 ## Material Icons font — Apache License 2.0
 
 `assets/fonts/MaterialIcons-Regular.ttf` (© Google) is bundled for UI glyphs.

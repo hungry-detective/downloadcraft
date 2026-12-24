@@ -150,6 +150,22 @@ impl Drop for Leave {
     }
 }
 
+/// The finished torrents still being shared, by download: `true` = stop.
+static SHARING: std::sync::Mutex<Vec<(String, Arc<std::sync::atomic::AtomicBool>)>> = std::sync::Mutex::new(Vec::new());
+
+/// A row that is removed stops sharing too: the torrent kept its files open
+/// (and its place in the session) for up to a day after they were deleted.
+pub fn stop_sharing(log: &str) {
+    if let Ok(mut s) = SHARING.lock() {
+        s.retain(|(l, stop)| {
+            if l == log {
+                stop.store(true, Ordering::SeqCst);
+            }
+            l != log
+        });
+    }
+}
+
 fn set_phase(shared: &SharedState, s: &str) {
     if let Ok(mut p) = shared.phase.lock() {
         if *p != s {
@@ -369,10 +385,15 @@ pub async fn download(url: &str, dest: &Path, shared: Arc<SharedState>, log: &st
         leave.keep();
         let (session, handle, goal) = (session.clone(), handle.clone(), (total as f64 * ratio) as u64);
         crate::engine::job_log_pub(log, format!("torrent: sharing until {goal} bytes are uploaded (ratio {ratio})"));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        stop_sharing(log);
+        if let Ok(mut s) = SHARING.lock() {
+            s.push((log.to_string(), stop.clone()));
+        }
         tokio::spawn(async move {
             let until = std::time::Instant::now() + seed_for;
-            while handle.stats().uploaded_bytes < goal && std::time::Instant::now() < until {
-                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            while handle.stats().uploaded_bytes < goal && std::time::Instant::now() < until && !stop.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
             let _ = session.delete(id.into(), false).await;
         });

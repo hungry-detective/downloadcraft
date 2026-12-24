@@ -73,7 +73,7 @@ final class StorageSheet {
     /** A folder of the user's own; {@code now} is its name when it is the one in use. */
     void folder(String now) {
         boolean inUse = !now.isEmpty();
-        row(R.drawable.ic_b_folder, "Choose a folder", inUse ? "Now: " + now : "Pick your own, inside Download", inUse, -1);
+        row(R.drawable.ic_b_folder, "Choose a folder", inUse ? "Now: " + now : "On the phone, a card or a USB drive", inUse, -1);
     }
 
     private void row(int res, String name, String sub, boolean inUse, float full) {

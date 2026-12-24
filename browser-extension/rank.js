@@ -1050,7 +1050,27 @@
     return "";
   }
 
-  const DCRank = { isScreenVideo, fitRect, gridCells, tileNameFrom, fitPlayer, hlsInfo,episodeFromUrl, episodeFromText, episodeTitle, showName, mp4Info, fbVideos, fbPathOf, countVideos, socialSite, socialPostUrl, pickHeight, attachmentDownload, videoDismissKey, directDownloadLink, addDirectExtensions, hideDownloadUI, playerEvidence, playlistReferences, samePlayer, completePlaylist, isVimeoAdaptive, isVimeoFragment, vimeoVideoPage, isPlaylistUrl, isSegmentUrl, canonicalUrl, kindOf, scoreMedia, classifyResponse, sniffBytes, forwardHeaders, extOf, dispositionFilename, collapseDupes, fmtDur, panelTokens, dcThemeMode, dcSetTheme, paintDcPanel };
+  // YouTube's sound tracks without the dubs. A dub into the viewer's language
+  // is its "default" there, so the original (id "bn.4") wins when it is named;
+  // nor the levelled ("isDrc") and boosted-voice copies.
+  function ownSounds(formats) {
+    const sounds = (formats || []).filter((f) => f && String(f.mimeType || "").startsWith("audio/"));
+    const plain = (f) => !f.isDrc && !/CgJ2YhIBM|J2YhIBMQ/.test(String(f.xtags || ""));
+    const own = sounds.filter((f) => f.audioTrack && /\.4$/.test(String(f.audioTrack.id || "")));
+    if (own.length) return own.some(plain) ? own.filter(plain) : own;
+    return sounds.filter((f) => !(f.audioTrack && f.audioTrack.audioIsDefault === false));
+  }
+
+  // The lowest H.264 level (as its number: 40 is "4.0") that holds w x h
+  // pictures at fps: the standard's limits, in 16x16 blocks.
+  function avcLevel(w, h, fps) {
+    const size = Math.ceil(w / 16) * Math.ceil(h / 16), rate = size * fps;
+    for (const [level, most, perSecond] of [[31, 3600, 108000], [40, 8192, 245760], [42, 8704, 522240], [51, 36864, 983040], [52, 36864, 2073600]]) {
+      if (size <= most && rate <= perSecond) return level;
+    }
+    return 62;
+  }
+  const DCRank = { avcLevel, ownSounds, isScreenVideo, fitRect, gridCells, tileNameFrom, fitPlayer, hlsInfo,episodeFromUrl, episodeFromText, episodeTitle, showName, mp4Info, fbVideos, fbPathOf, countVideos, socialSite, socialPostUrl, pickHeight, attachmentDownload, videoDismissKey, directDownloadLink, addDirectExtensions, hideDownloadUI, playerEvidence, playlistReferences, samePlayer, completePlaylist, isVimeoAdaptive, isVimeoFragment, vimeoVideoPage, isPlaylistUrl, isSegmentUrl, canonicalUrl, kindOf, scoreMedia, classifyResponse, sniffBytes, forwardHeaders, extOf, dispositionFilename, collapseDupes, fmtDur, panelTokens, dcThemeMode, dcSetTheme, paintDcPanel };
   g.DCRank = DCRank;
   if (typeof module !== "undefined" && module.exports) module.exports = DCRank;
 })(typeof globalThis !== "undefined" ? globalThis : this);

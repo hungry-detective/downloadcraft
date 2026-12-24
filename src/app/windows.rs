@@ -92,6 +92,13 @@ impl CraftApp {
                 self.update_status = m.clone();
                 self.update_asset = asset;
                 self.update_found = found;
+                if std::mem::take(&mut self.update_back) {
+                    self.push_log(m.clone());
+                    if self.update_asset.is_some() {
+                        self.update_auto = true;
+                        self.start_self_update();
+                    }
+                }
                 if m.starts_with("Update available") {
                     self.push_log(m.clone());
                 }
@@ -115,7 +122,7 @@ impl CraftApp {
                 // version once no download is running.
                 let portable = cfg!(windows) && crate::selfupdate::portable_dir().is_some();
                 let auto = crate::model::ui_pref_bool("update_auto", true);
-                if found && portable && auto && self.update_asset.is_some() && self.selfupd_rx.is_none() {
+                if found && portable && auto && m.starts_with("Update available") && self.update_asset.is_some() && self.selfupd_rx.is_none() {
                     self.push_log("Installing the update in the background…");
                     self.update_auto = true;
                     self.start_self_update();
@@ -179,6 +186,7 @@ impl CraftApp {
             if self.add_file.trim().is_empty()
                 || self.add_file == self.add_file_auto
                 || old_auto.as_deref() == Some(self.add_file.as_str())
+                || crate::model::is_fallback_filename(&self.add_file)
             {
                 self.add_file = filename_from_url(self.add_url.trim());
                 self.add_file_auto = self.add_file.clone();
@@ -208,7 +216,8 @@ impl CraftApp {
                 // link) is a name the dialog chose itself too: a pasted
                 // YouTube link kept its id instead of the video's title,
                 // even after refresh.
-                let from_link = self.add_file == filename_from_url(self.add_url.trim());
+                // So is "download_<time>.bin", for a link without a name.
+                let from_link = self.add_file == filename_from_url(self.add_url.trim()) || crate::model::is_fallback_filename(&self.add_file);
                 if self.add_file.trim().is_empty() || self.add_file == self.add_file_auto || from_link {
                     self.add_file = crate::model::apply_rename_template(
                         &self.rename_template,
@@ -226,8 +235,7 @@ impl CraftApp {
         // "add_window": false keeps it inside the main window.
         if add_in_window() {
             static ADD_WIN_ADV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            let adv_h = if self.add_adv { DM_PANEL_H + 14.0 } else { 0.0 };
-            let size = egui::vec2(DM_W, DM_H + adv_h);
+            let size = egui::vec2(DM_W, DM_H + self.add_extra_h());
             // Centred on the main window when it opens; where the user
             // moves it after that.
             let pos = {
@@ -269,6 +277,16 @@ impl CraftApp {
                 if (wctx.zoom_factor() - self.ui_scale).abs() > 0.001 {
                     wctx.set_zoom_factor(self.ui_scale);
                 }
+                // The window is made at the interface size of that moment. When
+                // it changes (or is only read after the window opened), the
+                // window would stay small with its contents cut off.
+                static MADE_AT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let zoom = wctx.zoom_factor();
+                if drawn == 0 {
+                    MADE_AT.store(zoom.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                } else if MADE_AT.swap(zoom.to_bits(), std::sync::atomic::Ordering::Relaxed) != zoom.to_bits() {
+                    wctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                }
                 if self.add_focus_req {
                     self.add_focus_req = false;
                     focus_field(wctx, "add_url");
@@ -295,8 +313,11 @@ impl CraftApp {
                         wctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
                     }
                 }
+                // The list behind it is not this window's.
+                let list = self.list_view.take();
                 self.add_dialog_body(wctx, true);
                 self.process_hits(wctx);
+                self.list_view = list;
                 std::mem::swap(&mut self.man, &mut self.add_man);
             });
             self.hits = main_hits;
@@ -905,6 +926,7 @@ impl CraftApp {
                 let mut desc = item.description.clone();
                 let mut user = item.username.clone();
                 let mut pass = item.password.clone();
+                let mut proxy = item.proxy.clone();
                 if self.det_start_draft.0 != item.id {
                     self.det_start_draft = (item.id, item.start_at.clone());
                 }
@@ -1410,6 +1432,14 @@ impl CraftApp {
                                         },
                                     );
                                 });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    dp_lbl(ui, "Proxy");
+                                    let w = ui.available_width();
+                                    let r = dp_input(ui, "det_proxy", &mut proxy, "host:port, socks5://… or direct (empty = Settings)", w, false, false);
+                                    self.hits.push((HitKind::Field("det_proxy"), r));
+                                });
                                 }
                             });
 
@@ -1492,6 +1522,10 @@ impl CraftApp {
                     }
                     if d.username != user {
                         d.username = user;
+                        dirty = true;
+                    }
+                    if d.proxy != proxy {
+                        d.proxy = proxy;
                         dirty = true;
                     }
                     if d.password != pass {

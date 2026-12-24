@@ -156,3 +156,62 @@ test('a proxy that turns the app away: the browser keeps its download',async()=>
   await vm.runInContext('captureBrowserDownload('+JSON.stringify(item)+')',h.context);
   assert.equal(h.calls.length,0);
 });
+test('a file the page made itself is taken by the app once saved, and only then leaves the browser list',()=>{
+  const context={skipped:()=>false,hostBlocked:(u,l)=>!!l&&u.includes(l),typeAllowed:(c,n)=>!c.captureTypes||n.endsWith(c.captureTypes),String,Math,parseInt};
+  vm.createContext(context);
+  vm.runInContext(source.slice(source.indexOf('function pageMadeFile('),source.indexOf('// ---- popup / content-script messages ----')).split('\ntry {')[0],context);
+  const on={autoCapture:true,minSizeKB:0};
+  const d={id:1,state:'complete',url:'blob:https://chatgpt.com/1',filename:'C:/d/a.pdf',fileSize:5000};
+  const ask=(x,cfg)=>context.pageMadeFile({...d,...x},{...on,...cfg});
+  assert.equal(ask({}),true);
+  assert.equal(ask({url:'data:text/csv,a'}),true);
+  assert.equal(ask({url:'https://h/a.pdf'}),false);
+  assert.equal(ask({state:'interrupted'}),false);
+  assert.equal(ask({byExtensionId:'me'}),false);
+  assert.equal(ask({filename:'C:/d/x [recording].mp4'}),false);
+  assert.equal(ask({},{autoCapture:false}),false);
+  assert.equal(ask({},{blockHosts:'chatgpt.com'}),false);
+  assert.equal(ask({},{captureTypes:'zip'}),false);
+  assert.equal(ask({},{minSizeKB:10}),false);
+});
+
+test('a notice that has gone takes no clicks from the page under it', () => {
+  const src = require('node:fs').readFileSync(__dirname + '/content.js', 'utf8');
+  const rule = (name) => src.match(new RegExp('\\n\\s*' + name.replace(/\./g, '\\.') + '\\{([^}]*)\\}'))[1];
+  assert.match(rule('.card'), /visibility:hidden/);
+  assert.doesNotMatch(rule('.card'), /pointer-events:auto/);
+  assert.match(rule('.card.on'), /visibility:visible;pointer-events:auto/);
+});
+
+test("the call recorder's chip leaves clicks to its Pause and Stop buttons", () => {
+  const src = require('node:fs').readFileSync(__dirname + '/content.js', 'utf8');
+  const from = src.indexOf('const click = (el, fn) =>'), to = src.indexOf('host.__dc = ui;', from);
+  // The least of a page: a click goes down to its button (capture), then up.
+  const el = (parent) => ({
+    parent, down: [], up: [], open: 0,
+    classList: { toggle() { bar.open++; } },
+    addEventListener(k, f, capture) { if (k === 'click') (capture ? this.down : this.up).push(f); },
+  });
+  const press = (target) => {
+    const path = []; for (let e = target; e; e = e.parent) path.push(e);
+    let going = true;
+    const ev = { preventDefault() {}, stopPropagation() { going = false; } };
+    for (const e of [...path].reverse()) { if (going) e.down.forEach((f) => f(ev)); }
+    for (const e of path) { if (going) e.up.forEach((f) => f(ev)); }
+  };
+  const bar = el(null), go = el(null), more = el(bar), pause = el(more), stop = el(more), did = [];
+  const meetRec = { togglePause: () => did.push('pause'), stop: () => did.push('stop') };
+  new Function('go', 'bar', 'pause', 'stop', 'meetRec', 'startMeetRecording', 'DCRecord', src.slice(from, to))(go, bar, pause, stop, meetRec, () => did.push('start'), {});
+  press(go); press(pause); press(stop);
+  assert.deepEqual(did, ['start', 'pause', 'stop']);
+  assert.equal(bar.open, 0);
+  press(bar);
+  assert.equal(bar.open, 1);
+});
+
+test("a call recording's pieces never go through the live port", () => {
+  // It sends a message again when no answer comes in time.
+  const src = require('node:fs').readFileSync(__dirname + '/background.js', 'utf8');
+  assert.equal((src.match(/sendPiece\(\{ type: "recChunk"/g) || []).length, 2);
+  assert.doesNotMatch(src, /hostSend\(\{ type: "recChunk"/);
+});

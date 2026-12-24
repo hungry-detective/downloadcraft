@@ -114,6 +114,7 @@ pub fn install_ffmpeg() -> Result<PathBuf> {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700))?;
             }
+            crate::platform::unquarantine(&target);
             if !check_tool(&target, name) {
                 return Err(anyhow!(
                     "Downloaded {name} could not run on this computer; previous tools retained"

@@ -86,8 +86,18 @@ pub fn new_code() -> String {
 /// The phone's scanner reads it and pairs without typing.
 /// Where a file sent from another device goes: the save folder, in its
 /// category folder (Video, Music, ...) when that option is on, like downloads.
+pub(crate) fn folder_for(name: &str) -> std::path::PathBuf {
+    sent_dir(&crate::confirm::load_prefs(), name).into()
+}
+
 fn sent_dir(prefs: &crate::confirm::UiPrefs, name: &str) -> String {
     let mut dir = std::path::PathBuf::from(&prefs.save_dir);
+    // A card's folder the app cannot write to itself: received files stay on
+    // the phone's storage.
+    #[cfg(target_os = "android")]
+    if crate::android::tree_holds(&dir) {
+        dir = crate::android::downloads_dir().map(Into::into).unwrap_or(dir);
+    }
     if prefs.category_folders && !name.trim().is_empty() {
         dir.push(crate::model::category_of(name));
     }

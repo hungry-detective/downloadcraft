@@ -315,3 +315,14 @@ describe("mp4Info", () => {
     assert.equal(DCRank.mp4Info(new TextEncoder().encode("<html>encv</html>")), null);
   });
 });
+
+it("YouTube: the original sound is taken, not the dub", () => {
+  const { ownSounds } = require("./rank.js");
+  const t = (id, def, more) => ({ mimeType: "audio/mp4", audioTrack: { id, audioIsDefault: def }, ...more });
+  const list = [{ mimeType: "video/mp4" }, t("en-US.10", true), t("bn.4", false, { isDrc: true }),
+    t("bn.4", false, { n: 1, xtags: "ChEKBWFjb250EghvcmlnaW5hbAoKCgRsYW5nEgJibg" }),
+    t("bn.4", false, { xtags: "ChEKBWFjb250EghvcmlnaW5hbAoKCgRsYW5nEgJibgoHCgJ2YhIBMQ" })];
+  assert.deepStrictEqual(ownSounds(list).map((f) => f.n), [1]);
+  assert.strictEqual(ownSounds([t("en.3", false), t("es.4x", true)]).length, 1);
+  assert.strictEqual(ownSounds([{ mimeType: "audio/webm" }]).length, 1);
+});

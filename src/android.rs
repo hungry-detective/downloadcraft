@@ -56,6 +56,16 @@ fn app_lock() -> Option<std::sync::MutexGuard<'static, AppCell>> {
     APP.get().map(|a| a.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// A file that came inside the app (its assets).
+pub fn asset(name: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let app = ANDROID_APP.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    let name = std::ffi::CString::new(name).ok()?;
+    let mut out = Vec::new();
+    app.asset_manager().open(&name)?.read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
 /// Ask the Java side (`Platform.call(name, args)`); `None` = no, or not possible.
 pub fn call(name: &str, args: &[&str]) -> Option<String> {
     dcjni::call(name, args)
@@ -79,6 +89,49 @@ pub fn open_folder(path: &std::path::Path) -> bool {
 /// The built-in browser (at `url`, or where it was).
 pub fn open_browser(url: &str) {
     let _ = call("browser", &[url]);
+}
+
+/// The app browser's YouTube cookies, when somebody is signed in there.
+pub fn youtube_cookies() -> Option<String> {
+    let c = call("cookie", &["https://www.youtube.com/"])?;
+    // Visitors have cookies too; these come only with an account.
+    let signed_in = c.split(';').any(|p| ["LOGIN_INFO=", "SAPISID=", "__Secure-3PSID="].iter().any(|n| p.trim().starts_with(n)));
+    signed_in.then_some(c)
+}
+
+/// The biggest AV1 picture (its shorter side) this phone's chip plays; 0 = none.
+pub fn plays_av1() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| call("plays_av1", &[]).and_then(|s| s.parse().ok()).unwrap_or(0))
+}
+
+/// A folder the user picked that Android opens only through its document
+/// interface (a card or USB drive), or something inside one.
+pub fn tree_holds(path: &std::path::Path) -> bool {
+    call("tree_holds", &[&path.to_string_lossy()]).is_some_and(|r| r == "1")
+}
+
+/// Whether a file is there, by path or in a picked folder.
+pub fn there(path: &std::path::Path) -> bool {
+    path.exists() || call("tree_there", &[&path.to_string_lossy()]).is_some_and(|r| r == "1")
+}
+
+/// Copy a finished file into a picked folder; the name it got there.
+pub fn tree_put(from: &std::path::Path, dir: &str) -> Result<String, String> {
+    match call("tree_put", &[&from.to_string_lossy(), dir]) {
+        Some(r) if r.starts_with("error: ") => Err(r["error: ".len()..].to_string()),
+        Some(r) if !r.is_empty() => Ok(r),
+        _ => Err("Android did not answer".into()),
+    }
+}
+
+pub fn tree_delete(path: &std::path::Path) -> bool {
+    call("tree_delete", &[&path.to_string_lossy()]).is_some_and(|r| r == "1")
+}
+
+/// The app's own folder in Download, where the app writes directly.
+pub fn downloads_dir() -> Option<String> {
+    call("downloads_dir", &[]).filter(|d| !d.is_empty())
 }
 
 /// Free and total bytes where `path` is.
@@ -427,7 +480,7 @@ fn background() {
         let done = g.0.droid_finished();
         drop(g);
         // The browser offers the paired computers too.
-        let pcs: Vec<String> = crate::sendto::computers().into_iter().map(|c| format!("{}\t{}", c.name.replace(['\t', '\n'], " "), c.address)).collect();
+        let pcs: Vec<String> = crate::sendto::computers().into_iter().filter(|c| crate::sendto::link_seen(c) != crate::sendto::Link::Forgotten).map(|c| format!("{}\t{}", c.name.replace(['\t', '\n'], " "), c.address)).collect();
         let pcs = Some(pcs.join("\n"));
         if pcs != pcs_sig {
             let _ = call("pcs", &[pcs.as_deref().unwrap_or("")]);

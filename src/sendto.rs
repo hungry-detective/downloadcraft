@@ -126,11 +126,11 @@ pub fn pair(address: &str, code: &str, name: &str) -> Result<Computer> {
     let host = address.split("://").nth(1).unwrap_or(&address).split(':').next().unwrap_or("").to_string();
     // The name typed here, else the name the computer gives itself, else its address.
     let name = if !name.trim().is_empty() { name.trim().to_string() } else if !their_name.is_empty() { their_name } else { host };
-    let c = Computer { name, address: address.clone(), token };
+    let again = AGAIN.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|(at, _)| at.elapsed().as_secs() < 600).map(|(_, k)| k);
     let mut v = computers();
-    v.retain(|x| x.address != address);
-    v.push(c.clone());
+    let c = renew(&mut v, Computer { name, address, token }, again.as_deref(), |x| link_seen(x) == Link::Forgotten);
     save(&v);
+    note_link(&c.token, Link::Connected);
     Ok(c)
 }
 
@@ -205,55 +205,105 @@ pub fn discover() -> Vec<(String, String)> {
 enum There {
     /// The paired device: it proved that it knows our key.
     Ours,
-    /// A version before 0.12.4, which cannot prove it.
-    Older,
-    /// Something else, or a device that forgot this one.
-    Other,
+    /// A Download Craft that does not know our key.
+    Stranger,
     Nobody,
 }
 
-/// Who is at `address`? The key itself is not sent.
+/// How a paired device stands right now.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Link {
+    /// Not looked at yet.
+    Unknown,
+    Connected,
+    /// Off, asleep, on another network, or its Remote control is off.
+    Away,
+    /// It is there, but forgot this one (removed there, or its app or
+    /// settings were set up anew): only pairing again helps.
+    Forgotten,
+}
+
+/// Who is at `address`? The key itself is not sent, except to a version
+/// before 0.12.4, which cannot prove that it knows it: that one is asked for
+/// its list, which it refuses to a device it does not know.
 fn there(address: &str, token: &str) -> There {
     let nonce = format!("{:032x}", rand::random::<u128>());
     block(async {
         let c = reqwest::Client::builder().danger_accept_invalid_certs(true).connect_timeout(std::time::Duration::from_secs(3)).timeout(std::time::Duration::from_secs(5)).build()?;
         let Ok(r) = c.get(format!("{address}/api/who?n={nonce}")).send().await else { return Ok(There::Nobody) };
         if r.status().as_u16() == 404 {
-            return Ok(There::Older);
+            let Ok(r) = c.get(format!("{address}/api/list")).header("Authorization", format!("Bearer {token}")).send().await else { return Ok(There::Nobody) };
+            return Ok(match r.status().as_u16() {
+                200 => There::Ours,
+                401 => There::Stranger,
+                _ => There::Nobody,
+            });
         }
         let v: serde_json::Value = r.json().await.unwrap_or_default();
+        if v["app"] != "download_craft" {
+            return Ok(There::Nobody);
+        }
         let mine = crate::remote::proof_of(token, &nonce);
         let known = v["proofs"].as_array().is_some_and(|p| p.iter().any(|x| x.as_str() == Some(mine.as_str())));
-        Ok(if known { There::Ours } else { There::Other })
+        Ok(if known { There::Ours } else { There::Stranger })
     })
     .unwrap_or(There::Nobody)
 }
 
-/// A paired device where it is now: routers hand out new addresses, so one
-/// that is not at its saved address is looked for on the network, and the
-/// new address is saved. Takes about 2 s when it has to look.
-pub fn reach(to: &Computer) -> Computer {
-    reach_among(to, discover, there, |old, new| {
+/// A paired device where it is now, and how it stands: routers hand out new
+/// addresses, so one that is not at its saved address is looked for on the
+/// network, and the new address is saved. Takes about 2 s when it has to look.
+pub fn look(to: &Computer) -> (Computer, Link) {
+    let r = look_among(to, discover, there, |old, new| {
         let mut v = computers();
         if let Some(c) = v.iter_mut().find(|c| c.address == old && c.token == to.token) {
             c.address = new.to_string();
             save(&v);
         }
-    })
+    });
+    note_link(&to.token, r.1);
+    r
 }
 
-fn reach_among(to: &Computer, find: impl FnOnce() -> Vec<(String, String)>, there: impl Fn(&str, &str) -> There, moved: impl FnOnce(&str, &str)) -> Computer {
-    if matches!(there(&to.address, &to.token), There::Ours | There::Older) {
-        return to.clone();
+/// [`look`], when only the address matters.
+pub fn reach(to: &Computer) -> Computer {
+    look(to).0
+}
+
+/// [`look`] before sending: no use trying one that would refuse it.
+fn reach_to_send(to: &Computer) -> Result<Computer> {
+    let (to, link) = look(to);
+    if link == Link::Forgotten {
+        return Err(anyhow!(pair_again_text(&to.name)));
+    }
+    Ok(to)
+}
+
+pub fn pair_again_text(name: &str) -> String {
+    format!("{name} does not recognise this device any more. Pair the two again.")
+}
+
+fn look_among(to: &Computer, find: impl FnOnce() -> Vec<(String, String)>, there: impl Fn(&str, &str) -> There, moved: impl FnOnce(&str, &str)) -> (Computer, Link) {
+    let first = there(&to.address, &to.token);
+    if first == There::Ours {
+        return (to.clone(), Link::Connected);
     }
     // Only one that proves it knows our key: a name can be anyone's.
-    match find().into_iter().find(|(_, a)| *a != to.address && there(a, &to.token) == There::Ours) {
-        Some((_, address)) => {
-            moved(&to.address, &address);
-            Computer { address, ..to.clone() }
+    let mut stranger = first == There::Stranger;
+    for (name, address) in find() {
+        if address == to.address {
+            continue;
         }
-        None => to.clone(),
+        match there(&address, &to.token) {
+            There::Ours => {
+                moved(&to.address, &address);
+                return (Computer { address, ..to.clone() }, Link::Connected);
+            }
+            There::Stranger if name == to.name => stranger = true,
+            _ => {}
+        }
     }
+    (to.clone(), if stranger { Link::Forgotten } else { Link::Away })
 }
 
 /// Keeps the saved addresses right: a little after the start, then now and
@@ -273,27 +323,65 @@ pub fn keep_addresses() {
     });
 }
 
-/// When `connected` looks again, and what it saw (None = not looked yet).
-static CONNECTED: std::sync::Mutex<(Option<std::time::Instant>, Option<bool>)> = std::sync::Mutex::new((None, None));
+/// Each paired device (by its key): when it was looked at, and how it stood.
+type Links = std::collections::HashMap<String, (std::time::Instant, Link)>;
+static LINKS: std::sync::LazyLock<std::sync::Mutex<Links>> = std::sync::LazyLock::new(Default::default);
+static LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether a paired device answers now. Looked at in the background, every
-/// 20 s at most and only while something asks; a paired device counts as
-/// connected until the first look.
-pub fn connected() -> bool {
-    let Ok(mut g) = CONNECTED.lock() else { return false };
-    if g.0.is_none_or(|t| t.elapsed().as_secs() >= 20) {
-        g.0 = Some(std::time::Instant::now());
-        std::thread::spawn(|| {
-            let yes = computers().iter().any(|c| matches!(there(&c.address, &c.token), There::Ours | There::Older));
-            if let Ok(mut g) = CONNECTED.lock() {
-                g.1 = Some(yes);
+fn note_link(token: &str, link: Link) {
+    LINKS.lock().unwrap_or_else(|e| e.into_inner()).insert(token.to_string(), (std::time::Instant::now(), link));
+}
+
+/// How it stood when last looked at.
+pub fn link_seen(c: &Computer) -> Link {
+    LINKS.lock().unwrap_or_else(|e| e.into_inner()).get(&c.token).map_or(Link::Unknown, |l| l.1)
+}
+
+/// How each paired device stands. Looked at in the background, and only
+/// while something asks: every 20 s, less often for one that is away.
+pub fn links() -> Vec<(Computer, Link)> {
+    let all: Vec<(Computer, Link)> = computers().into_iter().map(|c| { let l = link_seen(&c); (c, l) }).collect();
+    let due: Vec<Computer> = {
+        let seen = LINKS.lock().unwrap_or_else(|e| e.into_inner());
+        all.iter()
+            .filter(|(c, l)| seen.get(&c.token).is_none_or(|(at, _)| at.elapsed().as_secs() >= if *l == Link::Connected { 20 } else { 45 }))
+            .map(|(c, _)| c.clone())
+            .collect()
+    };
+    use std::sync::atomic::Ordering::SeqCst;
+    if !due.is_empty() && !LOOKING.swap(true, SeqCst) {
+        std::thread::spawn(move || {
+            for c in &due {
+                look(c);
             }
+            LOOKING.store(false, SeqCst);
         });
-        if g.1.is_none() {
-            g.1 = Some(!computers().is_empty());
-        }
     }
-    g.1.unwrap_or(false)
+    all
+}
+
+/// Whether a paired device answers now; one not looked at yet counts.
+pub fn connected() -> bool {
+    links().iter().any(|(_, l)| matches!(l, Link::Connected | Link::Unknown))
+}
+
+/// The device being paired again (its key): the new pairing takes its place
+/// and keeps the name given to it here.
+static AGAIN: std::sync::Mutex<Option<(std::time::Instant, String)>> = std::sync::Mutex::new(None);
+
+pub fn pairing_again(c: &Computer) {
+    *AGAIN.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), c.token.clone()));
+}
+
+/// Puts a new pairing in the list, in place of the ones it renews: the same
+/// address, a forgotten one of that name, or the one being paired again.
+fn renew(v: &mut Vec<Computer>, mut c: Computer, again: Option<&str>, forgotten: impl Fn(&Computer) -> bool) -> Computer {
+    if let Some(old) = again.and_then(|k| v.iter().find(|x| x.token == k)) {
+        c.name = old.name.clone();
+    }
+    v.retain(|x| x.address != c.address && Some(x.token.as_str()) != again && !(x.name == c.name && forgotten(x)));
+    v.push(c.clone());
+    c
 }
 
 /// Gives a paired device another name (only here).
@@ -310,12 +398,8 @@ pub fn rename(address: &str, name: &str) {
 /// Adds (or replaces, by address) a paired device.
 pub fn remember(c: Computer) {
     let mut v = computers();
-    v.retain(|x| x.address != c.address);
-    v.push(c);
+    renew(&mut v, c, None, |x| link_seen(x) == Link::Forgotten);
     save(&v);
-    if let Ok(mut g) = CONNECTED.lock() {
-        *g = (None, None);
-    }
 }
 
 pub fn news_pub(s: String) {
@@ -440,7 +524,7 @@ pub fn transfer_end(key: &str, error: &str) {
 /// Those running, and those that ended a moment ago.
 pub fn transfers() -> Vec<Transfer> {
     with_transfers(|v| {
-        v.retain(|t| t.ended.as_ref().is_none_or(|(at, e)| at.elapsed().as_secs() < if e.is_empty() { 4 } else { 10 }));
+        v.retain(|t| t.ended.as_ref().is_none_or(|(at, e)| at.elapsed().as_secs() < if e.is_empty() { 4 } else { 20 }));
         v.clone()
     })
 }
@@ -474,7 +558,7 @@ pub fn send_script(name: String, text: String) {
                     200 => Ok(true),
                     // A computer: it has no browser of the app's own.
                     409 => Ok(false),
-                    401 => Err(anyhow!("{} no longer knows this computer: pair it again", d.name)),
+                    401 => Err(anyhow!(pair_again_text(&d.name))),
                     404 | 405 => Err(anyhow!("{} needs a newer Download Craft for this", d.name)),
                     _ => Err(anyhow!("{}", v["error"].as_str().unwrap_or("refused"))),
                 }
@@ -858,7 +942,8 @@ async fn put_upload(c: &reqwest::Client, to: &Computer, auth: &str, stage: &str,
     let status = r.status();
     let v: serde_json::Value = r.json().await.unwrap_or_default();
     if status.as_u16() == 401 {
-        return Err(anyhow!("{} no longer knows this computer: pair it again", to.name));
+        note_link(&to.token, Link::Forgotten);
+        return Err(anyhow!(pair_again_text(&to.name)));
     }
     if !status.is_success() || v["bytes"].as_u64() != Some(len) {
         return Err(anyhow!("its {kind} did not arrive whole ({})", v["error"].as_str().unwrap_or("size differs")));
@@ -868,7 +953,7 @@ async fn put_upload(c: &reqwest::Client, to: &Computer, auth: &str, stage: &str,
 
 /// A finished file, uploaded whole, then its row (`file: true`).
 fn send_file(item: &DownloadItem, to: &Computer) -> Result<()> {
-    let to = &reach(to);
+    let to = &reach_to_send(to)?;
     let path = item.dest_path();
     let stage: String = (0..16).map(|_| format!("{:02x}", rand::random::<u8>())).collect();
     let r = block(async {
@@ -890,9 +975,13 @@ fn send_file(item: &DownloadItem, to: &Computer) -> Result<()> {
             .send()
             .await
             .with_context(|| format!("could not reach {}", to.name))?;
-        let ok = r.status().is_success();
+        let status = r.status();
         let v: serde_json::Value = r.json().await.unwrap_or_default();
-        if !ok {
+        if status.as_u16() == 401 {
+            note_link(&to.token, Link::Forgotten);
+            return Err(anyhow!(pair_again_text(&to.name)));
+        }
+        if !status.is_success() {
             return Err(anyhow!("{}", v["error"].as_str().unwrap_or("refused")));
         }
         Ok(())
@@ -908,7 +997,7 @@ fn send_parts(
     packed: Option<&(std::path::PathBuf, u64)>,
     old_stem: &str,
 ) -> Result<bool> {
-    let to = &reach(to);
+    let to = &reach_to_send(to)?;
     let carried = partial.is_some() || packed.is_some();
     // A torrent from a .torrent file on this computer: the file goes along.
     let torrent_file = local_torrent_file(&item.url);
@@ -957,7 +1046,8 @@ fn send_parts(
         let status = r.status();
         let v: serde_json::Value = r.json().await.unwrap_or_default();
         if status.as_u16() == 401 {
-            return Err(anyhow!("{} no longer knows this computer: pair it again", to.name));
+            note_link(&to.token, Link::Forgotten);
+            return Err(anyhow!(pair_again_text(&to.name)));
         }
         if !status.is_success() {
             return Err(anyhow!("{}", v["error"].as_str().unwrap_or("refused")));
@@ -981,15 +1071,39 @@ mod tests {
         let near = || vec![("PC".to_string(), "http://10.0.0.8:8765".to_string()), ("PC".to_string(), "http://10.0.0.9:8765".to_string())];
         // It moved to .9; .8 has the same name but not our key.
         let saved = std::cell::RefCell::new(String::new());
-        let now = reach_among(&to, near, |a, _| if a.contains("0.9:") { There::Ours } else if a.contains("0.8:") { There::Other } else { There::Nobody }, |_, a| *saved.borrow_mut() = a.to_string());
-        assert_eq!((now.address.as_str(), saved.borrow().as_str()), ("http://10.0.0.9:8765", "http://10.0.0.9:8765"));
+        let at = |a: &str| if a.contains("0.9:") { There::Ours } else if a.contains("0.8:") { There::Stranger } else { There::Nobody };
+        let (now, link) = look_among(&to, near, |a, _| at(a), |_, a| *saved.borrow_mut() = a.to_string());
+        assert_eq!((now.address.as_str(), saved.borrow().as_str(), link), ("http://10.0.0.9:8765", "http://10.0.0.9:8765", Link::Connected));
         assert_eq!(now.token, to.token);
-        // Still where it was, or an older version there: nothing is looked for.
-        for t in [There::Ours, There::Older] {
-            assert_eq!(reach_among(&to, || unreachable!(), |_, _| t, |_, _| unreachable!()), to);
-        }
+        // Still where it was: nothing is looked for.
+        assert_eq!(look_among(&to, || unreachable!(), |_, _| There::Ours, |_, _| unreachable!()), (to.clone(), Link::Connected));
         // Not on this network: the pairing stays as it is.
-        assert_eq!(reach_among(&to, near, |_, _| There::Nobody, |_, _| unreachable!()), to);
+        assert_eq!(look_among(&to, near, |_, _| There::Nobody, |_, _| unreachable!()), (to.clone(), Link::Away));
+    }
+
+    #[test]
+    fn a_device_that_forgot_this_one_is_told_from_one_that_is_away() {
+        let to = Computer { name: "PC".into(), address: "http://10.0.0.5:8765".into(), token: "t".repeat(64) };
+        let state = |find: Vec<(String, String)>, stranger_at: &'static str| look_among(&to, || find, |a, _| if a.contains(stranger_at) { There::Stranger } else { There::Nobody }, |_, _| unreachable!()).1;
+        assert_eq!(state(Vec::new(), "0.5:"), Link::Forgotten);
+        // It has a new address and forgot this one.
+        assert_eq!(state(vec![("PC".into(), "http://10.0.0.8:8765".into())], "0.8:"), Link::Forgotten);
+        // Another computer that was never paired says nothing about ours.
+        assert_eq!(state(vec![("Laptop".into(), "http://10.0.0.8:8765".into())], "0.8:"), Link::Away);
+    }
+
+    #[test]
+    fn pairing_again_takes_the_old_ones_place() {
+        let c = |n: &str, a: &str, t: &str| Computer { name: n.into(), address: a.into(), token: t.into() };
+        // Renamed here, and at another address now: the button said which.
+        let mut v = vec![c("Office", "http://a:1", "old"), c("Laptop", "http://b:1", "x")];
+        renew(&mut v, c("DESKTOP-1", "http://c:1", "new"), Some("old"), |_| false);
+        assert_eq!(v, vec![c("Laptop", "http://b:1", "x"), c("Office", "http://c:1", "new")]);
+        // Paired from the list: a forgotten one of the same name goes, a
+        // working one of the same name stays.
+        let mut v = vec![c("PC", "http://a:1", "dead"), c("PC", "http://b:1", "alive")];
+        renew(&mut v, c("PC", "http://c:1", "new"), None, |x| x.token == "dead");
+        assert_eq!(v, vec![c("PC", "http://b:1", "alive"), c("PC", "http://c:1", "new")]);
     }
 
     #[test]

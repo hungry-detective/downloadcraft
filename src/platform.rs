@@ -47,6 +47,39 @@ pub fn native_options_drawn_first(viewport: egui::ViewportBuilder) -> eframe::Na
 
 static SHOW_WHEN_DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// For checks of a test copy (its own data folder) without the real mouse:
+/// DOWNLOAD_CRAFT_MOUSE="3000:100,200,d 3200:300,400,m 3400:300,400,u" presses
+/// (d, D with Ctrl, r right), moves (m), lets go (u, v right) at those points, so
+/// many milliseconds after the start.
+pub fn test_mouse(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    type Steps = std::collections::VecDeque<(u128, egui::Pos2, char)>;
+    static STEPS: std::sync::OnceLock<(std::time::Instant, std::sync::Mutex<Steps>)> = std::sync::OnceLock::new();
+    let (start, steps) = STEPS.get_or_init(|| {
+        let script = std::env::var("DOWNLOAD_CRAFT_DATA").and_then(|_| std::env::var("DOWNLOAD_CRAFT_MOUSE")).unwrap_or_default();
+        let one = |s: &str| {
+            let (t, rest) = s.split_once(':')?;
+            let mut f = rest.split(',');
+            Some((t.parse().ok()?, egui::pos2(f.next()?.parse().ok()?, f.next()?.parse().ok()?), f.next()?.chars().next()?))
+        };
+        (std::time::Instant::now(), std::sync::Mutex::new(script.split_whitespace().filter_map(one).collect()))
+    });
+    let mut steps = steps.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((at, pos, what)) = steps.front().copied() else { return };
+    ctx.request_repaint();
+    if start.elapsed().as_millis() < at {
+        return;
+    }
+    steps.pop_front();
+    raw.events.push(egui::Event::PointerMoved(pos));
+    if what != 'm' {
+        let modifiers = if what == 'D' { egui::Modifiers::COMMAND } else { Default::default() };
+        // r and v: the right button, pressed and released.
+        let button = if "rv".contains(what) { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
+        raw.modifiers = modifiers;
+        raw.events.push(egui::Event::PointerButton { pos, button, pressed: !"uv".contains(what), modifiers });
+    }
+}
+
 /// At most ~60 frames a second for each window process (what vsync gave):
 /// called first in every window's `update`. Without vsync, a window asking
 /// for a repaint every frame would otherwise draw as fast as the GPU
@@ -2253,4 +2286,86 @@ mod launch_path_tests {
         assert_eq!(super::current_program(&other), other);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// macOS marks files a downloaded app writes, and then refuses to run them.
+/// Only for helpers the app fetched and whose checksum it just checked.
+pub fn unquarantine(path: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("/usr/bin/xattr").args(["-d", "com.apple.quarantine"]).arg(path).stderr(std::process::Stdio::null()).status();
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+}
+
+/// A file or folder picker whose button was pressed (`pressed`). A desktop's
+/// waits right here. Android's picker takes the whole screen, and Android
+/// waits for this thread to let go of the screen before it goes on: waiting
+/// here for the picker locked both (a black screen after choosing a folder).
+/// So there it is asked on its own thread, and a later frame gets the answer:
+/// call this in every frame the button is drawn in, with an `id` of its own.
+pub(crate) fn ask_path(
+    ctx: &eframe::egui::Context,
+    id: &str,
+    pressed: bool,
+    ask: impl FnOnce() -> Option<std::path::PathBuf> + Send + 'static,
+) -> Option<std::path::PathBuf> {
+    if !cfg!(target_os = "android") {
+        let _ = (ctx, id);
+        return if pressed { ask() } else { None };
+    }
+    ask_on_a_thread(ctx, id, pressed, ask)
+}
+
+/// Whose picker is open, and its answer once it is there.
+static ASKED: std::sync::Mutex<Option<(String, Option<Option<std::path::PathBuf>>)>> = std::sync::Mutex::new(None);
+
+fn ask_on_a_thread(
+    ctx: &eframe::egui::Context,
+    id: &str,
+    pressed: bool,
+    ask: impl FnOnce() -> Option<std::path::PathBuf> + Send + 'static,
+) -> Option<std::path::PathBuf> {
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    if asked.as_ref().is_some_and(|(who, answer)| who == id && answer.is_some()) {
+        return asked.take().and_then(|(_, answer)| answer.flatten());
+    }
+    // One at a time: a second press while a picker is open does nothing. An
+    // answer nobody came for (its page was closed) makes room.
+    if pressed && asked.as_ref().is_none_or(|(_, answer)| answer.is_some()) {
+        *asked = Some((id.to_string(), None));
+        drop(asked);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(ask)).ok().flatten();
+            if let Some((_, slot)) = ASKED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                *slot = Some(answer);
+            }
+            ctx.request_repaint();
+        });
+    }
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn a_picker_on_its_own_thread_answers_in_a_later_frame() {
+    let ctx = eframe::egui::Context::default();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let folder = || Some(std::path::PathBuf::from("chosen"));
+    // Pressed: nothing yet, and the frame is not held up.
+    assert_eq!(ask_on_a_thread(&ctx, "a", true, move || { let _ = rx.recv(); folder() }), None);
+    // A second picker does not open over it.
+    assert_eq!(ask_on_a_thread(&ctx, "b", true, || panic!("opened twice")), None);
+    assert_eq!(ask_on_a_thread(&ctx, "a", false, folder), None);
+    tx.send(()).unwrap();
+    let mut got = None;
+    for _ in 0..200 {
+        assert_eq!(ask_on_a_thread(&ctx, "b", false, folder), None, "another row got the answer");
+        got = ask_on_a_thread(&ctx, "a", false, folder);
+        if got.is_some() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(got, folder());
+    // Given once.
+    assert_eq!(ask_on_a_thread(&ctx, "a", false, folder), None);
 }

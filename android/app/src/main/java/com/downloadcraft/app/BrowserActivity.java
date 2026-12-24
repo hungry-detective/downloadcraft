@@ -3222,6 +3222,8 @@ public class BrowserActivity extends Activity {
                 if (!name.isEmpty()) title.setText(name);
                 loadInto(img, thumb);
                 state.setText("Tap a quality to download");
+                String[] sound = {""};
+                soundRow(grid, o.optJSONArray("s"), sound);
                 LinearLayout row = null;
                 for (int i = 0; i < q.length(); i++) {
                     org.json.JSONObject one = q.getJSONObject(i);
@@ -3237,7 +3239,7 @@ public class BrowserActivity extends Activity {
                         if (base.length() > 120) base = base.substring(0, 120).trim();
                         String file = base.isEmpty() ? "" : base + "." + ext;
                         String cookie = hostOf(page).contains("youtu") ? "" : CookieManager.getInstance().getCookie(page);
-                        choosePlace(file.isEmpty() ? label : label + " · " + file, "dl\t" + page + "\t" + clean(file) + "\t" + page + "\t" + clean(cookie) + "\t\t" + page + "\t" + clean(thumb) + "\t" + key);
+                        choosePlace(file.isEmpty() ? label : label + " · " + file, "dl\t" + page + "\t" + clean(file) + "\t" + page + "\t" + clean(cookie) + "\t\t" + page + "\t" + clean(thumb) + "\t" + (key + sound[0]).trim());
                     }));
                 }
                 if (q.length() % 2 == 1 && row != null) {
@@ -3254,7 +3256,7 @@ public class BrowserActivity extends Activity {
         // YouTube's page already holds its qualities and sizes: read from its
         // player, nothing more is asked of YouTube.
         String js = "(function(){try{var p=document.querySelector('#movie_player'),r=p&&p.getPlayerResponse?p.getPlayerResponse():window.ytInitialPlayerResponse;"
-                + "var d=r.streamingData,k=['itag','mimeType','width','height','fps','bitrate','averageBitrate','contentLength','approxDurationMs','isDrc','audioTrack','targetDurationSec','type','drmFamilies'];"
+                + "var d=r.streamingData,k=['itag','mimeType','width','height','fps','bitrate','averageBitrate','contentLength','approxDurationMs','isDrc','xtags','audioTrack','targetDurationSec','type','drmFamilies'];"
                 + "return JSON.stringify({id:r.videoDetails.videoId,title:r.videoDetails.title,formats:(d.adaptiveFormats||[]).concat(d.formats||[]).map(function(f){var o={};k.forEach(function(n){if(f[n]!==undefined)o[n]=f[n]});return o})})"
                 + "}catch(e){return ''}})()";
         web.evaluateJavascript(js, r -> {
@@ -3268,6 +3270,47 @@ public class BrowserActivity extends Activity {
         list.postDelayed(() -> {
             if (Platform.factsWaiting.remove(id) != null && dialog.isShowing()) elsewhere.run();
         }, 45000);
+    }
+
+    /** The languages a video's sound comes in, when there are several: a row
+     *  of choices, the original first; {@code picked[0]} is what the chosen
+     *  one adds to the quality. */
+    private void soundRow(LinearLayout into, org.json.JSONArray tracks, String[] picked) throws org.json.JSONException {
+        if (tracks == null || tracks.length() < 2) return;
+        TextView head = new TextView(this);
+        head.setText("Sound language");
+        head.setTextColor(DIM);
+        head.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        head.setPadding(dp(4), 0, 0, dp(2));
+        into.addView(head);
+        LinearLayout row = new LinearLayout(this);
+        List<TextView> all = new ArrayList<>();
+        for (int i = 0; i < tracks.length(); i++) {
+            String key = tracks.getJSONObject(i).optString("key");
+            TextView c = new TextView(this);
+            c.setText(tracks.getJSONObject(i).optString("label"));
+            c.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            c.setSingleLine(true);
+            c.setGravity(Gravity.CENTER);
+            c.setPadding(dp(14), 0, dp(14), 0);
+            c.setTextColor(i == 0 ? Color.WHITE : FG);
+            c.setBackground(round(i == 0 ? ACCENT : Color.rgb(0x2A, 0x2E, 0x37), 18));
+            c.setOnClickListener(v -> {
+                picked[0] = key;
+                for (TextView one : all) {
+                    one.setTextColor(one == v ? Color.WHITE : FG);
+                    one.setBackground(round(one == v ? ACCENT : Color.rgb(0x2A, 0x2E, 0x37), 18));
+                }
+            });
+            all.add(c);
+            LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(-2, dp(38));
+            l.setMargins(dp(4), dp(4), dp(4), dp(8));
+            row.addView(c, l);
+        }
+        android.widget.HorizontalScrollView slide = new android.widget.HorizontalScrollView(this);
+        slide.setHorizontalScrollBarEnabled(false);
+        slide.addView(row);
+        into.addView(slide);
     }
 
     /** A quality: its name over its size. */

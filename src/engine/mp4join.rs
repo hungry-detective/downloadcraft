@@ -526,7 +526,26 @@ fn trak(t: &Track, id: u32, samples: &[Sample]) -> Result<(Vec<u8>, u64)> {
 
 /// The joined file's index. `pieces` (sorted by source, then place) say where
 /// each source byte went.
-fn moov(tracks: [&Track; 2], pieces: &[Piece]) -> Result<Vec<u8>> {
+/// The cover picture waiting beside the parts ([`COVER`]), when it is a JPEG
+/// or PNG of a sane size.
+pub(crate) fn cover_beside(part: &Path) -> Option<Vec<u8>> {
+    let b = std::fs::read(part.with_file_name(COVER)).ok()?;
+    let ok = b.starts_with(&[0xFF, 0xD8, 0xFF]) || b.starts_with(b"\x89PNG");
+    (ok && b.len() > 100 && b.len() < 2 << 20).then_some(b)
+}
+
+pub(crate) const COVER: &str = "dc-cover.img";
+
+/// iTunes-style `udta` with the picture, where Explorer, phones and players
+/// look for it.
+fn cover_box(picture: &[u8]) -> Vec<u8> {
+    let kind: u32 = if picture.starts_with(b"\x89PNG") { 14 } else { 13 };
+    let data = mk(b"data", &[&kind.to_be_bytes(), &[0; 4], picture]);
+    let hdlr = mk(b"hdlr", &[&[0; 8], b"mdirappl", &[0; 9]]);
+    mk(b"udta", &[&mk(b"meta", &[&[0; 4], &hdlr, &mk(b"ilst", &[&mk(b"covr", &[&data])])])])
+}
+
+fn moov(tracks: [&Track; 2], pieces: &[Piece], cover: &[u8]) -> Result<Vec<u8>> {
     let mut by_src: [Vec<Piece>; 2] = [Vec::new(), Vec::new()];
     pieces.iter().for_each(|p| by_src[p.src].push(*p));
     by_src.iter_mut().for_each(|v| v.sort_by_key(|p| p.off));
@@ -557,7 +576,7 @@ fn moov(tracks: [&Track; 2], pieces: &[Piece]) -> Result<Vec<u8>> {
     for (at, v) in [(36, 0x1_0000u32), (52, 0x1_0000), (68, 0x4000_0000), (96, 3)] {
         mvhd[at..at + 4].copy_from_slice(&v.to_be_bytes());
     }
-    Ok(mk(b"moov", &[&mk(b"mvhd", &[&mvhd]), &traks]))
+    Ok(mk(b"moov", &[&mk(b"mvhd", &[&mvhd]), &traks, cover]))
 }
 
 fn ftyp() -> Vec<u8> {
@@ -624,13 +643,14 @@ pub(crate) fn join_finished(video: &Path, audio: &Path, out: &Path) -> Result<()
     let mut pieces = in_turns(runs);
     let total: u64 = pieces.iter().map(|p| p.len).sum();
     let head = ftyp();
+    let cover = cover_beside(video).map(|c| cover_box(&c)).unwrap_or_default();
     // The index's size does not depend on the places, unless they pass 4 GB:
     // made once to learn its size, then again with the right places.
     let mut index = Vec::new();
     for _ in 0..3 {
         let before = index.len();
         place(&mut pieces, (head.len() + before + 16) as u64);
-        index = moov([&v, &a], &pieces)?;
+        index = moov([&v, &a], &pieces, &cover)?;
         if index.len() == before {
             break;
         }
@@ -785,6 +805,7 @@ fn began_again(leg: &Leg, epoch: u64) -> bool {
 /// copied to its place once it is on disk. Returns when both legs are whole
 /// and joined; an error means "join them afterwards". `stop` is asked often.
 pub(crate) fn follow(legs: &[Leg; 2], out: &Path, stop: &dyn Fn() -> bool) -> Result<()> {
+    let cover = cover_beside(out).map(|c| cover_box(&c)).unwrap_or_default();
     let nap = || std::thread::sleep(std::time::Duration::from_millis(120));
     'again: loop {
         // 1. Both files' heads.
@@ -824,7 +845,7 @@ pub(crate) fn follow(legs: &[Leg; 2], out: &Path, stop: &dyn Fn() -> bool) -> Re
             runs.extend(h.frags.iter().map(|&(t, off, len)| (t, Piece { src: i, off, len, out: 0 })));
         }
         let mut pieces = in_turns(runs);
-        let room = ((hv.index_rate * hv.secs + ha.index_rate * ha.secs) * 1.1) as u64 + 16 * 1024;
+        let room = ((hv.index_rate * hv.secs + ha.index_rate * ha.secs) * 1.1) as u64 + 16 * 1024 + cover.len() as u64;
         let head = ftyp();
         let data_at = head.len() as u64 + room + 16;
         place(&mut pieces, data_at);
@@ -887,7 +908,7 @@ pub(crate) fn follow(legs: &[Leg; 2], out: &Path, stop: &dyn Fn() -> bool) -> Re
         // 5. The index, in the room kept for it (or behind the data).
         let v = read_source(&mut src[0], legs[0].total, b"vide").context("the picture")?;
         let a = read_source(&mut src[1], legs[1].total, b"soun").context("the sound")?;
-        let index = moov([&v, &a], &pieces)?;
+        let index = moov([&v, &a], &pieces, &cover)?;
         let spare = room.checked_sub(index.len() as u64).filter(|s| *s == 0 || *s >= 8);
         f.seek(SeekFrom::Start(head.len() as u64))?;
         if let Some(spare) = spare {
@@ -977,6 +998,15 @@ pub(crate) mod tests {
             ff(&["-i", &v, "-i", &a, "-c", "copy", "-movflags", "+faststart", theirs.to_str().unwrap()]);
             join_finished(Path::new(&v), Path::new(&a), &ours).unwrap();
             assert_eq!(packets(&ours), packets(&theirs), "{v} + {a}");
+            // With the video's picture inside: the same film, and a cover.
+            ff(&["-f", "lavfi", "-i", "testsrc2=s=640x360", "-frames:v", "1", "-f", "mjpeg", &p(COVER)]);
+            join_finished(Path::new(&v), Path::new(&a), &ours).unwrap();
+            std::fs::remove_file(p(COVER)).unwrap();
+            let seen = std::process::Command::new(crate::engine::ffmpeg_path().unwrap()).args(["-i", ours.to_str().unwrap()]).output().unwrap();
+            let seen = String::from_utf8_lossy(&seen.stderr).to_string();
+            assert!(seen.contains("attached pic") && seen.contains("640x360"), "{seen}");
+            let film = |f: &Path| packet_rows(&String::from_utf8(ff(&["-i", f.to_str().unwrap(), "-map", "0:0", "-map", "0:1", "-c", "copy", "-f", "framemd5", "-"])).unwrap());
+            assert_eq!(film(&ours), film(&theirs));
             ff(&["-i", ours.to_str().unwrap(), "-f", "null", "-"]);
             let mut f = File::open(&ours).unwrap();
             let len = f.metadata().unwrap().len();

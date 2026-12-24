@@ -500,6 +500,7 @@ impl CraftApp {
         let (x0, x1) = (ui.max_rect().min.x + 24.0, ui.max_rect().max.x - 12.0);
         egui::ScrollArea::vertical()
             .id_salt("dl_cards")
+            .scroll_source(marquee::scroll_by(ui))
             .max_height(body_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -562,6 +563,7 @@ impl CraftApp {
         let edge = if d.selected { pl().acc } else if hov { pl().dim.gamma_multiply(0.5) } else { pl().card_bd };
         let fill = if d.selected { mix(pl().central_bg, pl().acc, 0.06) } else { pl().central_bg };
         p.rect(r, radius() + 2.0, fill, egui::Stroke::new(if d.selected { 2.0 } else { 1.0_f32 }, edge), egui::StrokeKind::Inside);
+        self.list_view = Some(view);
         self.hits.push((HitKind::Row(id), r.intersect(view)));
         // File badge: the extension (ZIP, EXE, MKV…) in the category's tint,
         // or the category glyph when the name has none.

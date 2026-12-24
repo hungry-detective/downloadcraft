@@ -47,6 +47,8 @@ struct QueuesWin {
     items: Vec<DownloadItem>,
     state: AppState,
     read_at: Option<std::time::Instant>,
+    /// A row being dragged to a new place, and where the press was.
+    drag: Option<(u64, egui::Pos2)>,
     new_name: String,
     start_at: String,
     stop_at: String,
@@ -61,6 +63,7 @@ pub fn run() -> eframe::Result<()> {
         items: Vec::new(),
         state: AppState::default(),
         read_at: None,
+        drag: None,
         new_name: String::new(),
         start_at: String::new(),
         stop_at: String::new(),
@@ -112,6 +115,10 @@ fn send(cmd: serde_json::Value) {
 }
 
 impl eframe::App for QueuesWin {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        crate::platform::test_mouse(ctx, raw);
+    }
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
     }
@@ -448,13 +455,21 @@ impl QueuesWin {
             p.stext(list_r.center(), egui::Align2::CENTER_CENTER, msg, reg(11.5), pl().dm_dim);
         } else {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(&mut child, ROW_H, rows.len(), |ui, range| {
+            // The mouse drags rows to a new place; a finger scrolls.
+            let by = egui::scroll_area::ScrollSource { drag: child.input(|i| i.any_touches()), ..egui::scroll_area::ScrollSource::ALL };
+            let mut seen: Vec<(u64, egui::Rect)> = Vec::new();
+            let mut last = 0;
+            egui::ScrollArea::vertical().scroll_source(by).auto_shrink([false, false]).show_rows(&mut child, ROW_H, rows.len(), |ui, range| {
+                last = range.end;
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let w = ui.available_width();
                 for (n, (id, name, state, size, live, movable)) in rows[range.clone()].iter().enumerate() {
                     let (r, resp) = ui.allocate_exact_size(egui::vec2(w, ROW_H), egui::Sense::hover());
+                    if *movable {
+                        seen.push((*id, r));
+                    }
                     let pp = ui.painter();
-                    if resp.hovered() {
+                    if resp.hovered() || self.drag.is_some_and(|d| d.0 == *id) {
                         pp.rect_filled(r.shrink2(egui::vec2(2.0, 1.0)), 5.0, pl().dm_hover);
                     }
                     pp.stext(egui::pos2(r.min.x + 12.0, r.center().y), egui::Align2::LEFT_CENTER, format!("{}", range.start + n + 1), reg(11.0), pl().dm_dim);
@@ -490,6 +505,8 @@ impl QueuesWin {
                     }
                 }
             });
+            let after = rows.iter().skip(last).find(|r| r.5).map(|r| r.0);
+            self.drag_rows(&ctx, &p, inner, &seen, after);
         }
 
         // ---- bottom ----
@@ -519,6 +536,36 @@ impl QueuesWin {
         }
         if x_b.clicked() {
             self.close(&ctx);
+        }
+    }
+
+    /// Drag a waiting row to a new place: press on it (not on its buttons),
+    /// move, let go; a line shows where it lands. `after`: the waiting row
+    /// that follows the ones in sight.
+    fn drag_rows(&mut self, ctx: &egui::Context, p: &egui::Painter, view: egui::Rect, rows: &[(u64, egui::Rect)], after: Option<u64>) {
+        let (pressed, down, pos) = ctx.input(|i| (i.pointer.primary_pressed() && !i.any_touches(), i.pointer.primary_down(), i.pointer.interact_pos()));
+        let Some(pos) = pos else { return };
+        if pressed && view.contains(pos) {
+            self.drag = rows.iter().find(|(_, r)| r.contains(pos) && pos.x < r.max.x - 66.0).map(|(id, _)| (*id, pos));
+        }
+        let Some((id, start)) = self.drag else { return };
+        let moved = (pos.y - start.y).abs() > 5.0;
+        // It lands before the first row whose middle is below the pointer.
+        let at = rows.iter().position(|(_, r)| pos.y < r.center().y);
+        if down {
+            if moved {
+                let y = at.map(|i| rows[i].1.top()).or(rows.last().map(|r| r.1.bottom())).unwrap_or(pos.y);
+                p.with_clip_rect(view).hline(view.x_range(), y, egui::Stroke::new(2.0_f32, DM_ACC()));
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+            ctx.request_repaint();
+            return;
+        }
+        self.drag = None;
+        let before = at.map(|i| rows[i].0).or(after);
+        if moved && before != Some(id) {
+            send(serde_json::json!({ "action": "queue_move", "id": id, "before": before.unwrap_or(0) }));
+            self.read_at = None;
         }
     }
 

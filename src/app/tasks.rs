@@ -27,7 +27,7 @@ impl CraftApp {
         let (tx, rx) = std::sync::mpsc::channel();
         self.missing_rx = Some(rx);
         std::thread::spawn(move || {
-            let gone = rows.into_iter().filter(|(_, p)| !p.exists()).map(|(id, _)| id).collect();
+            let gone = rows.into_iter().filter(|(_, p)| !crate::model::is_there(p)).map(|(id, _)| id).collect();
             let _ = tx.send(gone);
         });
     }
@@ -287,6 +287,7 @@ impl CraftApp {
         let mut repair_restart: Vec<u64> = Vec::new();
         // Rows that failed on a dead link: the refresh window opens for one.
         let mut dead_links: Vec<(u64, String)> = Vec::new();
+        let mut ask_login: Option<u64> = None;
         for id in finished {
             // The helper's stage label dies with the helper.
             self.phases.remove(&id);
@@ -439,7 +440,9 @@ impl CraftApp {
                         if !repaired {
                             d.status = Status::Failed(reason.clone());
                             msg = Some(format!("Failed #{id}: {reason}"));
-                            if let Some(why) = dead_link_reason(&reason) {
+                            if login_dlg::needs_login(&reason) {
+                                ask_login = Some(id);
+                            } else if let Some(why) = dead_link_reason(&reason) {
                                 // A YouTube row reads a fresh link itself.
                                 if !crate::engine::is_youtube_page(&d.url) && !crate::engine::is_youtube_page(&d.referer) {
                                     dead_links.push((id, why));
@@ -475,6 +478,7 @@ impl CraftApp {
                     finished_info = None;
                     msg = None;
                     dead_links.retain(|(i, _)| *i != id);
+                    ask_login = ask_login.filter(|i| *i != id);
                 }
                 if let Some((name, path)) = finished_info {
                     // One notice per finished download (issue #24 counted
@@ -492,6 +496,10 @@ impl CraftApp {
                 }
                 self.save_queue();
             }
+        }
+        // The server wants a login: ask for it, once at a time.
+        if let Some(id) = ask_login.filter(|_| self.login_dlg.is_none()) {
+            self.open_login(id);
         }
         // A dead link opens "Refresh download address" (IDM does the same),
         // one at a time.
@@ -1018,7 +1026,7 @@ impl CraftApp {
                 // drive held the window each time.
                 let refreshable = || match &local.status {
                     Status::Failed(_) => true,
-                    Status::Completed => !local.dest_path().exists(),
+                    Status::Completed => !crate::model::is_there(&local.dest_path()),
                     Status::Paused => true,
                     _ => false,
                 };

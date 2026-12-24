@@ -210,6 +210,11 @@ impl ManState {
         self.fire(r, rel, org)
     }
 
+    /// The click of this frame is somebody else's: nothing more fires on it.
+    pub fn consume(&mut self) {
+        self.consumed = true;
+    }
+
     /// Where the held left press began (None when the button is up).
     pub fn press_origin(&self) -> Option<Pos2> {
         if self.down_l { self.org_l } else { None }

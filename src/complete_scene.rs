@@ -348,10 +348,7 @@ fn start_night(f: &Frame, t: f32, dark: bool, kind: Kind) {
     night_sky(f, t, dark, 450.0, 90.0);
     f.ground(|x| 92.0 - (x / 60.0).sin() * 6.0, 10.0, if dark { rgb(22, 28, 61) } else { rgb(139, 209, 124) });
     f.ground(|x| 118.0 - (x / 45.0).cos() * 4.0, 10.0, if dark { rgb(16, 21, 47) } else { rgb(95, 184, 106) });
-    // The folder waits on the hill; the file sways under its parachute.
-    let (fx, fy) = (500.0, 85.0);
-    f.folder(fx, fy, false);
-    f.folder(fx, fy, true);
+    // The file sways under its parachute (no folder: the owner's wish).
     f.parachute(300.0 + (t * 1.2).sin() * 12.0, 70.0 + (t * 2.0).sin() * 2.5, 0.82, kind);
 }
 

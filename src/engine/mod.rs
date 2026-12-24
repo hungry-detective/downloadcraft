@@ -14,10 +14,14 @@ mod tools;
 mod ytdlp;
 mod adaptive;
 mod mp4join;
+mod webmjoin;
 pub mod space;
 mod dash;
 mod single;
 mod shielded;
+mod phone_ytdlp;
+mod post_facts;
+mod networks;
 pub(crate) use urls::*;
 pub(crate) use probe::*;
 pub(crate) use resolve::*;
@@ -29,6 +33,8 @@ pub(crate) use adaptive::*;
 pub(crate) use dash::*;
 pub(crate) use single::*;
 pub(crate) use shielded::*;
+pub(crate) use phone_ytdlp::*;
+pub(crate) use post_facts::*;
 
 /// Shared state between the UI thread and the download task.
 pub struct SharedState {
@@ -248,6 +254,8 @@ pub struct VideoExtras {
     /// "Most compatible": H.264 video and AAC sound, which every player,
     /// TV and phone plays.
     pub compat: bool,
+    /// AV1 video: the smallest file at the same quality (newer players).
+    pub av1: bool,
     /// One file per chapter (besides the whole video).
     pub chapters: bool,
     /// Only the subtitles (.srt), no video.
@@ -261,10 +269,15 @@ impl VideoExtras {
     pub fn is_empty(&self) -> bool {
         *self == VideoExtras::default()
     }
+    /// Nothing beyond the sound's language, which the app's own YouTube
+    /// reader takes by itself.
+    pub fn at_most_lang(&self) -> bool {
+        VideoExtras { lang: String::new(), ..self.clone() }.is_empty()
+    }
     /// The " +word" tokens, to add to a quality.
     pub fn tokens(&self) -> String {
         let mut s = String::new();
-        for (on, word) in [(self.mkv, "mkv"), (self.compat, "compat"), (self.chapters, "chapters"), (self.subs_only, "subs")] {
+        for (on, word) in [(self.mkv, "mkv"), (self.compat, "compat"), (self.av1, "av1"), (self.chapters, "chapters"), (self.subs_only, "subs")] {
             if on {
                 s.push_str(" +");
                 s.push_str(word);
@@ -284,6 +297,9 @@ impl VideoExtras {
         }
         if self.compat {
             v.push("H.264 + AAC".into());
+        }
+        if self.av1 {
+            v.push("AV1".into());
         }
         if self.mkv {
             v.push("MKV".into());
@@ -313,6 +329,7 @@ pub fn split_extras(pref: &str) -> (String, VideoExtras) {
         match t {
             "mkv" => x.mkv = true,
             "compat" => x.compat = true,
+            "av1" => x.av1 = true,
             "chapters" => x.chapters = true,
             "subs" => x.subs_only = true,
             _ => {
@@ -323,6 +340,14 @@ pub fn split_extras(pref: &str) -> (String, VideoExtras) {
         }
     }
     (format!("{base}{tail}"), x)
+}
+
+/// `quality` with the sound in `lang` ("" = the original), before any "@part=".
+pub fn with_sound(quality: &str, lang: &str) -> String {
+    let (q, mut x) = split_extras(quality.trim());
+    x.lang = lang.to_string();
+    let at = q.find("@part=").unwrap_or(q.len());
+    format!("{}{}{}", q[..at].trim_end(), x.tokens(), &q[at..]).trim().to_string()
 }
 
 /// The quality as people read it: "720p · part 2:10–5:40".
@@ -382,6 +407,9 @@ pub struct EngineOpts {
     pub max_retries: u32,
     pub user_agent: String,
     pub referer: String,
+    /// The YouTube video this is, for its cover picture ("" = not one, or
+    /// the page is the referer).
+    pub video_id: String,
     pub cookie: String,
     pub username: String,
     pub password: String,
@@ -435,6 +463,8 @@ pub struct EngineOpts {
     /// client_builder). The fallback chain turns it on for a host that has
     /// no working IPv4 path or failed its name lookup.
     pub any_ip: bool,
+    /// Go out by this address (one of several networks used at once).
+    pub bind_to: Option<std::net::IpAddr>,
     /// yt-dlp presents a browser's TLS fingerprint (`--impersonate`, its
     /// bundled curl_cffi): set for the Cloudflare retry in `fallback_chain`.
     pub impersonate: bool,
@@ -632,6 +662,7 @@ impl Default for EngineOpts {
             referer: String::new(),
             cookie: String::new(),
             username: String::new(),
+            video_id: String::new(),
             password: String::new(),
             proxy_url: String::new(),
             allow_rename: true,
@@ -650,6 +681,7 @@ impl Default for EngineOpts {
             mirrors: Vec::new(),
             http2: false,
             any_ip: false,
+            bind_to: None,
             impersonate: false,
             ytdlp_user_agent: String::new(),
             digest: Default::default(),
@@ -938,7 +970,7 @@ impl EngineOpts {
         }
         // Settings → Network: held to one adapter (a VPN's), which is also
         // the kill switch (nothing starts while it is down), and the DNS.
-        let bind = crate::netlock::bind_ip().map_err(anyhow::Error::msg)?;
+        let bind = crate::netlock::bind_ip().map_err(anyhow::Error::msg)?.or(self.bind_to);
         match bind {
             Some(ip) => b = b.local_address(ip),
             None if !self.any_ip => b = b.local_address(std::net::IpAddr::from([0, 0, 0, 0])),
@@ -1665,10 +1697,12 @@ async fn download_job(
         let exe = ensure_ytdlp(&client).await?;
         return download_with_ytdlp(&exe, &url, &dest, connections, &opts, &shared).await;
     }
-    if extras_on && !crate::torrent::is_torrent(&url) {
+    // Another sound language of a YouTube video: the app's own reader first.
+    let own_sound = opts.extras.at_most_lang() && is_youtube_page(&url) && youtube_id(&url).is_some() && youtube_own_reader_allowed(&opts);
+    if extras_on && !own_sound && !crate::torrent::is_torrent(&url) {
         job_log(&log, format!("start: {url} (through yt-dlp: {})", opts.extras.label()));
         let client = opts.build_client()?;
-        if ffmpeg_path().is_none() && (opts.extras.mkv || opts.extras.compat || opts.extras.chapters || opts.extras.subs_only) {
+        if ffmpeg_path().is_none() && (opts.extras.mkv || opts.extras.compat || opts.extras.av1 || opts.extras.chapters || opts.extras.subs_only) {
             shared.set_phase("Fetching ffmpeg");
             let _ = ensure_ffmpeg(&client).await;
         }
@@ -1745,6 +1779,35 @@ async fn download_job(
     verify_completed_media(&dest, &shared).await?;
     cleanup_completed_job(&dest, &shared);
     Ok(())
+}
+
+/// The phone's advice when a YouTube video asks for a sign-in.
+pub(crate) const SIGN_IN_FIRST: &str = "YouTube wants you to sign in: sign in to YouTube in this app's Browser, then tap Retry";
+
+/// Whether YouTube refused because nobody is signed in: an age check, a
+/// private or members' video, or its "not a bot" question.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn wants_sign_in(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    ["sign in", "log in", "login", "private video", "is private", "members-only", "members only", "available to this channel's members", "age-restricted", "age restricted", "inappropriate for some users", "not a bot"]
+        .iter()
+        .any(|w| e.contains(w))
+}
+
+#[cfg(test)]
+#[test]
+fn a_sign_in_is_offered_only_when_it_helps() {
+    for yes in [
+        "YouTube says: Sign in to confirm your age",
+        "ERROR: [youtube] abc: Private video. Sign in if you've been granted access to this video",
+        "ERROR: [youtube] abc: Join this channel to get access to members-only content",
+        "YouTube says: Sign in to confirm you\u{2019}re not a bot",
+    ] {
+        assert!(wants_sign_in(yes), "{yes}");
+    }
+    for no in ["YouTube says: This video is no longer available", "HTTP 403 Forbidden", "ERROR: [youtube] abc: Video unavailable. The uploader has not made this video available in your country"] {
+        assert!(!wants_sign_in(no), "{no}");
+    }
 }
 
 /// Whether `url` answers from behind Cloudflare's bot shield (or another CDN
@@ -1830,6 +1893,27 @@ async fn fallback_chain(
                 }
             }
         }
+        // The phone: a video for signed-in people only, and the app's own
+        // browser is signed in. Its cookies go to yt-dlp here on the phone,
+        // and from there to YouTube alone.
+        #[cfg(target_os = "android")]
+        if opts.cookie.trim().is_empty() && wants_sign_in(&format!("{err:#}")) {
+            match crate::android::youtube_cookies() {
+                Some(cookie) => {
+                    if let Ok(exe) = ensure_ytdlp(&client).await {
+                        job_log(&opts.log_key, "YouTube wants a sign-in: trying as you, with the app browser's sign-in");
+                        let mut o2 = opts.clone();
+                        o2.cookie = cookie;
+                        reset_counters(shared);
+                        match download_with_ytdlp(&exe, &page, &actual, connections, &o2, shared).await {
+                            Ok(()) => return Ok(()),
+                            Err(e) => err = e,
+                        }
+                    }
+                }
+                None => err = err.context(SIGN_IN_FIRST),
+            }
+        }
     }
     // A browser's user agent with a handshake that is not a browser's is
     // what some sites refuse (403): SourceForge's /download links,
@@ -1870,6 +1954,9 @@ async fn fallback_chain(
     if !shared.ytdlp_tried.load(Ordering::SeqCst)
         && (low.contains("403") || low.contains("412") || low.contains("429") || low.contains("503") || low.contains("challenge"))
         && url.starts_with("http")
+        // The phone's yt-dlp has no browser handshake (curl_cffi is not
+        // made for Android).
+        && !cfg!(target_os = "android")
     {
         let client = opts.build_client()?;
         if bot_shielded(&client, opts, url).await {
@@ -2131,8 +2218,8 @@ async fn download_inner(
         if own_social(&url, site, &mut dest, connections, &opts, &shared).await? {
             return Ok(());
         }
-        // A phone has no yt-dlp to take over: the post's page is no file.
-        if cfg!(target_os = "android") {
+        // A 32-bit phone has no yt-dlp to take over: the post's page is no file.
+        if cfg!(all(target_os = "android", not(target_pointer_width = "64"))) {
             return Err(anyhow!("the app could not get this {} video here (no yt-dlp on a phone): open it in Browser, play the video, then tap Download", site.name()));
         }
     }
@@ -2441,6 +2528,7 @@ async fn download_inner(
                         if std::env::var("DOWNLOAD_CRAFT_DEBUG").is_ok() {
                             eprintln!("[dbg] yt-dlp path skipped: {e:#}");
                         }
+                        job_log(&opts.log_key, format!("yt-dlp could not download it either: {e:#}"));
                     }
                 }
             }
@@ -2448,6 +2536,7 @@ async fn download_inner(
                 if std::env::var("DOWNLOAD_CRAFT_DEBUG").is_ok() {
                     eprintln!("[dbg] yt-dlp unavailable: {e:#}");
                 }
+                job_log(&opts.log_key, format!("yt-dlp is not there: {e:#}"));
             }
         }
     }
@@ -2663,6 +2752,7 @@ async fn download_inner(
                     // (403). Retry once with a fresh resolve — downgrading to
                     // 720p progressive for gated qualities — instead of
                     // failing at 19-20% and telling the user to click again.
+                    opts.video_id = youtube_id(&page_url).filter(|_| is_yt).unwrap_or_default();
                     match download_adaptive(
                         url.clone(),
                         Some(pair.clone()),
@@ -5758,12 +5848,30 @@ mod video_extras_tests {
     use super::*;
 
     #[test]
+    fn a_sound_language_rides_on_the_quality() {
+        assert_eq!(with_sound("1080p", "bn"), "1080p +lang=bn");
+        assert_eq!(with_sound("mp3 +lang=bn", "en-US"), "mp3 +lang=en-US");
+        assert_eq!(with_sound("+lang=bn", ""), "");
+        assert_eq!(with_sound("720p +mkv@part=1-9", "es"), "720p +mkv +lang=es@part=1-9");
+        // The sound alone: the language before any other choice.
+        let f = with_lang("ba[acodec^=mp4a]/ba[ext=m4a]/ba/b", "bn");
+        assert!(f.starts_with("ba[language^=bn][acodec^=mp4a]/ba[language^=bn][ext=m4a]/ba[language^=bn]/"), "{f}");
+        assert!(f.ends_with("/ba[acodec^=mp4a]/ba[ext=m4a]/ba/b"), "{f}");
+        assert!(with_lang(&phone_format("720p"), "bn").contains("+ba[language^=bn][ext=m4a]"));
+        assert!(sound_missing("bn", Some("en-US")) && sound_missing("bn", None));
+        assert!(!sound_missing("en", Some("en-US")) && !sound_missing("en-US", Some("en")) && !sound_missing("", None));
+    }
+
+    #[test]
     fn extras_ride_on_the_quality() {
         let (q, x) = split_extras("1080p +mkv +compat +lang=es@part=10-20");
         assert_eq!(q, "1080p@part=10-20");
         assert!(x.mkv && x.compat && !x.chapters && !x.subs_only);
         assert_eq!(x.lang, "es");
         assert_eq!(x.tokens(), " +mkv +compat +lang=es");
+        let (q, x) = split_extras("1080p +av1");
+        assert!(q == "1080p" && x.av1 && x.tokens() == " +av1");
+        assert!(with_extras(ytdlp_format_with(&q, true), &q, &x, true).starts_with("bv*[vcodec^=av01][height<=1080]+ba"));
         let (q, x) = split_extras("+subs +chapters");
         assert_eq!(q, "");
         assert!(x.subs_only && x.chapters);

@@ -25,6 +25,9 @@ try {
     # cargo ndk also copies sevenz-rust2's own .so; the app has it built in.
     Get-ChildItem ..\app\src\main\jniLibs -Recurse -Filter "libsevenz_rust2*.so" | Remove-Item
 } finally { Pop-Location }
+# Python, which yt-dlp needs (python.org's Android build, checked by its SHA-256).
+python "$PSScriptRoot\phone_python.py"
+if ($LASTEXITCODE) { throw "phone_python.py failed" }
 Push-Location $PSScriptRoot
 try {
     $task = if ($Debug) { "assembleDebug" } else { "assembleRelease" }

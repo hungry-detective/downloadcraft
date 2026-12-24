@@ -78,6 +78,14 @@ struct Format {
     bitrate: u64,
     /// A dub or a loudness variant: listed, never chosen.
     secondary: bool,
+    /// The sound the video was made with (named only when there are dubs).
+    original: bool,
+    /// A levelled or boosted-voice copy of a sound track.
+    variant: bool,
+    /// A sound track's language ("bn", "en-US") and YouTube's name for it;
+    /// "" where the video has one sound only.
+    lang: String,
+    track: String,
     /// The stream's size in bytes (its `contentLength`), 0 when not given.
     bytes: u64,
 }
@@ -114,6 +122,7 @@ impl Format {
         }
         let dubbed = f.pointer("/audioTrack/audioIsDefault").and_then(Value::as_bool) == Some(false);
         let drc = f.get("isDrc").and_then(Value::as_bool).unwrap_or(false);
+        let track = |key: &str| f.pointer(key).and_then(Value::as_str).unwrap_or("").trim().to_string();
         Some(Format {
             itag: number("itag")?,
             url,
@@ -126,6 +135,10 @@ impl Format {
             fps: number("fps").unwrap_or(0),
             bitrate: number("averageBitrate").or_else(|| number("bitrate")).unwrap_or(0),
             secondary: dubbed || drc,
+            original: !video && !drc && is_original(f),
+            variant: drc || boosted(f),
+            lang: track("/audioTrack/id").split('.').next().unwrap_or("").to_string(),
+            track: track("/audioTrack/displayName"),
             bytes: number("contentLength").unwrap_or_else(|| {
                 // No length given: its bit rate over the video's length.
                 let ms = number("approxDurationMs").unwrap_or(0);
@@ -144,22 +157,124 @@ impl Format {
     }
 }
 
+/// Is this sound track the video's own, not a dub? Its tags say
+/// "acont=original"; its id ends in ".4" (".3" and ".10" are dubs). The one
+/// with a boosted voice ("vb") is a variant of it.
+fn is_original(f: &Value) -> bool {
+    if boosted(f) {
+        return false;
+    }
+    tagged(f, b"original") || f.pointer("/audioTrack/id").and_then(Value::as_str).is_some_and(|id| id.ends_with(".4"))
+}
+
+fn tagged(f: &Value, word: &[u8]) -> bool {
+    let tags = f.get("xtags").and_then(Value::as_str).and_then(crate::model::base64_decode).unwrap_or_default();
+    tags.windows(word.len()).any(|t| t == word)
+}
+
+fn boosted(f: &Value) -> bool {
+    tagged(f, b"\x02vb")
+}
+
+/// Takes the sound in `lang` ("bn", "en-US") in the original's place; "" keeps
+/// the original. False when the video has no sound in that language.
+fn keep_sound(formats: &mut [Format], lang: &str) -> bool {
+    if lang.is_empty() {
+        return true;
+    }
+    let family = |l: &str| l.split('-').next().unwrap_or("").to_ascii_lowercase();
+    let find = |fits: &dyn Fn(&str) -> bool| {
+        formats
+            .iter()
+            .filter(|f| !f.video && !f.variant && !f.lang.is_empty() && fits(&f.lang))
+            .max_by_key(|f| f.original)
+            .map(|f| (f.lang.clone(), f.original))
+    };
+    let Some((code, original)) = find(&|l| l.eq_ignore_ascii_case(lang)).or_else(|| find(&|l| family(l) == family(lang))) else {
+        return false;
+    };
+    for f in formats.iter_mut().filter(|f| !f.video) {
+        f.secondary = f.variant || f.lang != code || f.original != original;
+    }
+    true
+}
+
+/// The quality and the sound language these options ask for, whether the
+/// language still rides on the quality ("mp3 +lang=bn") or was taken off it.
+fn asked(opts: &EngineOpts) -> (String, String) {
+    let (q, x) = crate::engine::split_extras(&opts.quality_pref);
+    let lang = if opts.extras.lang.is_empty() { x.lang } else { opts.extras.lang.clone() };
+    (crate::engine::split_part(&q).0, lang)
+}
+
+/// The languages a video's sound comes in, (code, name), the original first;
+/// empty when there is one only.
+fn tracks_in(formats: &[Format]) -> Vec<(String, String)> {
+    let mut found: Vec<(bool, String, String)> = Vec::new();
+    for f in formats.iter().filter(|f| !f.video && !f.variant && !f.lang.is_empty()) {
+        let name = if f.track.is_empty() { f.lang.clone() } else { f.track.clone() };
+        match found.iter_mut().find(|t| t.2 == f.lang) {
+            Some(t) if f.original && t.0 => *t = (false, name, f.lang.clone()),
+            Some(_) => {}
+            None => found.push((!f.original, name, f.lang.clone())),
+        }
+    }
+    if found.len() < 2 {
+        return Vec::new();
+    }
+    found.sort();
+    let mark = |not_original: bool, name: String| {
+        if not_original || name.to_lowercase().contains("original") { name } else { format!("{name} (original)") }
+    };
+    found.into_iter().map(|(dub, name, code)| (code, mark(dub, name))).collect()
+}
+
+/// The sound languages of the video at `page_url`, once its details were read
+/// (see [`tracks_in`]).
+pub fn sound_tracks(page_url: &str) -> Vec<(String, String)> {
+    let Some(id) = crate::engine::youtube_id(page_url) else { return Vec::new() };
+    tracks().lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned().unwrap_or_default()
+}
+
+fn tracks() -> &'static Mutex<HashMap<String, Vec<(String, String)>>> {
+    static TRACKS: std::sync::OnceLock<Mutex<HashMap<String, Vec<(String, String)>>>> = std::sync::OnceLock::new();
+    TRACKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The player's streams. YouTube calls a dub into the viewer's language the
+/// "default" track (a Bangla story came in English): the original is the one
+/// to take whenever it is named.
+fn formats_in<'a>(list: impl Iterator<Item = &'a Value>) -> Vec<Format> {
+    let mut formats: Vec<Format> = list.filter_map(Format::of).collect();
+    if formats.iter().any(|f| f.original) {
+        for f in formats.iter_mut().filter(|f| !f.video) {
+            f.secondary = !f.original;
+        }
+    }
+    formats
+}
+
 /// The picture at or under `cap` (the closest above when every one is
 /// bigger), MP4 before WebM at the same size so the result stays an .mp4,
 /// and the best sound in the picture's own container.
 ///
-/// A phone joins with Android's own muxer, which takes no AV1 (MP4 only from
-/// Android 14, WebM never) and no MP4 sound in WebM or WebM sound in MP4: there
-/// the picture is H.264 or VP9 and the sound shares its container.
+/// A phone joins without FFmpeg, so no MP4 sound in WebM or WebM sound in
+/// MP4: there the sound shares the picture's container. AV1 only up to the
+/// size the phone's own chip plays (`plays_av1`).
 fn choose(formats: &[Format], cap: Option<u64>) -> Option<(Format, Option<Format>)> {
-    choose_for(formats, cap, cfg!(target_os = "android"))
+    #[cfg(target_os = "android")]
+    return choose_for(formats, cap, Some(crate::android::plays_av1()));
+    #[cfg(not(target_os = "android"))]
+    choose_for(formats, cap, None)
 }
 
-fn choose_for(formats: &[Format], cap: Option<u64>, phone: bool) -> Option<(Format, Option<Format>)> {
-    let joinable = |f: &&Format| !phone || !f.video || !f.codec.starts_with("av01");
-    let mut usable: Vec<&Format> = formats.iter().filter(|f| !f.secondary).filter(joinable).collect();
+/// `phone`: `None` on a PC, else the biggest AV1 picture the phone plays (0 =
+/// none).
+fn choose_for(formats: &[Format], cap: Option<u64>, phone: Option<u64>) -> Option<(Format, Option<Format>)> {
+    let plays = |f: &&Format| phone.is_none_or(|most| !f.video || !f.codec.starts_with("av01") || f.side() <= most);
+    let mut usable: Vec<&Format> = formats.iter().filter(|f| !f.secondary).filter(plays).collect();
     if usable.iter().all(|f| !f.video) {
-        // Only AV1 pictures: better than nothing (the join may still work).
+        // Only AV1 pictures: better than nothing (a player app may do it).
         usable = formats.iter().filter(|f| !f.secondary).collect();
     }
     let pictures: Vec<&&Format> = usable.iter().filter(|f| f.video && f.height > 0).collect();
@@ -186,7 +301,7 @@ fn choose_for(formats: &[Format], cap: Option<u64>, phone: bool) -> Option<(Form
     };
     // A phone cannot join across containers: the other container's picture
     // of the same size when it has matching sound.
-    if phone {
+    if phone.is_some() {
         if let Some(sd) = &sound {
             if sd.container != picture.container {
                 if let Some(other) = pictures
@@ -817,12 +932,11 @@ fn sizes() -> &'static Mutex<HashMap<(String, u64), u64>> {
 }
 
 fn remember_sizes(id: &str, player: &Value) {
-    let formats: Vec<Format> = ["/streamingData/adaptiveFormats", "/streamingData/formats"]
-        .iter()
-        .filter_map(|at| player.pointer(at).and_then(Value::as_array))
-        .flatten()
-        .filter_map(Format::of)
-        .collect();
+    let formats = formats_in(["/streamingData/adaptiveFormats", "/streamingData/formats"].iter().filter_map(|at| player.pointer(at).and_then(Value::as_array)).flatten());
+    // An answer that was refused names none: what was known stays.
+    if !formats.is_empty() {
+        tracks().lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), tracks_in(&formats));
+    }
     let mut map = sizes().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(a) = choose_sound(&formats).filter(|a| a.bytes > 0) {
         map.insert((id.to_string(), 0), a.bytes);
@@ -864,6 +978,15 @@ pub fn facts_from_page(page_url: &str, page: &str) -> Option<(String, Vec<u64>)>
     }
     remember_sizes(&id, &player);
     Some((v.get("title").and_then(Value::as_str).unwrap_or("").trim().to_string(), sides))
+}
+
+/// The heights the video at `page_url` comes in, largest first (empty until
+/// they were read).
+pub fn known_sides(page_url: &str) -> Vec<u64> {
+    let Some(id) = crate::engine::youtube_id(page_url) else { return Vec::new() };
+    let mut v: Vec<u64> = sizes().lock().unwrap_or_else(|e| e.into_inner()).keys().filter(|(i, s)| *i == id && *s > 0).map(|k| k.1).collect();
+    v.sort_unstable_by(|a, b| b.cmp(a));
+    v
 }
 
 /// The size of quality `side` (0 = sound alone) of the video at `page_url`,
@@ -965,18 +1088,23 @@ async fn read(client: &reqwest::Client, opts: &EngineOpts, id: &str) -> Result<(
     if player.pointer("/videoDetails/isLive").and_then(Value::as_bool).unwrap_or(false) {
         return Err(anyhow!("a live stream"));
     }
+    remember_sizes(id, &player);
     let streams_at = |at: &str| -> Vec<Format> {
-        player.pointer(at).and_then(Value::as_array).into_iter().flatten().filter_map(Format::of).collect()
+        formats_in(player.pointer(at).and_then(Value::as_array).into_iter().flatten())
     };
     let mut formats = streams_at("/streamingData/adaptiveFormats");
     let muxed = formats.is_empty();
     if muxed {
         formats = streams_at("/streamingData/formats");
     }
-    let cap = crate::engine::quality_cap(&opts.quality_pref);
+    let (quality, lang) = asked(opts);
+    if !keep_sound(&mut formats, &lang) {
+        return Err(anyhow!("the video has no sound in \"{lang}\" here"));
+    }
+    let cap = crate::engine::quality_cap(&quality);
     // The sound alone: its best M4A track (WebM/Opus where there is none),
     // fetched as one file.
-    if crate::engine::wants_audio_only(&opts.quality_pref) {
+    if crate::engine::wants_audio_only(&quality) {
         let sound = choose_sound(&formats).ok_or_else(|| anyhow!("the player lists no sound stream"))?;
         let (ns, sigs) = challenges(std::slice::from_ref(&sound));
         let solved = if ns.is_empty() && sigs.is_empty() {
@@ -1096,7 +1224,7 @@ mod tests {
     }
 
     #[test]
-    fn phone_skips_av1_and_matches_sound() {
+    fn phone_takes_av1_it_plays_and_matches_sound() {
         let list: Vec<Format> = [
             fmt(398, "video/mp4; codecs=\"av01.0.05M.08\"", 1280, 720, 1_500_000),
             fmt(247, "video/webm; codecs=\"vp9\"", 1280, 720, 1_400_000),
@@ -1105,13 +1233,18 @@ mod tests {
         .iter()
         .filter_map(Format::of)
         .collect();
-        let (v, a) = choose_for(&list, Some(720), true).unwrap();
+        let (v, a) = choose_for(&list, Some(720), Some(0)).unwrap();
         assert_eq!((v.itag, a.unwrap().itag), (247, 251));
         // The PC keeps MP4 first.
-        assert_eq!(choose_for(&list, Some(720), false).unwrap().0.itag, 398);
+        assert_eq!(choose_for(&list, Some(720), None).unwrap().0.itag, 398);
+        // A phone that plays AV1 of this size, and one that plays only less.
+        let mut with_m4a = list.clone();
+        with_m4a.extend(Format::of(&fmt(140, "audio/mp4; codecs=\"mp4a.40.2\"", 0, 0, 130_000)));
+        let pick = |most| choose_for(&with_m4a, Some(720), Some(most)).map(|(v, a)| (v.itag, a.unwrap().itag)).unwrap();
+        assert_eq!((pick(480), pick(2160)), ((247, 251), (398, 140)));
         let mut with_avc = list.clone();
         with_avc.extend([fmt(136, "video/mp4; codecs=\"avc1.4d401f\"", 1280, 720, 2_000_000), fmt(140, "audio/mp4; codecs=\"mp4a.40.2\"", 0, 0, 130_000)].iter().filter_map(Format::of));
-        let (v, a) = choose_for(&with_avc, Some(720), true).unwrap();
+        let (v, a) = choose_for(&with_avc, Some(720), Some(2160)).unwrap();
         assert_eq!((v.itag, a.unwrap().itag), (136, 140));
     }
 
@@ -1154,6 +1287,71 @@ mod tests {
     fn cap_below_everything_takes_the_smallest() {
         let (v, _) = choose(&formats(), Some(144)).unwrap();
         assert_eq!(v.itag, 136);
+    }
+
+    /// As YouTube sent it for a Bangla story (2026-12-24): the English dub
+    /// made by a machine is its "default".
+    #[test]
+    fn the_original_sound_is_taken_not_the_dub() {
+        let track = |rate: u64, id: &str, default: bool, tags: &str, drc: bool| {
+            let mut f = fmt(140, "audio/mp4; codecs=\"mp4a.40.2\"", 0, 0, rate);
+            f["audioTrack"] = json!({"id": id, "audioIsDefault": default});
+            f["xtags"] = json!(tags);
+            f["isDrc"] = json!(drc);
+            f["url"] = json!(format!("https://x/{id}/{rate}"));
+            f
+        };
+        let mut list = vec![
+            fmt(137, "video/mp4; codecs=\"avc1\"", 1920, 1080, 4_000_000),
+            track(140_000, "en-US.10", true, "ChQKBWFjb250EgtkdWJiZWQtYXV0bwoNCgRsYW5nEgVlbi1VUw", false),
+            track(132_149, "bn.4", false, "ChEKBWFjb250EghvcmlnaW5hbAoICgNkcmMSATEKCgoEbGFuZxICYm4", true),
+            track(132_135, "bn.4", false, "ChEKBWFjb250EghvcmlnaW5hbAoKCgRsYW5nEgJibg", false),
+            track(132_137, "bn.4", false, "ChEKBWFjb250EghvcmlnaW5hbAoKCgRsYW5nEgJibgoHCgJ2YhIBMQ", false),
+        ];
+        let right = Some("https://x/bn.4/132135".to_string());
+        assert_eq!(choose_sound(&formats_in(list.iter())).unwrap().url, right);
+        assert_eq!(choose(&formats_in(list.iter()), None).unwrap().1.unwrap().url, right);
+        // The phone's browser passes the id without the tags.
+        list.truncate(2);
+        list.push(json!({"itag": 140, "mimeType": "audio/mp4", "url": "https://x/own", "bitrate": 1, "audioTrack": {"id": "bn.4", "audioIsDefault": false}}));
+        assert_eq!(choose_sound(&formats_in(list.iter())).unwrap().url.as_deref(), Some("https://x/own"));
+        // No original named: the default, as before.
+        list.truncate(2);
+        assert!(choose_sound(&formats_in(list.iter())).unwrap().url.unwrap().contains("en-US.10"));
+    }
+
+    #[test]
+    fn a_dub_is_taken_when_asked_for() {
+        let track = |id: &str, name: &str, drc: bool| {
+            let mut f = fmt(140, "audio/mp4; codecs=\"mp4a.40.2\"", 0, 0, if drc { 9 } else { 5 });
+            f["audioTrack"] = json!({"id": id, "displayName": name, "audioIsDefault": id == "en-US.10"});
+            f["isDrc"] = json!(drc);
+            f["url"] = json!(format!("https://x/{id}/{drc}"));
+            f
+        };
+        let list = [
+            fmt(137, "video/mp4; codecs=\"avc1\"", 1920, 1080, 4_000_000),
+            track("es.10", "Spanish", false),
+            track("en-US.10", "English (US)", true),
+            track("en-US.10", "English (US)", false),
+            track("bn.4", "Bangla original", false),
+        ];
+        let sound = |lang: &str| {
+            let mut f = formats_in(list.iter());
+            keep_sound(&mut f, lang).then(|| (choose_sound(&f).unwrap().url.unwrap(), choose(&f, None).unwrap().1.unwrap().url.unwrap()))
+        };
+        let both = |u: &str| Some((u.to_string(), u.to_string()));
+        assert_eq!(sound(""), both("https://x/bn.4/false"));
+        assert_eq!(sound("bn"), both("https://x/bn.4/false"));
+        assert_eq!(sound("en-US"), both("https://x/en-US.10/false"));
+        assert_eq!(sound("en"), both("https://x/en-US.10/false"));
+        assert_eq!(sound("fr"), None);
+        let named = |v: Vec<(String, String)>| v.into_iter().map(|(a, b)| format!("{a}={b}")).collect::<Vec<_>>();
+        assert_eq!(named(tracks_in(&formats_in(list.iter()))), ["bn=Bangla original", "en-US=English (US)", "es=Spanish"]);
+        // One sound only: nothing to choose.
+        assert!(tracks_in(&formats_in(list[..2].iter())).is_empty());
+        let opts = EngineOpts { quality_pref: "mp3 +lang=en-US@part=1-9".into(), ..Default::default() };
+        assert_eq!(asked(&opts), ("mp3".to_string(), "en-US".to_string()));
     }
 
     #[test]

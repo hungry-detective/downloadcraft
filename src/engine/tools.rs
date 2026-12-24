@@ -232,10 +232,16 @@ pub async fn ffmpeg_mux(
     dest: &PathBuf,
 ) -> Result<()> {
     // An MP4 pair needs no FFmpeg (nor Android's muxer): the app joins it.
-    if let Some(a) = audio.filter(|_| dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))) {
+    // So does a WebM pair (VP9 or AV1 with Opus), into .webm or .mkv.
+    let kind = dest.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if let Some(a) = audio.filter(|_| ["mp4", "webm", "mkv"].contains(&kind.as_str())) {
         let part = video.with_extension("joined");
         let (v, a, p) = (video.to_path_buf(), a.to_path_buf(), part.clone());
-        let done = tokio::task::spawn_blocking(move || mp4join::join_finished(&v, &a, &p)).await;
+        let done = tokio::task::spawn_blocking(move || match kind.as_str() {
+            "mp4" => mp4join::join_finished(&v, &a, &p),
+            k => webmjoin::join_finished(&v, &a, &p, k == "webm"),
+        })
+        .await;
         match done.unwrap_or_else(|e| Err(anyhow!("{e}"))) {
             Ok(()) => match place_joined(&part, dest).await {
                 Ok(()) => return Ok(()),
@@ -320,7 +326,10 @@ pub(crate) fn proxy_choice(field: &str) -> ProxyChoice {
 
 /// yt-dlp release asset, fetched only when a YouTube download needs one and
 /// no copy is on PATH.
-pub(crate) const YTDLP_URL: &str = if cfg!(all(windows, target_arch = "x86")) {
+pub(crate) const YTDLP_URL: &str = if cfg!(target_os = "android") {
+    // The Python program itself (src/engine/phone_ytdlp.rs).
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+} else if cfg!(all(windows, target_arch = "x86")) {
     // 32-bit Windows cannot run the x64 build.
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_x86.exe"
 } else if cfg!(all(windows, target_arch = "aarch64")) {
@@ -576,6 +585,7 @@ pub fn deno_install_blocking() -> Result<std::path::PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
     }
+    crate::platform::unquarantine(&tmp);
     std::fs::rename(&tmp, &dst)?;
     // Must answer like a supported Deno, or it is not kept.
     let mut cmd = std::process::Command::new(&dst);
@@ -626,19 +636,52 @@ pub fn is_youtube_list(url: &str) -> bool {
         || path.starts_with("/user/")
 }
 
+/// A link to one video opened from a playlist: (the video alone, the whole
+/// playlist). Not for lists only the signed-in user can open.
+pub fn video_in_list(url: &str) -> Option<(String, String)> {
+    let u = reqwest::Url::parse(url).ok()?;
+    let host = u.host_str()?.trim_start_matches("www.").trim_start_matches("m.");
+    if !["youtube.com", "youtu.be", "music.youtube.com"].contains(&host) || u.path() == "/playlist" {
+        return None;
+    }
+    let list = u.query_pairs().find(|(k, _)| k == "list").map(|(_, v)| v.into_owned())?;
+    let plain = list.len() > 4 && list.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let id = youtube_id(url)?;
+    // "RD…" is a mix: made for the viewer, it has no page of its own.
+    plain.then(|| {
+        let whole = if list.starts_with("RD") {
+            format!("https://www.youtube.com/watch?v={id}&list={list}")
+        } else {
+            format!("https://www.youtube.com/playlist?list={list}")
+        };
+        (format!("https://www.youtube.com/watch?v={id}"), whole)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_video_opened_from_a_playlist_is_both() {
+    let (one, all) = video_in_list("https://www.youtube.com/watch?v=abcdefghijk&list=PL12345&index=3").unwrap();
+    assert_eq!((one.as_str(), all.as_str()), ("https://www.youtube.com/watch?v=abcdefghijk", "https://www.youtube.com/playlist?list=PL12345"));
+    assert!(video_in_list("https://youtu.be/abcdefghijk?list=PL12345").is_some());
+    for no in ["https://www.youtube.com/watch?v=abcdefghijk", "https://www.youtube.com/watch?v=abcdefghijk&list=WL", "https://www.youtube.com/playlist?list=PL12345", "https://x.com/watch?v=abcdefghijk&list=PL12345"] {
+        assert!(video_in_list(no).is_none(), "{no}");
+    }
+}
+
 /// The videos of a playlist / channel: (watch URL, title), via yt-dlp's
 /// flat listing (no video is downloaded). The list's own title comes first.
 pub async fn playlist_entries(url: &str, opts: &EngineOpts) -> Result<(String, Vec<(String, String)>)> {
     let client = opts.build_client()?;
     let exe = ensure_ytdlp(&client).await?;
-    let mut cmd = tokio::process::Command::new(exe);
+    let mut cmd = tokio::process::Command::from(ytdlp_command(&exe));
     cmd.kill_on_drop(true);
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.arg("--flat-playlist").arg("-J").arg("--no-warnings");
+    cmd.arg("--flat-playlist").arg("--yes-playlist").arg("-J").arg("--no-warnings");
     if let Some((name, path)) = js_runtime_path() {
         cmd.arg("--js-runtimes").arg(format!("{name}:{}", path.display()));
     }
@@ -695,13 +738,14 @@ pub async fn playlist_entries(url: &str, opts: &EngineOpts) -> Result<(String, V
 pub(crate) fn youtube_own_reader_allowed(opts: &EngineOpts) -> bool {
     // HDR is yt-dlp's (it picks the HDR stream and keeps it in an MKV).
     !wants_hdr(&opts.quality_pref)
-        && opts.extras.is_empty()
+        && opts.extras.at_most_lang()
         && crate::model::ui_pref_str("youtube_engine", "auto") != "ytdlp"
         && std::env::var("DOWNLOAD_CRAFT_NO_OWN_YOUTUBE").is_err()
 }
 
 pub(crate) fn youtube_ytdlp_first(opts: &EngineOpts) -> bool {
-    if wants_hdr(&opts.quality_pref) {
+    // The app's other ways to read YouTube know no sound language.
+    if wants_hdr(&opts.quality_pref) || !opts.extras.lang.is_empty() {
         return true;
     }
     match crate::model::ui_pref_str("youtube_engine", "auto").as_str() {
@@ -750,13 +794,9 @@ pub async fn prepare_helpers() -> Vec<String> {
 }
 
 pub(crate) async fn ensure_ytdlp(client: &reqwest::Client) -> Result<std::path::PathBuf> {
-    // The desktop's yt-dlp does not run on a phone.
+    // On a phone it runs in the app's own Python.
     #[cfg(target_os = "android")]
-    {
-        let _ = client;
-        return Err(anyhow!("this site needs yt-dlp, which the Android app does not have: open the page in Browser, play the video and tap Download (YouTube, X, TikTok and Facebook work directly)"));
-    }
-    #[allow(unreachable_code)]
+    tokio::task::spawn_blocking(prepare).await.map_err(|e| anyhow!("{e}"))??;
     let source=YtdlpSource::from_settings();
     let local=ytdlp_local_path().filter(|p|crate::platform::executable_file(p));
     let (existing,managed)=select_ytdlp(source,ytdlp_on_path(),ytdlp_custom_path(),local);
@@ -799,10 +839,18 @@ pub(crate) async fn fetch_ytdlp(client: &reqwest::Client, dst: &std::path::Path)
             bytes.len()
         ));
     }
+    // Its checksum, from the list the release carries. (No list: the file came
+    // over HTTPS from the same place, and it still has to start below.)
+    if let Some(want) = ytdlp_sum(client).await {
+        if want != sha256_hex(&bytes) {
+            return Err(anyhow!("yt-dlp fetch: the file does not match its checksum; previous copy retained"));
+        }
+    }
     let tmp = dst.with_file_name(format!("yt-dlp.{}.part{}",std::process::id(),if cfg!(windows){".exe"}else{""}));
     tokio::fs::write(&tmp, &bytes).await?;
     #[cfg(unix)]
     {use std::os::unix::fs::PermissionsExt;tokio::fs::set_permissions(&tmp,std::fs::Permissions::from_mode(0o700)).await?;}
+    crate::platform::unquarantine(&tmp);
     let probe = tmp.clone();
     let answered = tokio::task::spawn_blocking(move || ytdlp_first_version(&probe)).await.unwrap_or(None);
     if answered.is_none() {
@@ -823,10 +871,30 @@ pub(crate) async fn fetch_ytdlp(client: &reqwest::Client, dst: &std::path::Path)
     Ok(())
 }
 
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(data))
+}
+
+/// The checksum the latest yt-dlp release lists for this system's file.
+async fn ytdlp_sum(client: &reqwest::Client) -> Option<String> {
+    let (base, file) = YTDLP_URL.rsplit_once('/')?;
+    let r = client.get(format!("{base}/SHA2-256SUMS")).send().await.ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    sum_for(&r.text().await.ok()?, file)
+}
+
+/// The line "<sha256>  <file>" for exactly this file.
+pub(crate) fn sum_for(list: &str, file: &str) -> Option<String> {
+    list.lines().filter_map(|l| l.split_once("  ")).find(|(_, f)| f.trim() == file).map(|(s, _)| s.trim().to_ascii_lowercase())
+}
+
 /// `--version` of a copy that was just downloaded, with the long first-run
 /// allowance (`platform::first_run_output`).
 pub(crate) fn ytdlp_first_version(exe: &std::path::Path) -> Option<String> {
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = ytdlp_command(exe);
     cmd.arg("--version");
     let out = crate::platform::first_run_output(cmd)?;
     let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -893,7 +961,7 @@ pub fn ytdlp_bin_dir() -> Option<std::path::PathBuf> {
 /// Ask the helper for its version. This *runs* it (about a second for the
 /// frozen build), so never call it from a UI thread.
 pub(crate) fn ytdlp_version(exe: &std::path::Path) -> Option<String> {
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = ytdlp_command(exe);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1251,7 +1319,44 @@ pub fn version_older(have: &str, latest: &str) -> bool {
 }
 
 /// Newest release tag of a GitHub repo ("yt-dlp/yt-dlp"), or `None` offline.
+///
+/// GitHub's API answers 60 questions an hour per address, and a phone on
+/// mobile data shares its address with many others: refused there, the tag is
+/// read from where the release page leads (".../releases/tag/<tag>").
 pub(crate) async fn latest_release_tag(client: &reqwest::Client, repo: &str) -> Option<String> {
+    if let Some(tag) = release_tag_from_api(client, repo).await {
+        return Some(tag);
+    }
+    let page = client
+        .head(format!("https://github.com/{repo}/releases/latest"))
+        .header(reqwest::header::USER_AGENT, format!("download_craft/{}", crate::model::APP_VERSION))
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .ok()?;
+    tag_in_link(page.url().as_str())
+}
+
+/// The tag a GitHub release page's address names.
+fn tag_in_link(link: &str) -> Option<String> {
+    let tag = link.split_once("/releases/tag/")?.1.split(['?', '#', '/']).next()?;
+    (!tag.is_empty()).then(|| tag.to_string())
+}
+
+#[cfg(test)]
+mod release_tag_tests {
+    use super::tag_in_link;
+
+    #[test]
+    fn a_release_page_names_its_tag() {
+        assert_eq!(tag_in_link("https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12").as_deref(), Some("2026.12.12"));
+        assert_eq!(tag_in_link("https://github.com/a/b/releases/tag/b6.1?x=1").as_deref(), Some("b6.1"));
+        assert_eq!(tag_in_link("https://github.com/yt-dlp/yt-dlp/releases/latest"), None);
+        assert_eq!(tag_in_link("https://github.com/yt-dlp/yt-dlp/releases"), None);
+    }
+}
+
+async fn release_tag_from_api(client: &reqwest::Client, repo: &str) -> Option<String> {
     let v: serde_json::Value = client
         .get(format!("https://api.github.com/repos/{repo}/releases/latest"))
         // GitHub's API rejects requests without a User-Agent.

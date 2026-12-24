@@ -404,6 +404,8 @@ jobs:
           cp Cargo.lock android/rust/
           (cd android/rust && cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 --platform 26 -o ../app/src/main/jniLibs build --release)
           find android/app/src/main/jniLibs -name 'libsevenz_rust2*.so' -delete
+          # Python for yt-dlp (python.org's Android build, checked by SHA-256).
+          python3 android/phone_python.py
           cd android && chmod +x gradlew
           # Maven Central sometimes answers 429 (too many requests): wait, go on.
           for wait in 60 120 180 0; do
@@ -481,9 +483,11 @@ jobs:
           for f in dist/*-windows-x64.zip; do
             [ -e "$f" ] && mv "$f" "${f%.zip}-portable.zip"
           done
+          # Download buttons and this version's notes only.
+          python3 scripts/release_page.py "$RELEASE_TAG" dist > page.md
           gh release create "$RELEASE_TAG" dist/* \
             --title "Download Craft $version" \
-            --notes-file RELEASE-NOTES.md
+            --notes-file page.md
   # The browser stores: every release tag sends the extension to Firefox
   # Add-ons (listed) and Microsoft Edge Add-ons, so store installs update by
   # themselves. Each store is skipped until its API secrets are set:
