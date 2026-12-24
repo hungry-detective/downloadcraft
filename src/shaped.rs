@@ -562,6 +562,12 @@ fn cached(ctx: &egui::Context, text: &str, size: f32) -> Option<(egui::TextureId
     Some((id, sz))
 }
 
+/// Whether this computer has a font that can shape and draw `text` (a small
+/// Linux may have none for Hindi or Bangla).
+pub fn has_font(ctx: &egui::Context, text: &str, size: f32) -> bool {
+    cached(ctx, text, size).is_some()
+}
+
 /// Shaped width of `text` at `font`'s size. Falls back to egui's own layout for
 /// text that needs no shaping, so elision decisions match what is drawn.
 pub fn width(p: &egui::Painter, text: &str, font: &egui::FontId) -> f32 {

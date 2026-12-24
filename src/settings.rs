@@ -6579,6 +6579,8 @@ impl SettingsApp {
                         "ko" => "Korean",
                         "ar" => "Arabic",
                         "fa" => "Persian",
+                        "hi" => "Hindi",
+                        "bn" => "Bangla",
                         _ => name.as_str(),
                     };
                     // A phone has every script's font: load it and let egui
@@ -6587,7 +6589,7 @@ impl SettingsApp {
                     if phone {
                         crate::fonts::ensure_text(ui.ctx(), name);
                     }
-                    let drawable = (!phone && crate::shaped::needs_shaping(name))
+                    let drawable = (!phone && crate::shaped::needs_shaping(name) && crate::shaped::has_font(ui.ctx(), name, font.size))
                         || ui.fonts(|f| f.has_glyphs(&font, name));
                     let name = if drawable { name } else { &english.to_string() };
                     let plain = phone.then(|| ui.painter().layout_no_wrap(name.to_string(), font.clone(), if on { t.text } else { t.text2 }));

@@ -597,6 +597,7 @@ mod tests {
         let ours = |v: &str| match std::env::consts::OS {
             "macos" => format!("DownloadCraft-{v}-macos-Universal.zip"),
             "linux" => format!("DownloadCraft-{v}-linux-x86_64.AppImage"),
+            _ if cfg!(target_arch = "x86") => format!("DownloadCraft-{v}-windows-x86.zip"),
             _ => format!("DownloadCraft-{v}-windows-x64-portable.zip"),
         };
         let list = serde_json::json!([
