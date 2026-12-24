@@ -584,7 +584,8 @@ pub fn width(p: &egui::Painter, text: &str, font: &egui::FontId) -> f32 {
     let ppp = p.ctx().pixels_per_point().clamp(1.0, 4.0);
     let w = shape_run(text, (font.size * ppp).clamp(6.0, 300.0))
         .map(|s| s.width / ppp)
-        .unwrap_or(0.0);
+        // No font to shape it with: [`draw`] uses egui's own layout then.
+        .unwrap_or_else(|| p.layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::WHITE).size().x);
     WIDTHS.with(|c| {
         let mut c = c.borrow_mut();
         if c.len() >= WIDTH_MAX {
@@ -768,6 +769,24 @@ pub fn draw(
 mod tests {
     use super::*;
     use ab_glyph::Font as _;
+
+    /// A script no font here can shape still takes the room it is drawn in
+    /// (Hindi on a Mac or a small Linux measured 0 and ran over its box).
+    #[test]
+    fn text_is_measured_as_wide_as_it_is_drawn() {
+        let ctx = egui::Context::default();
+        crate::fonts::install_in(&ctx, false);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let p = ctx.debug_painter();
+            let font = egui::FontId::proportional(12.0);
+            // Hindi, Bangla, Tibetan (few computers have a font for it).
+            for name in ["हिन्दी", "বাংলা", "བོད་སྐད"] {
+                let drawn = draw(&p, egui::Pos2::ZERO, egui::Align2::LEFT_TOP, name, font.clone(), egui::Color32::WHITE).x;
+                let w = width(&p, name, &font);
+                assert!(w > 1.0 && (w - drawn).abs() < 3.0, "{name}: measured {w}, drawn {drawn}");
+            }
+        });
+    }
 
     /// A file dialog holds a *path*: Latin prefix plus a Bengali name. Both
     /// halves have to come out of one shaper run sequence, the Latin from the
