@@ -156,7 +156,7 @@ fn working_text(part: Part) -> &'static str {
 
 /// Run `parts` one after another on a worker thread, re-checking each.
 fn run_fixes(tx: Sender<Msg>, parts: Vec<Part>) {
-    std::thread::spawn(move || {
+    crate::threads::go(move || {
         for part in parts {
             let _ = tx.send(Msg::State(part, State::Working(working_text(part).into())));
             let state = match fix(part) {
@@ -170,7 +170,7 @@ fn run_fixes(tx: Sender<Msg>, parts: Vec<Part>) {
 }
 
 fn run_checks(tx: Sender<Msg>, parts: Vec<Part>) {
-    std::thread::spawn(move || {
+    crate::threads::go(move || {
         for part in parts {
             let _ = tx.send(Msg::State(part, check(part)));
         }
@@ -255,7 +255,7 @@ impl SetupApp {
 
 fn close_soon(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-    std::thread::spawn(|| {
+    crate::threads::go(|| {
         std::thread::sleep(Duration::from_millis(400));
         std::process::exit(0);
     });

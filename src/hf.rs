@@ -336,7 +336,7 @@ impl HfApp {
         match parse_repo(&q) {
             Some((base, repo)) => {
                 self.busy = format!("Reading the files of {repo}…");
-                std::thread::spawn(move || {
+                crate::threads::go(move || {
                     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
                     let a = match rt {
                         Ok(rt) => match rt.block_on(list_files(&base, &repo, &token)) {
@@ -350,7 +350,7 @@ impl HfApp {
             }
             None => {
                 self.busy = format!("Searching for \u{201c}{q}\u{201d}…");
-                std::thread::spawn(move || {
+                crate::threads::go(move || {
                     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
                     let a = match rt {
                         Ok(rt) => match rt.block_on(search(&q, &token)) {
@@ -475,7 +475,7 @@ impl HfApp {
         }
         self.done = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        std::thread::spawn(|| {
+        crate::threads::go(|| {
             std::thread::sleep(std::time::Duration::from_millis(400));
             std::process::exit(0);
         });

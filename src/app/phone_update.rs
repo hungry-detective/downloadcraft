@@ -193,7 +193,7 @@ impl CraftApp {
             return;
         }
         ui_pref_set_str("ytdlp_checked_at", &secs.to_string());
-        std::thread::spawn(|| eprintln!("[yt-dlp] {}", crate::engine::ytdlp_update_check_blocking()));
+        crate::threads::go(|| eprintln!("[yt-dlp] {}", crate::engine::ytdlp_update_check_blocking()));
     }
 
     /// Download the new version, check it, and open Android's installer. A

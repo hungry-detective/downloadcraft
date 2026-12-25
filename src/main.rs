@@ -4,6 +4,7 @@
 //! %APPDATA%/download_craft/crash.log and the in-app log/queues panels.
 
 mod aes128;
+mod threads;
 mod archive;
 mod preview;
 mod sendto;
@@ -317,9 +318,9 @@ fn main() -> eframe::Result<()> {
     }
     // Site rules for the browser extension: newer ones from the project, at
     // most once a day, off the UI thread.
-    std::thread::spawn(crate::native_host::refresh_site_rules);
+    crate::threads::go(crate::native_host::refresh_site_rules);
     // The last run crashed: offer to report it (once per crash).
-    std::thread::spawn(crate::crash::offer_if_pending);
+    crate::threads::go(crate::crash::offer_if_pending);
     // A window that stops answering gets a report too.
     crate::crash::watch_for_freezes();
     // aria2's RPC: AriaNg and aria2 browser add-ons send downloads here.

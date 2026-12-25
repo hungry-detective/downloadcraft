@@ -1024,7 +1024,7 @@ impl eframe::App for Host {
                 ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
                 // Viewport Close is async and has been seen to no-op: back
                 // it with a process exit (harmless if already closed).
-                std::thread::spawn(|| {
+                crate::threads::go(|| {
                     std::thread::sleep(Duration::from_millis(400));
                     std::process::exit(0);
                 });

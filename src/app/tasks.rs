@@ -9,9 +9,14 @@ impl CraftApp {
     /// (moved or deleted): looked at every 5 s on a thread of its own.
     pub(crate) fn check_missing_files(&mut self) {
         if let Some(rx) = &self.missing_rx {
-            if let Ok(set) = rx.try_recv() {
-                self.missing = set;
-                self.missing_rx = None;
+            match rx.try_recv() {
+                Ok(set) => {
+                    self.missing = set;
+                    self.missing_rx = None;
+                }
+                // No thread was to be had: looked at again in 5 s.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.missing_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
         if self.missing_rx.is_some() || self.missing_at.elapsed() < std::time::Duration::from_secs(5) {
@@ -26,7 +31,7 @@ impl CraftApp {
             .collect();
         let (tx, rx) = std::sync::mpsc::channel();
         self.missing_rx = Some(rx);
-        std::thread::spawn(move || {
+        crate::threads::go(move || {
             let gone = rows.into_iter().filter(|(_, p)| !crate::model::is_there(p)).map(|(id, _)| id).collect();
             let _ = tx.send(gone);
         });
@@ -618,7 +623,7 @@ impl CraftApp {
         let bad = self.bad_archive_tx.clone();
         let finished = path.to_path_buf();
         self.push_log(if test { format!("Testing {}…", vol.first) } else { format!("Extracting {}…", vol.first) });
-        std::thread::spawn(move || {
+        crate::threads::go(move || {
             let shown = vol.first.clone();
             // Settings → Archives → Archive passwords: tried in order after
             // no password; the one that opens it moves to the top.

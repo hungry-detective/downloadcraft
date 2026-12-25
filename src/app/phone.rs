@@ -697,7 +697,7 @@ fn copied_link() -> String {
     static SEEN: std::sync::Mutex<(Option<Instant>, String)> = std::sync::Mutex::new((None, String::new()));
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        std::thread::spawn(|| loop {
+        crate::threads::go(|| loop {
             let asked = SEEN.lock().is_ok_and(|g| g.0.is_some_and(|t| t.elapsed().as_secs() < 3));
             if asked {
                 let now = copied_link_now();
@@ -2571,7 +2571,7 @@ impl CraftApp {
             let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
             if pill(ui, row, egui::Id::new("pc_find"), if finding { "Looking on this Wi-Fi…" } else { "Find computers on this Wi-Fi" }, false, false) && !finding {
                 let (tx, rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
+                crate::threads::go(move || {
                     let _ = tx.send(crate::sendto::discover());
                 });
                 app.phone.find_rx = Some(rx);
@@ -2608,7 +2608,7 @@ impl CraftApp {
                 app.remote_tick();
                 let (tx, rx) = std::sync::mpsc::channel();
                 let (addr, code) = (app.phone.pair_addr.clone(), app.phone.pair_code.clone());
-                std::thread::spawn(move || {
+                crate::threads::go(move || {
                     let r = crate::sendto::pair(&addr, &code, "").map(|c| c.name).map_err(|e| format!("Could not pair: {e:#}"));
                     let _ = tx.send(r);
                 });
@@ -3921,7 +3921,7 @@ impl CraftApp {
                         crate::model::ui_pref_set_bool("remote_enabled", true);
                         self.remote_tick();
                         self.phone_note(&format!("Pairing with {}…", if name.is_empty() { &addr } else { &name }));
-                        std::thread::spawn(move || {
+                        crate::threads::go(move || {
                             let r = crate::sendto::pair(&addr, &code, &name);
                             crate::sendto::news_pub(match r {
                                 Ok(c) => format!("Paired with {}. Both can send to each other now.", c.name),
@@ -3970,6 +3970,8 @@ impl CraftApp {
                 let thumb = f.next().unwrap_or("").trim().to_string();
                 let quality = f.next().unwrap_or("").trim().to_string();
                 let on = f.next().unwrap_or("").trim().to_string();
+                // The site's own "x-..." request headers, which its server may want again.
+                let tokens: std::collections::BTreeMap<String, String> = f.next().and_then(|j| serde_json::from_str(j.trim()).ok()).unwrap_or_default();
                 if url.is_empty() {
                     return;
                 }
@@ -3982,6 +3984,7 @@ impl CraftApp {
                             if !agent.is_empty() {
                                 item.extra_headers.insert("User-Agent".to_string(), agent);
                             }
+                            item.extra_headers.extend(tokens);
                             crate::sendto::send_row_link_in_background(item, to);
                         }
                         None => crate::sendto::news_pub(format!("{on} is not paired any more.")),
@@ -4002,6 +4005,7 @@ impl CraftApp {
                 if !agent.is_empty() {
                     self.add_headers.insert("User-Agent".to_string(), agent);
                 }
+                self.add_headers.extend(tokens);
                 self.show_add = false;
                 self.commit_add(true);
                 if self.show_add {

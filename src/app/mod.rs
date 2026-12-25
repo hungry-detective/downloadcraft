@@ -801,7 +801,7 @@ impl CraftApp {
         // Not on Android: every read there shows Android's "pasted from
         // your clipboard" notice; the phone's add sheet reads it once.
         #[cfg(not(target_os = "android"))]
-        std::thread::spawn(move || clipboard_watch(tx));
+        crate::threads::go(move || clipboard_watch(tx));
         #[cfg(target_os = "android")]
         drop(tx);
         let (conv_tx_init, conv_rx_init) = std::sync::mpsc::channel();
@@ -1053,7 +1053,7 @@ impl CraftApp {
         // directories and invoke OS tools. Keep them off the window-creation
         // path so the desktop can show the app immediately.
         let start_with_windows = app.start_with_windows;
-        std::thread::spawn(move || {
+        crate::threads::go(move || {
             crate::model::sweep_stale_locks();
             let mut notes = Vec::new();
             // A copy run on a data folder of its own (a test profile, server
@@ -1133,11 +1133,49 @@ pub(crate) fn open_path(path: &std::path::Path, reveal: bool) { crate::platform:
 #[cfg(windows)]
 fn select_in_file_manager(path: &std::path::Path) {
     let path = path.to_path_buf();
-    std::thread::spawn(move || {
+    let opening = Opening::new();
+    // The new folder window may take the front (this app is in it now).
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX) };
+    crate::threads::go(move || {
         if !select_in_open_window(&path) {
             select_by_explorer(&path);
         }
+        drop(opening);
     });
+}
+
+/// Folders asked for and not handed to Explorer yet.
+static OPENING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counted in [`OPENING`] while it lives, also when its thread never ran.
+#[cfg(windows)]
+struct Opening;
+
+#[cfg(windows)]
+impl Opening {
+    fn new() -> Self {
+        OPENING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Opening
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Opening {
+    fn drop(&mut self) {
+        OPENING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Before a small window's process ends: a folder it was asked to open is
+/// given the time to open (at most 20 s). The Download complete window ended
+/// at once, and "Open folder" did nothing when Explorer was not that quick.
+pub(crate) fn wait_for_opening() {
+    for _ in 0..400 {
+        if OPENING.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// The shell's own way: an Explorer window already open at that folder comes

@@ -62,7 +62,7 @@ pub fn start_keepalive() {
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    std::thread::spawn(|| {
+    crate::threads::go(|| {
         while !quitting() {
             if let Some(p) = show_file() {
                 if p.exists() {

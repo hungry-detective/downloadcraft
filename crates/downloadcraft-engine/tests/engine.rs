@@ -323,6 +323,19 @@ async fn parallel_download_is_byte_exact() {
     assert!(!downloadcraft_engine::journal_path(&dest).exists());
 }
 
+/// itch.io's links work for a minute after the click: the whole file in one
+/// request, although its size is known and 4 connections are set.
+#[tokio::test]
+async fn a_link_that_expires_soon_is_read_in_one_request() {
+    let srv = Server::start(Behaviour { size: 8 * MIB, ..Default::default() }).await;
+    let dest = tmp("short_lived");
+    let job = Job::new(srv.url("/f?X-Amz-Expires=60"), &dest).size_hint(Some(8 * MIB as u64), true);
+    get(&Downloader::new(reqwest::Client::new()).config(quick()), job).await.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), body(8 * MIB, 1));
+    let asked = srv.requests.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+}
+
 /// Each connection capped (a server that limits per connection): more
 /// connections are faster, so the download grows past the 8 it opens with.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

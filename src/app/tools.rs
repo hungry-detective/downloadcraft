@@ -172,7 +172,7 @@ impl CraftApp {
         let tx = self.conv_tx.clone();
         let name = d.filename.clone();
         self.push_log(format!("Converting {name}…"));
-        std::thread::spawn(move || {
+        crate::threads::go(move || {
             let mut cmd = std::process::Command::new(ffmpeg);
             #[cfg(windows)]
             {
@@ -219,7 +219,7 @@ impl CraftApp {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        crate::threads::go(move || {
             let _ = tx.send(crate::model::sha256_of_file(&dest));
         });
         self.verify_jobs.push((id, rx));
@@ -286,7 +286,7 @@ impl CraftApp {
                     let name = d.filename.clone();
                     self.push_log(format!("Could not remove {name} yet ({e}); trying again for 10 s. Close any program using it."));
                     let p = dest.clone();
-                    std::thread::spawn(move || {
+                    crate::threads::go(move || {
                         for _ in 0..40 {
                             std::thread::sleep(std::time::Duration::from_millis(250));
                             if crate::model::delete_user_file(&p).is_ok() || !p.exists() {
@@ -300,7 +300,7 @@ impl CraftApp {
             #[cfg(target_os = "android")]
             if !dest.exists() {
                 let p = dest.clone();
-                std::thread::spawn(move || crate::android::tree_delete(&p));
+                crate::threads::go(move || crate::android::tree_delete(&p));
             }
             for p in Self::part_files(&dest) {
                 let _ = std::fs::remove_file(p);
@@ -319,7 +319,7 @@ impl CraftApp {
         // legs ("<name>.dcwork") and a stream's segments ("<name>.parts").
         // The stopped transfer lets go of them a moment later.
         if let Some(dest) = dest {
-            std::thread::spawn(move || {
+            crate::threads::go(move || {
                 for _ in 0..40 {
                     crate::engine::remove_partial(&dest);
                     crate::engine::remove_ytdlp_partials(&dest);
@@ -331,7 +331,7 @@ impl CraftApp {
             });
         }
         if let Some(p) = torrent {
-            std::thread::spawn(move || {
+            crate::threads::go(move || {
                 for _ in 0..12 {
                     std::thread::sleep(std::time::Duration::from_millis(250));
                     if p.exists() {
@@ -342,7 +342,7 @@ impl CraftApp {
         }
         if let Some(dir) = folder {
             // The torrent lets go of its files a moment after it stops.
-            std::thread::spawn(move || {
+            crate::threads::go(move || {
                 for _ in 0..40 {
                     if crate::model::delete_user_file(&dir).is_ok() || !dir.exists() {
                         return;

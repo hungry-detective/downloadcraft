@@ -235,7 +235,7 @@ impl HistoryApp {
         }
         #[allow(unreachable_code)]
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        std::thread::spawn(|| {
+        crate::threads::go(|| {
             std::thread::sleep(std::time::Duration::from_millis(400));
             std::process::exit(0);
         });

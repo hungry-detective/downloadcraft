@@ -34,7 +34,7 @@ impl CraftApp {
         }
         self.save_queue();
         self.push_log(format!("Downloading #{id} again from the start…"));
-        std::thread::spawn(move || {
+        crate::threads::go(move || {
             for _ in 0..40 {
                 if dest.is_file() {
                     let _ = std::fs::remove_file(&dest);

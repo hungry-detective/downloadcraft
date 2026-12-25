@@ -463,9 +463,7 @@ public class BrowserActivity extends Activity {
         String u = web.getUrl();
         pageUrl = u == null ? "" : u;
         if (!address.hasFocus()) address.setText(pageUrl);
-        media.clear();
-        referers.clear();
-        variants.clear();
+        forgetVideos();
         blocked.set(0);
         refreshChip();
         updateShield();
@@ -1297,6 +1295,7 @@ public class BrowserActivity extends Activity {
 
     @SuppressLint("SetJavaScriptEnabled")
     private void setUpWeb(WebView w) {
+        watchStreams(w);
         registerScripts(w);
         w.addJavascriptInterface(new ScriptErrors(), "DCScriptErrors");
         w.addJavascriptInterface(gm, "DCGM");
@@ -1364,9 +1363,7 @@ public class BrowserActivity extends Activity {
                 runScripts(view, url, true);
                 if (view != web) return;
                 pageUrl = url;
-                media.clear();
-                referers.clear();
-                variants.clear();
+                forgetVideos();
                 blocked.set(0);
                 if (!address.hasFocus()) address.setText(url);
                 refreshChip();
@@ -1393,6 +1390,8 @@ public class BrowserActivity extends Activity {
                 refreshTabs();
                 // Single-page sites (YouTube) change the address without a load.
                 if (!url.equals(pageUrl)) {
+                    // Its next video: the last one's streams are not this one's.
+                    if (!url.split("#", 2)[0].equals(pageUrl.split("#", 2)[0]) && view.getProgress() >= 100) forgetVideos();
                     pageUrl = url;
                     if (!address.hasFocus()) address.setText(url);
                     refreshChip();
@@ -1411,7 +1410,10 @@ public class BrowserActivity extends Activity {
                     runOnUiThread(BrowserActivity.this::updateShieldOnly);
                     return new WebResourceResponse("text/plain", "utf-8", new ByteArrayInputStream(new byte[0]));
                 }
-                if (view == web) noteMedia(url, req.getRequestHeaders());
+                if (view == web) {
+                    noteTokens(url, req.getRequestHeaders());
+                    noteMedia(url, req.getRequestHeaders());
+                }
                 return null;
             }
         });
@@ -2863,6 +2865,113 @@ public class BrowserActivity extends Activity {
         }
     }
 
+    private static String streamWatch;
+
+    /** Puts stream_watch.js in every frame of {@code w}: see there what it tells. */
+    private void watchStreams(WebView w) {
+        if (!everyFrame() || !androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.WEB_MESSAGE_LISTENER)) return;
+        java.util.Set<String> all = java.util.Collections.singleton("*");
+        try {
+            if (streamWatch == null) {
+                try (java.io.InputStream in = getAssets().open("stream_watch.js")) {
+                    java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) > 0) b.write(buf, 0, n);
+                    streamWatch = b.toString("UTF-8");
+                }
+            }
+            androidx.webkit.WebViewCompat.addWebMessageListener(w, "dcStream", all, (view, message, origin, mainFrame, reply) -> {
+                if (view != web || message.getData() == null) return;
+                try {
+                    org.json.JSONObject o = new org.json.JSONObject(message.getData());
+                    notePlayed(o, String.valueOf(origin));
+                } catch (Exception ignored) {
+                }
+            });
+            androidx.webkit.WebViewCompat.addDocumentStartJavaScript(w, streamWatch, all);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private final Map<String, double[]> played = Collections.synchronizedMap(new LinkedHashMap<>()); // {seconds, height, sound only}
+    /** Media the page's own code fetched: a whole file, or a piece of one. */
+    private final Map<String, String> loose = Collections.synchronizedMap(new LinkedHashMap<>());
+    private volatile double playing;
+
+    /** What a player at {@code origin} uses (any page can say so: only http links are taken). */
+    private void notePlayed(org.json.JSONObject o, String origin) {
+        String url = o.optString("u"), kind = o.optString("k");
+        double secs = o.optDouble("d", 0);
+        if (kind.equals("len")) {
+            // A preview beside the video does not hide how long the video is.
+            if (secs >= 120 || playing < 120) playing = secs;
+            return;
+        }
+        if (url.length() > 8000 || !(url.startsWith("https://") || url.startsWith("http://"))) return;
+        if (!referers.containsKey(url) && origin.startsWith("http")) referers.put(url, origin + "/");
+        String path = url.split("[?#]", 2)[0].toLowerCase(Locale.ROOT);
+        if (kind.equals("part")) {
+            if (!isPiece(path) && loose.size() < 30 && !media.containsKey(url)) loose.put(url, o.optString("m").contains("webm") ? "WEBM" : "MP4");
+        } else if (kind.equals("file") || kind.equals("src")) {
+            if (secs > 0) played.put(url, new double[]{secs, o.optDouble("h", 0), o.optInt("a", 0)});
+            synchronized (media) {
+                if (!media.containsKey(url) && media.size() < 60) media.put(url, o.optInt("a", 0) == 1 ? "MP3" : "MP4");
+            }
+        } else {
+            synchronized (media) {
+                String had = media.get(url);
+                if (had != null && had.startsWith("Stream") || had == null && media.size() >= 60) return;
+                media.put(url, kind.equals("dash") ? "Stream (DASH)" : "Stream (HLS)");
+            }
+        }
+        refreshChip();
+    }
+
+    /** Another page, or another video on the same one: what was found belongs to the old one. */
+    private void forgetVideos() {
+        media.clear();
+        referers.clear();
+        variants.clear();
+        played.clear();
+        loose.clear();
+        tokens.clear();
+        playing = 0;
+    }
+
+    /** The site's own "x-..." request headers, for the addresses that had some: some servers want them again. */
+    private final Map<String, String> tokens = Collections.synchronizedMap(new LinkedHashMap<String, String>() {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, String> e) {
+            return size() > 200;
+        }
+    });
+
+    /** The ones {@code url} was asked with, else its server's last ones; "" for none. */
+    private String tokensFor(String url) {
+        String own = tokens.get(url), host = hostOf(url);
+        if (own != null) return own;
+        synchronized (tokens) {
+            for (Map.Entry<String, String> e : tokens.entrySet()) if (!host.isEmpty() && host.equals(hostOf(e.getKey()))) own = e.getValue();
+        }
+        return own == null ? "" : own;
+    }
+
+    private void noteTokens(String url, Map<String, String> headers) {
+        if (headers == null) return;
+        org.json.JSONObject o = null;
+        for (Map.Entry<String, String> h : headers.entrySet()) {
+            String k = h.getKey() == null ? "" : h.getKey().toLowerCase(Locale.ROOT), v = h.getValue();
+            if (!k.startsWith("x-") || k.equals("x-requested-with") || k.equals("x-client-data") || v == null || v.length() > 4096 || v.matches("(?s).*[\\r\\n].*")) continue;
+            try {
+                if (o == null) o = new org.json.JSONObject();
+                o.put(k, v);
+            } catch (Exception ignored) {
+            }
+        }
+        if (o != null) tokens.put(url, o.toString());
+    }
+
     /**
      * A piece of a stream, not a video of its own: an init segment
      * ("init-s1080p-v1-a1.mp4", "init.mp4"), numbered segments and fragments.
@@ -2888,7 +2997,7 @@ public class BrowserActivity extends Activity {
     }
 
     private void refreshChip() {
-        int n = media.size();
+        int n = media.isEmpty() ? Math.min(1, loose.size()) : media.size();
         boolean page = videoPage(pageUrl);
         if (n == 0 && !page) {
             videoChip.setVisibility(View.GONE);
@@ -2901,12 +3010,10 @@ public class BrowserActivity extends Activity {
     // ---- the "Download a video" sheet ----
 
     /** One video the sheet shows, with what reading it found. */
-    static final class Found {
-        String url, kind, referer, length = "", size = "";
-        long bytes = -1;
-        double seconds;
+    static final class Found extends VideoList.Item {
+        String kind, referer, length = "", size = "";
+        int height;
         final List<String[]> qualities = new ArrayList<>(); // {label, url}
-        boolean variantOf; // a quality of a master playlist also found
         volatile boolean read;
     }
 
@@ -2948,12 +3055,20 @@ public class BrowserActivity extends Activity {
             c.setRequestProperty("Referer", referer);
             try {
                 Uri u = Uri.parse(referer);
-                c.setRequestProperty("Origin", u.getScheme() + "://" + u.getHost());
+                c.setRequestProperty("Origin", u.getScheme() + "://" + u.getHost() + (u.getPort() > 0 ? ":" + u.getPort() : ""));
             } catch (Exception ignored) {
             }
         }
         String cookie = CookieManager.getInstance().getCookie(url);
         if (cookie != null) c.setRequestProperty("Cookie", cookie);
+        try {
+            org.json.JSONObject extra = new org.json.JSONObject(tokensFor(url));
+            for (java.util.Iterator<String> i = extra.keys(); i.hasNext(); ) {
+                String k = i.next();
+                c.setRequestProperty(k, extra.getString(k));
+            }
+        } catch (org.json.JSONException ignored) {
+        }
         return c;
     }
 
@@ -3002,6 +3117,7 @@ public class BrowserActivity extends Activity {
             if (f.kind.startsWith("Stream (HLS)")) {
                 String text = fetchText(f.url, f.referer);
                 if (text.contains("#EXT-X-STREAM-INF")) {
+                    f.master = true;
                     String[] lines = text.split("\n");
                     List<long[]> facts = new ArrayList<>(); // {height, bandwidth}
                     List<String> urls = new ArrayList<>();
@@ -3049,12 +3165,36 @@ public class BrowserActivity extends Activity {
                 } else {
                     f.seconds = sumExtinf(text);
                 }
-                if (f.seconds > 0) f.length = clock(f.seconds);
+            } else if (f.kind.startsWith("Stream (DASH)")) {
+                String text = fetchText(f.url, f.referer);
+                java.util.regex.Matcher m = java.util.regex.Pattern.compile("mediaPresentationDuration=\"P(?:(\\d+)D)?T(?:(\\d+)H)?(?:(\\d+)M)?(?:([\\d.]+)S)?\"").matcher(text);
+                if (m.find()) {
+                    double[] unit = {86400, 3600, 60, 1};
+                    for (int i = 0; i < 4; i++) if (m.group(i + 1) != null) f.seconds += Double.parseDouble(m.group(i + 1)) * unit[i];
+                }
+                m = java.util.regex.Pattern.compile("<Representation[^>]*\\sheight=\"(\\d+)\"").matcher(text);
+                while (m.find()) f.height = Math.max(f.height, Integer.parseInt(m.group(1)));
+                f.master = true;
             } else if (!f.kind.startsWith("Stream")) {
                 java.net.HttpURLConnection c = open(f.url, f.referer);
                 c.setRequestProperty("Range", "bytes=0-0");
                 try {
-                    c.getResponseCode();
+                    int code = c.getResponseCode();
+                    String type = String.valueOf(c.getContentType()).toLowerCase(Locale.ROOT);
+                    // An address without a name: what the server says it is.
+                    if (type.contains("mpegurl") || type.contains("dash+xml")) {
+                        f.kind = type.contains("dash") ? "Stream (DASH)" : "Stream (HLS)";
+                        f.stream = true;
+                        f.seconds = 0;
+                        c.disconnect();
+                        readFound(f);
+                        return;
+                    }
+                    if (code >= 400 && !f.audio && f.seconds <= 0 || type.contains("text/html")) f.unread = true;
+                    if (type.contains("webm")) f.kind = "WEBM";
+                    else if (type.contains("audio/mp4") || type.contains("m4a")) f.kind = "M4A";
+                    else if (type.startsWith("audio/mpeg")) f.kind = "MP3";
+                    if (type.startsWith("audio/")) f.audio = true;
                     String cr = c.getHeaderField("Content-Range");
                     if (cr != null && cr.contains("/")) {
                         try {
@@ -3070,6 +3210,7 @@ public class BrowserActivity extends Activity {
             }
         } catch (Exception ignored) {
         }
+        if (f.seconds > 0) f.length = clock(f.seconds);
         f.read = true;
     }
 
@@ -3102,6 +3243,9 @@ public class BrowserActivity extends Activity {
         synchronized (media) {
             entries = new ArrayList<>(media.entrySet());
         }
+        synchronized (loose) {
+            for (Map.Entry<String, String> e : loose.entrySet()) if (!media.containsKey(e.getKey())) entries.add(e);
+        }
         Collections.reverse(entries); // newest first: the one playing now
         List<Found> found = new ArrayList<>();
         for (Map.Entry<String, String> e : entries) {
@@ -3110,6 +3254,14 @@ public class BrowserActivity extends Activity {
             f.kind = e.getValue();
             String r = referers.get(f.url);
             f.referer = r != null ? r : pageUrl;
+            f.stream = f.kind.startsWith("Stream");
+            f.audio = f.kind.equals("MP3") || f.kind.equals("M4A");
+            double[] facts = played.get(f.url);
+            if (facts != null && !f.stream) {
+                f.seconds = facts[0];
+                f.height = (int) facts[1];
+            }
+            f.part = loose.containsKey(f.url) && facts == null;
             found.add(f);
         }
         TextView wait = new TextView(this);
@@ -3146,9 +3298,8 @@ public class BrowserActivity extends Activity {
             runOnUiThread(() -> {
                 list.removeView(wait);
                 int shown = 0;
-                for (Found f : found) {
-                    if (variants.contains(f.url)) continue; // one card per video: its master shows it
-                    if (f.bytes >= 0 && f.bytes < 512 * 1024 && !f.kind.startsWith("Stream")) continue; // pieces, previews
+                for (Found f : found) f.variant = variants.contains(f.url); // its master shows it
+                for (Found f : VideoList.shown(found, playing)) {
                     list.addView(card(f, thumb[0], dialog));
                     shown++;
                 }
@@ -3356,66 +3507,142 @@ public class BrowserActivity extends Activity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(12), dp(12), dp(12), dp(12));
-        card.setBackground(round(BG, 14));
+        GradientDrawable back = round(BG, 14);
+        back.setStroke(dp(1), Color.rgb(0x2A, 0x2F, 0x3A));
+        card.setBackground(back);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
         lp.setMargins(0, dp(6), 0, dp(6));
         card.setLayoutParams(lp);
 
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL);
-        top.setGravity(Gravity.CENTER_VERTICAL);
         if (thumb != null) {
+            FrameLayout pic = new FrameLayout(this);
+            pic.setBackground(round(BAR, 9));
+            pic.setClipToOutline(true);
             android.widget.ImageView img = new android.widget.ImageView(this);
             img.setImageBitmap(thumb);
             img.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
-            img.setClipToOutline(true);
-            img.setBackground(round(BAR, 8));
-            top.addView(img, new LinearLayout.LayoutParams(dp(96), dp(54)));
+            pic.addView(img, new FrameLayout.LayoutParams(-1, -1));
+            if (!f.length.isEmpty()) {
+                TextView time = new TextView(this);
+                time.setText(f.length);
+                time.setTextColor(Color.WHITE);
+                time.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+                time.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                time.setPadding(dp(5), dp(1), dp(5), dp(1));
+                time.setBackground(round(0xCC000000, 5));
+                FrameLayout.LayoutParams at = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
+                at.setMargins(0, 0, dp(5), dp(5));
+                pic.addView(time, at);
+            }
+            top.addView(pic, new LinearLayout.LayoutParams(dp(132), dp(74)));
         }
         LinearLayout words = new LinearLayout(this);
         words.setOrientation(LinearLayout.VERTICAL);
         words.setPadding(thumb != null ? dp(12) : 0, 0, 0, 0);
-        String ext = f.kind.startsWith("Stream") ? "mp4" : f.kind.toLowerCase(Locale.ROOT);
+        String ext = f.stream ? "mp4" : f.kind.toLowerCase(Locale.ROOT);
         String name = titledName(f.url, ext);
         TextView title = new TextView(this);
-        title.setText(name);
+        title.setText(name.endsWith("." + ext) ? name.substring(0, name.length() - ext.length() - 1) : name);
         title.setTextColor(FG);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         title.setMaxLines(2);
         title.setEllipsize(TextUtils.TruncateAt.END);
         words.addView(title);
-        StringBuilder sub = new StringBuilder(f.kind.startsWith("Stream (HLS)") ? "Stream" : f.kind);
-        if (!f.length.isEmpty()) sub.append(" · ").append(f.length);
-        if (!f.size.isEmpty()) sub.append(" · ").append(f.size);
-        TextView facts = new TextView(this);
-        facts.setText(sub);
-        facts.setTextColor(DIM);
-        facts.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        words.addView(facts);
+
+        // What it is, how long, how large.
+        LinearLayout line = new LinearLayout(this);
+        line.setGravity(Gravity.CENTER_VERTICAL);
+        line.setPadding(0, dp(6), 0, 0);
+        TextView badge = new TextView(this);
+        badge.setText(f.kind.equals("Stream (HLS)") ? "HLS" : f.kind.equals("Stream (DASH)") ? "DASH" : f.kind);
+        badge.setTextColor(Color.rgb(0x6E, 0xA8, 0xFF));
+        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        badge.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        badge.setPadding(dp(7), dp(2), dp(7), dp(2));
+        badge.setBackground(round(Color.rgb(0x1F, 0x33, 0x57), 5));
+        line.addView(badge);
+        List<String> said = new ArrayList<>();
+        if (!f.length.isEmpty()) said.add(f.length);
+        boolean several = f.qualities.size() > 1;
+        if (!several && f.height > 0) said.add(f.height + "p");
+        if (!several && !f.size.isEmpty()) said.add(f.size);
+        if (!said.isEmpty()) {
+            TextView facts = new TextView(this);
+            facts.setText(TextUtils.join(" · ", said));
+            facts.setTextColor(DIM);
+            facts.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            facts.setSingleLine(true);
+            facts.setEllipsize(TextUtils.TruncateAt.END);
+            facts.setGravity(Gravity.CENTER_VERTICAL);
+            if (!f.length.isEmpty()) {
+                facts.setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_b_timer, 0, 0, 0);
+                facts.setCompoundDrawablePadding(dp(4));
+            }
+            LinearLayout.LayoutParams at = new LinearLayout.LayoutParams(-2, -2);
+            at.setMargins(dp(9), 0, 0, 0);
+            line.addView(facts, at);
+        }
+        words.addView(line);
         top.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
         card.addView(top);
 
-        // Quality chips (best first), else one Download button.
-        LinearLayout chips = new LinearLayout(this);
-        chips.setOrientation(LinearLayout.VERTICAL);
-        chips.setPadding(0, dp(10), 0, 0);
-        if (f.qualities.isEmpty()) {
-            chips.addView(chip("Download", true, v -> {
+        LinearLayout under = new LinearLayout(this);
+        under.setOrientation(LinearLayout.VERTICAL);
+        under.setPadding(0, dp(12), 0, 0);
+        if (!several) {
+            String url = f.qualities.isEmpty() ? f.url : f.qualities.get(0)[1];
+            under.addView(downloadButton(v -> {
                 dialog.dismiss();
-                handOver(f.url, name, f.referer);
+                handOver(url, name, f.referer);
             }));
         } else {
-            boolean first = true;
-            for (String[] q : f.qualities) {
-                chips.addView(chip(q[0], first, v -> {
+            // Two in a row, best first: a tap downloads.
+            under.setPadding(0, dp(8), 0, 0);
+            LinearLayout row = null;
+            for (int i = 0; i < f.qualities.size(); i++) {
+                String[] q = f.qualities.get(i), said2 = q[0].split(" · ", 2);
+                if (i % 2 == 0) {
+                    row = new LinearLayout(this);
+                    LinearLayout.LayoutParams wide = new LinearLayout.LayoutParams(-1, -2);
+                    wide.setMargins(-dp(4), 0, -dp(4), 0); // the boxes' own margins, taken back at the edges
+                    under.addView(row, wide);
+                }
+                row.addView(quality(said2[0], said2.length > 1 ? said2[1] : "", i == 0, v -> {
                     dialog.dismiss();
                     handOver(q[1], name, f.referer);
                 }));
-                first = false;
+            }
+            if (f.qualities.size() % 2 == 1) {
+                LinearLayout.LayoutParams half = new LinearLayout.LayoutParams(0, 1, 1);
+                half.setMargins(dp(4), 0, dp(4), 0);
+                row.addView(new View(this), half);
             }
         }
-        card.addView(chips);
+        card.addView(under);
         return card;
+    }
+
+    /** The blue "Download" with its arrow, icon and word together in the middle. */
+    private View downloadButton(View.OnClickListener click) {
+        LinearLayout b = new LinearLayout(this);
+        b.setGravity(Gravity.CENTER);
+        b.setBackground(round(ACCENT, 12));
+        android.widget.ImageView arrow = new android.widget.ImageView(this);
+        arrow.setImageResource(R.drawable.ic_download_bold);
+        b.addView(arrow, new LinearLayout.LayoutParams(dp(20), dp(20)));
+        TextView t = new TextView(this);
+        t.setText("Download");
+        t.setTextColor(Color.WHITE);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        t.setPadding(dp(8), 0, 0, 0);
+        b.addView(t);
+        b.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(46)));
+        b.setOnClickListener(click);
+        return b;
     }
 
     private TextView chip(String text, boolean primary, View.OnClickListener click) {
@@ -3445,13 +3672,18 @@ public class BrowserActivity extends Activity {
         String agent = web.getSettings().getUserAgentString();
         String line = "dl\t" + url + "\t" + clean(name) + "\t" + clean(referer) + "\t" + clean(cookie) + "\t" + clean(agent) + "\t" + clean(pageUrl)
                 + "\t" + clean(pageThumb.isEmpty() ? "" : resolve(pageUrl, pageThumb));
-        choosePlace(name, line + "\t");
+        choosePlace(name, line + "\t", tokensFor(url));
     }
 
     /** With a paired PC that answers now: this phone or the PC (else no question). {@code line}: the download, up to its quality. */
     private void choosePlace(String name, String line) {
+        choosePlace(name, line, "");
+    }
+
+    /** {@code headers}: the site's own request headers as JSON, or empty. */
+    private void choosePlace(String name, String line, String headers) {
         java.util.function.Consumer<String> go = pc -> {
-            Platform.incoming.add(line + "\t" + pc);
+            Platform.incoming.add(line + "\t" + pc + "\t" + headers);
             Toast.makeText(this, pc.isEmpty() ? "Downloading: " + name : "Sending to " + pc + ": " + name, Toast.LENGTH_SHORT).show();
         };
         String[] paired = Platform.pcs;

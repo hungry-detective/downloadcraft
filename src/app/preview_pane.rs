@@ -85,7 +85,7 @@ fn picture(ctx: &egui::Context, d: &DownloadItem) -> Option<egui::TextureHandle>
     t.busy = true;
     t.tried = Some(Instant::now());
     let (id, done, path, ctx) = (d.id, matches!(d.status, Status::Completed), d.dest_path(), ctx.clone());
-    std::thread::spawn(move || {
+    crate::threads::go(move || {
         let input = if done { Some(path.to_string_lossy().to_string()) } else { crate::preview::address(id) };
         let img = input.and_then(|i| grab_frame(&i));
         if let Ok(mut g) = THUMBS.lock() {

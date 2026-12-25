@@ -1329,7 +1329,7 @@ impl eframe::App for LinksApp {
             if !self.exited {
                 self.exited = true;
                 // Let wake_ids launch the main window before this exits.
-                std::thread::spawn(|| {
+                crate::threads::go(|| {
                     std::thread::sleep(std::time::Duration::from_millis(600));
                     std::process::exit(0);
                 });

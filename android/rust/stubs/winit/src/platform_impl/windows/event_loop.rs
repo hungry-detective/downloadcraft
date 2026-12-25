@@ -2452,8 +2452,12 @@ unsafe fn public_window_callback_inner(
                 });
                 result = ProcResult::Value(0);
             } else if msg == TASKBAR_CREATED.get() {
-                let window_state = userdata.window_state_lock();
-                unsafe { set_skip_taskbar(window, window_state.skip_taskbar) };
+                // Download Craft (#62): read first, then let go of the lock.
+                // Windows may send this window a message from inside the call
+                // (a move, with a new theme), whose handling takes the same
+                // lock: held here, the window waited for itself for ever.
+                let skip = userdata.window_state_lock().skip_taskbar;
+                unsafe { set_skip_taskbar(window, skip) };
                 result = ProcResult::DefWindowProc(wparam);
             } else {
                 result = ProcResult::DefWindowProc(wparam);

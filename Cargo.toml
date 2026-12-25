@@ -25,11 +25,14 @@ strip = true
 
 [workspace]
 members = [".", "crates/downloadcraft-engine"]
-exclude = ["crates/wgpu-hal"]
+exclude = ["crates/wgpu-hal", "android/rust"]
 
 # Direct3D waits without a limit froze windows: see its README.
 [patch.crates-io]
 wgpu-hal = { path = "crates/wgpu-hal" }
+# winit with two changes ("Download Craft" in it): a freeze when the taskbar
+# restarts (#62), and Android making the screen again.
+winit = { path = "android/rust/stubs/winit" }
 
 [dependencies]
 # Pairing QR code (Settings > Remote control); no image feature.

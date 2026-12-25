@@ -78,11 +78,9 @@ fn copy_cmd(exe: &std::path::Path, url: &str, out: &std::path::Path, from: u64, 
     if !opts.referer.trim().is_empty() {
         cmd.arg("--referer").arg(opts.referer.trim());
     }
-    if opts.captured_headers.applies_to(url) {
-        for (name, value) in &opts.captured_headers.headers {
-            if !name.eq_ignore_ascii_case("range") {
-                cmd.arg("--add-header").arg(format!("{name}:{value}"));
-            }
+    for (name, value) in opts.headers_for(url) {
+        if !name.eq_ignore_ascii_case("range") {
+            cmd.arg("--add-header").arg(format!("{name}:{value}"));
         }
     }
     if let Some(p) = opts.effective_proxy(url) {

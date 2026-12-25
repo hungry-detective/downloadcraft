@@ -47,7 +47,7 @@ fn parse(s: &str) -> Option<(u32, u32)> {
 pub fn start() {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PeekMessageW, MSG, PM_REMOVE, WM_HOTKEY};
-    std::thread::spawn(|| {
+    crate::threads::go(|| {
         const ID: i32 = 0x4443; // "DC"
         let mut registered: Option<String> = None;
         let mut checked = std::time::Instant::now() - std::time::Duration::from_secs(10);

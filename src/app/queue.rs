@@ -409,6 +409,7 @@ impl CraftApp {
             per_host_conns: self.per_host_conns,
             browser: item.browser.clone(),
             ytdlp_visitor_data: String::new(),
+            page_origin: String::new(),
             log_key: item.id.to_string(),
             mirrors: item.mirrors.clone(),
             http2: false,
@@ -511,7 +512,7 @@ impl CraftApp {
                 let completed = matches!(status, Status::Completed);
                 let (from, to) = (old.clone(), new.clone());
                 let go = running && start;
-                std::thread::spawn(move || {
+                crate::threads::go(move || {
                     if completed {
                         if std::fs::rename(&from, &to).is_err() && std::fs::copy(&from, &to).is_ok() {
                             let _ = std::fs::remove_file(&from);
@@ -605,7 +606,7 @@ impl CraftApp {
                 && dest != std::path::Path::new(&item.save_dir);
             if own {
                 let dir = dest.clone();
-                std::thread::spawn(move || {
+                crate::threads::go(move || {
                     for _ in 0..40 {
                         if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
                             return;

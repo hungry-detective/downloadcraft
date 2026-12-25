@@ -55,7 +55,7 @@ impl CraftApp {
         let (tx, rx) = std::sync::mpsc::channel();
         self.phone.to_card.insert(id);
         self.phone.to_card_rx = Some(rx);
-        std::thread::spawn(move || {
+        crate::threads::go(move || {
             let res = if from.is_file() {
                 crate::android::tree_put(&from, &dir)
             } else {

@@ -124,8 +124,11 @@ pub async fn download_adaptive(
 /// ("already downloading elsewhere").
 pub(crate) async fn download_adaptive_as(
     video_url: String, audio_url: Option<String>, dest: PathBuf, connections: usize,
-    opts: EngineOpts, shared: Arc<SharedState>, claimed: bool,
+    mut opts: EngineOpts, shared: Arc<SharedState>, claimed: bool,
 ) -> Result<()> {
+    if opts.expected_duration_secs > 0 && opts.part.is_none() {
+        opts.expected_duration_secs = link_duration(&video_url).unwrap_or(opts.expected_duration_secs);
+    }
     if opts.expected_duration_secs > 0 { shared.expected_duration.store(opts.expected_duration_secs, Ordering::SeqCst); }
     shared.expects_audio.store(opts.require_audio || audio_url.is_some(), Ordering::SeqCst);
     shared.merged.store(audio_url.is_some(), Ordering::SeqCst);

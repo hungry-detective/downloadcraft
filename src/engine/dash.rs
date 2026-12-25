@@ -20,11 +20,19 @@ pub(crate) struct DashRep {
     pub(crate) start_number: u64,
     /// Segment duration in seconds (duration ÷ timescale), when templated.
     pub(crate) seg_dur_secs: Option<f64>,
-    /// Exact segment count from a uniform SegmentTimeline (P3), preferred
-    /// over duration math when present.
-    pub(crate) timeline_count: Option<usize>,
-    /// (t0, d) of that timeline, for `$Time$` media templates.
-    pub(crate) timeline_origin: Option<(u64, u64)>,
+    /// Where each segment starts (`timeline_times`), preferred over duration
+    /// math when present.
+    pub(crate) timeline: Option<Vec<u64>>,
+    /// The `BaseURL`s its addresses are under, from the manifest's own down
+    /// to this track's: each is relative to the one before.
+    pub(crate) bases: Vec<String>,
+}
+
+impl DashRep {
+    /// The address everything of this track is relative to.
+    pub(crate) fn base(&self, mpd_url: &str) -> String {
+        self.bases.iter().fold(mpd_url.to_string(), |at, b| hls_abs(&at, b))
+    }
 }
 
 pub(crate) fn xml_attr(tag: &str, name: &str) -> Option<String> {
@@ -118,116 +126,68 @@ pub(crate) fn dash_seg_count(mpd_duration: Option<f64>, seg_dur: f64) -> Option<
         return None;
     }
     let n = (total / seg_dur).ceil() as usize;
-    if n == 0 || n > 2000 {
+    if n == 0 || n > MOST_PIECES {
         None
     } else {
         Some(n)
     }
 }
 
-/// Count segments from a `SegmentTimeline` element's `<S>` entries (P3).
-/// Only uniform timelines are countable: every entry must share one
-/// duration `d` and be contiguous (explicit `t` must match the running
-/// time). `r` repeats extend the count; `r="-1"` (repeat to period end)
-/// needs a known period duration. `timescale` converts timeline units to
-/// seconds. Returns:
-/// - `Ok(None)` — no timeline present (caller falls back to
-///   duration/timescale math).
-/// - `Ok(Some(n))` — exact segment count (capped like `dash_seg_count`).
-/// - `Err` — gaps, varying durations, or unbounded repeats: kept loud
-///   instead of assembling garbage out of order.
-pub(crate) fn timeline_count(block: &str, timescale: f64, period_dur_secs: Option<f64>) -> Result<Option<usize>> {
+/// Most pieces one track may have (a long film in 1 s pieces fits).
+const MOST_PIECES: usize = 20_000;
+
+/// When each segment of a `SegmentTimeline` starts, in timeline units: what
+/// `$Time$` templates name, and how many there are. Durations may vary
+/// (audio nearly always does) and a piece may start later than the last one
+/// ended. `r` repeats an entry; `r="-1"` repeats it to the next entry's `t`,
+/// else to the period's end, which must then be known. `Ok(None)`: no
+/// timeline here, or one too long to be a finished video.
+pub(crate) fn timeline_times(block: &str, timescale: f64, period_dur_secs: Option<f64>) -> Result<Option<Vec<u64>>> {
     // Collect `<S …>` tags only (`<S `, `<S/>`, `<S>` — never
     // `<SegmentTemplate…` / `<SegmentTimeline…` / `<Supplemental…`).
     let mut tags: Vec<&str> = Vec::new();
     let mut search = 0usize;
     while let Some(p) = block[search..].find("<S") {
         let abs = search + p;
-        let after = block[abs + 2..].chars().next();
-        match after {
-            Some(' ') | Some('/') | Some('>') => {
-                let end = block[abs..].find('>').map(|e| abs + e).unwrap_or(block.len());
-                tags.push(&block[abs..end.min(block.len())]);
-                search = abs + 2;
-            }
-            _ => search = abs + 2,
+        if matches!(block[abs + 2..].chars().next(), Some(c) if c.is_whitespace() || c == '/' || c == '>') {
+            let end = block[abs..].find('>').map(|e| abs + e).unwrap_or(block.len());
+            tags.push(&block[abs..end]);
         }
+        search = abs + 2;
     }
-    if tags.is_empty() {
-        return Ok(None);
-    }
-    let mut unit_d: Option<u64> = None;
-    let mut pos: Option<u64> = None; // running time in timeline units
-    let mut total: usize = 0;
-    for tag in &tags {
+    let start_of = |tag: &str| xml_attr(tag, "t").and_then(|v| v.parse::<u64>().ok());
+    let mut times = Vec::new();
+    let mut pos = 0u64;
+    for (i, tag) in tags.iter().enumerate() {
         let d: u64 = xml_attr(tag, "d")
             .and_then(|v| v.parse().ok())
             .filter(|d| *d > 0)
-            .ok_or_else(|| {
-                anyhow!("DASH SegmentTimeline entry without a positive duration is not supported")
-            })?;
-        if let Some(u) = unit_d {
-            if u != d {
-                return Err(anyhow!(
-                    "this DASH manifest uses a varying-duration SegmentTimeline — not supported yet. Use the browser extension qualities (MP4) when the site offers them"
-                ));
-            }
+            .ok_or_else(|| anyhow!("DASH SegmentTimeline entry without a positive duration is not supported"))?;
+        pos = start_of(tag).unwrap_or(pos);
+        let r: i64 = xml_attr(tag, "r").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let reps = if r >= 0 {
+            r as u64 + 1
         } else {
-            unit_d = Some(d);
-        }
-        if let Some(t) = xml_attr(tag, "t").and_then(|v| v.parse::<u64>().ok()) {
-            if let Some(p) = pos {
-                if t != p {
-                    return Err(anyhow!(
-                        "this DASH manifest has gaps in its SegmentTimeline — not supported yet"
-                    ));
+            let end = match tags.get(i + 1).and_then(|t| start_of(t)) {
+                Some(t) => t,
+                None => {
+                    let secs = period_dur_secs.ok_or_else(|| {
+                        anyhow!("this DASH manifest repeats segments to an unknown period end — not supported yet")
+                    })?;
+                    (secs * if timescale > 0.0 { timescale } else { 1.0 }).ceil() as u64
                 }
-            }
-            pos = Some(t);
-        }
-        let r_raw = xml_attr(tag, "r").unwrap_or_else(|| "0".to_string());
-        let r: i64 = r_raw.parse().unwrap_or(0);
-        let reps: u64 = if r < 0 {
-            // Repeat to period end (DASH-IF `r="-1"`).
-            let period = period_dur_secs.ok_or_else(|| {
-                anyhow!("this DASH manifest repeats segments to an unknown period end — not supported yet")
-            })?;
-            let ts = if timescale > 0.0 { timescale } else { 1.0 };
-            let seg_secs = d as f64 / ts;
-            if seg_secs <= 0.0 {
-                return Err(anyhow!("DASH SegmentTimeline entry without a positive duration is not supported"));
-            }
-            let elapsed = pos.unwrap_or(0) as f64 / ts;
-            let n = ((period - elapsed) / seg_secs).ceil().max(1.0) as u64;
-            pos = None; // nothing verifiable follows an open repeat
-            n
-        } else {
-            let n = (r as u64).saturating_add(1);
-            pos = Some(pos.unwrap_or(0).saturating_add(d.saturating_mul(n)));
-            n
+            };
+            end.saturating_sub(pos).div_ceil(d).max(1)
         };
-        total = total.saturating_add(reps as usize);
-        if total > 2000 {
+        if times.len() as u64 + reps > MOST_PIECES as u64 {
             return Ok(None); // oversize/live-ish: caller reports it cleanly
         }
+        for _ in 0..reps {
+            times.push(pos);
+            pos = pos.saturating_add(d);
+        }
     }
-    if total == 0 {
-        return Ok(None);
-    }
-    Ok(Some(total))
-}
-
-/// Start time and duration (timeline units) of a uniform SegmentTimeline's
-/// first entry: segment `i` starts at `t0 + i·d`, which is what `$Time$`
-/// templates name. `timeline_count` has already rejected gaps and varying
-/// durations, so the first entry describes them all.
-pub(crate) fn timeline_origin(block: &str) -> Option<(u64, u64)> {
-    let p = block.find("<S ").or_else(|| block.find("<S/"))?;
-    let end = block[p..].find('>').map(|e| p + e).unwrap_or(block.len());
-    let tag = &block[p..end];
-    let d = xml_attr(tag, "d")?.parse::<u64>().ok().filter(|d| *d > 0)?;
-    let t0 = xml_attr(tag, "t").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-    Some((t0, d))
+    Ok(if times.is_empty() { None } else { Some(times) })
 }
 
 pub(crate) fn dash_expand(tpl: &str, number: u64, rep_id: &str, bw: u64) -> String {
@@ -285,9 +245,8 @@ pub(crate) fn dash_expand_at(tpl: &str, number: u64, rep_id: &str, bw: u64, time
 
 /// Parse an MPD manifest into (video, audio) representation lists.
 /// Handles AdaptationSet mimeType + Representation bandwidth/width/height +
-/// BaseURL and SegmentTemplate (number-based). Uniform SegmentTimelines are
-/// counted exactly (`timeline_count`); varying/gapped timelines and dynamic
-/// (live) manifests are rejected by the caller.
+/// BaseURL (at every level) and SegmentTemplate, by number or by time
+/// (`timeline_times`). Dynamic (live) manifests are rejected by the caller.
 pub(crate) fn parse_mpd(xml: &str) -> Result<(Vec<DashRep>, Vec<DashRep>)> {
     // Period duration for open-ended (`r="-1"`) timelines.
     let mpd_dur = xml
@@ -301,11 +260,19 @@ pub(crate) fn parse_mpd(xml: &str) -> Result<(Vec<DashRep>, Vec<DashRep>)> {
     let mut audios = Vec::new();
     let mut rest = xml;
     let mut found_set = false;
+    let head = &xml[..xml.find("<Period").unwrap_or(0)];
+    let mpd_base = xml_child(head, "BaseURL");
     while let Some(s) = rest.find("<AdaptationSet") {
         found_set = true;
         let body_start = rest[s..].find('>').map(|x| x + s + 1).unwrap_or(rest.len());
         let e = rest[body_start..].find("</AdaptationSet>").map(|x| x + body_start).unwrap_or(rest.len());
         let block = &rest[body_start..e.min(rest.len())];
+        // The period this set is in, up to its first set.
+        let before = &xml[..xml.len() - rest.len() + s];
+        let period_base = before.rfind("<Period").and_then(|p| {
+            let head = &before[p..];
+            xml_child(&head[..head.find("<AdaptationSet").unwrap_or(head.len())], "BaseURL")
+        });
         let open_tag = &rest[s..body_start.min(rest.len())];
         let mime = xml_attr(open_tag, "mimeType").unwrap_or_default();
         let set_tpl_media;
@@ -365,10 +332,11 @@ pub(crate) fn parse_mpd(xml: &str) -> Result<(Vec<DashRep>, Vec<DashRep>)> {
         // A malformed timeline is a loud error, not a silent miscount —
         // but only when a timeline actually exists here.
         let set_tl = if set_scan.contains("<SegmentTimeline") {
-            timeline_count(&set_scan, set_timescale, mpd_dur)?
+            timeline_times(&set_scan, set_timescale, mpd_dur)?
         } else {
             None
         };
+        let set_base = xml_child(&set_scan, "BaseURL");
         let mut rrest = block;
         while let Some(r) = rrest.find("<Representation") {
             let r_body = rrest[r..].find('>').map(|x| x + r + 1).unwrap_or(rrest.len());
@@ -392,10 +360,11 @@ pub(crate) fn parse_mpd(xml: &str) -> Result<(Vec<DashRep>, Vec<DashRep>)> {
                 .unwrap_or(set_timescale);
             // Rep-level timeline wins; otherwise the set-level one applies.
             let rep_tl = if rblock.contains("<SegmentTimeline") {
-                timeline_count(rblock, rep_timescale, mpd_dur)?
+                timeline_times(rblock, rep_timescale, mpd_dur)?
             } else {
                 None
             };
+            let rep_base = xml_child(rblock, "BaseURL");
             let rep = DashRep {
                 id: xml_attr(rtag, "id").unwrap_or_default(),
                 bandwidth: xml_attr(rtag, "bandwidth").and_then(|v| v.parse().ok()).unwrap_or(0),
@@ -403,7 +372,7 @@ pub(crate) fn parse_mpd(xml: &str) -> Result<(Vec<DashRep>, Vec<DashRep>)> {
                 height: xml_attr(rtag, "height").and_then(|v| v.parse().ok()).unwrap_or(0),
                 codecs: xml_attr(rtag, "codecs").unwrap_or_default(),
                 mime: xml_attr(rtag, "mimeType").unwrap_or_else(|| mime.clone()),
-                base_url: xml_child(rblock, "BaseURL").or_else(|| xml_child(block, "BaseURL")),
+                base_url: rep_base.clone().or_else(|| set_base.clone()),
                 seg_media: rep_tpl_tag
                     .as_ref()
                     .and_then(|t| xml_attr(t, "media"))
@@ -417,14 +386,8 @@ pub(crate) fn parse_mpd(xml: &str) -> Result<(Vec<DashRep>, Vec<DashRep>)> {
                     .as_ref()
                     .and_then(|t| tpl_secs(t))
                     .or(set_dur),
-                timeline_count: rep_tl.or(set_tl),
-                timeline_origin: if rep_tl.is_some() {
-                    timeline_origin(rblock)
-                } else if set_tl.is_some() {
-                    timeline_origin(&set_scan)
-                } else {
-                    None
-                },
+                timeline: rep_tl.or_else(|| set_tl.clone()),
+                bases: [&mpd_base, &period_base, &set_base, &rep_base].into_iter().flatten().cloned().collect(),
             };
             if rep.mime.starts_with("video/") {
                 videos.push(rep);
@@ -523,6 +486,7 @@ pub(crate) async fn dash_rep_download(
     parallel: usize,
 ) -> Result<()> {
     let max_retries = opts.max_retries.max(1);
+    let base = rep.base(mpd_url);
     let mut out = tokio::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -537,11 +501,7 @@ pub(crate) async fn dash_rep_download(
             // Init templates use the same tokens ("$RepresentationID$/init.mp4");
             // requesting them literally 404'd.
             let init = dash_expand(&init_tpl, rep.start_number, rep_id, rep.bandwidth);
-            let u = if init.starts_with("http") {
-                init
-            } else {
-                hls_abs(mpd_url, &init)
-            };
+            let u = hls_abs(&base, &init);
             let blob = dash_fetch_blob(client, opts, u, shared, max_retries, None).await?;
             out.write_all(&blob).await.map_err(|e| anyhow!(io_message(&e)))?;
             shared.downloaded.fetch_add(blob.len() as u64, Ordering::SeqCst);
@@ -561,9 +521,9 @@ pub(crate) async fn dash_rep_download(
         let told = missing.clone();
         for i in 0..n {
             let num = rep.start_number.saturating_add(i as u64);
-            let time = rep.timeline_origin.map(|(t0, d)| t0.saturating_add(d.saturating_mul(i as u64)));
+            let time = rep.timeline.as_ref().and_then(|t| t.get(i).copied());
             let seg = dash_expand_at(&media_tpl, num, rep_id, rep.bandwidth, time);
-            let u = if seg.starts_with("http") { seg } else { hls_abs(mpd_url, &seg) };
+            let u = hls_abs(&base, &seg);
             let part = dest.with_extension(format!("dashpart{i}"));
             let client = client.clone();
             let opts = opts.clone();
@@ -614,9 +574,9 @@ pub(crate) async fn dash_rep_download(
             tokio::io::copy(&mut f, &mut out).await?;
             let _ = tokio::fs::remove_file(&part).await;
         }
-    } else if let Some(b) = rep.base_url.clone() {
+    } else if rep.base_url.is_some() {
         // Single-file representation.
-        let u = if b.starts_with("http") { b } else { hls_abs(mpd_url, &b) };
+        let u = base;
         let blob = dash_fetch_blob(client, opts, u, shared, max_retries, None).await?;
         out.write_all(&blob).await.map_err(|e| anyhow!(io_message(&e)))?;
         shared.downloaded.fetch_add(blob.len() as u64, Ordering::SeqCst);
@@ -730,14 +690,18 @@ pub async fn download_dash(
         RateLimiter::new(opts.speed_limit_bps).with_global(opts.global_limit.clone()).with_own(opts.own_limit.clone()),
     );
     let count_v = v
-        .timeline_count
+        .timeline
+        .as_ref()
+        .map(Vec::len)
         .or_else(|| v.seg_dur_secs.and_then(|d| dash_seg_count(mpd_dur, d)));
     let rep_id_v = if v.id.is_empty() { v.bandwidth.to_string() } else { v.id.clone() };
     let res: Result<()> = async {
         dash_rep_download(&client, &opts, manifest_url, &v, &rep_id_v, count_v, &v_dest, &shared, &limiter, parallel).await?;
         if let Some(rep) = a {
             let count_a = rep
-                .timeline_count
+                .timeline
+                .as_ref()
+                .map(Vec::len)
                 .or_else(|| rep.seg_dur_secs.and_then(|d| dash_seg_count(mpd_dur, d)));
             let rep_id_a = if rep.id.is_empty() { rep.bandwidth.to_string() } else { rep.id.clone() };
             dash_rep_download(&client, &opts, manifest_url, &rep, &rep_id_a, count_a, &a_dest, &shared, &limiter, parallel).await?;

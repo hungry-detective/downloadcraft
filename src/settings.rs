@@ -1133,7 +1133,7 @@ fn ytdlp_probe(
     force: bool,
 ) -> std::sync::mpsc::Receiver<(String, crate::engine::YtdlpInfo, crate::engine::FfmpegInfo)> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    crate::threads::go(move || {
         let mut msg = String::new();
         if force {
             msg = match crate::engine::ytdlp_refresh_blocking() {
@@ -1154,7 +1154,7 @@ fn ffmpeg_probe(
     force: bool,
 ) -> std::sync::mpsc::Receiver<(String, crate::engine::FfmpegInfo)> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    crate::threads::go(move || {
         let mut msg = String::new();
         if force {
             msg = match crate::engine::ffmpeg_refresh_blocking() {
@@ -1173,7 +1173,7 @@ fn ffmpeg_probe(
 fn ytdlp_update_probe(
 ) -> std::sync::mpsc::Receiver<(String, crate::engine::YtdlpInfo, crate::engine::FfmpegInfo)> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    crate::threads::go(move || {
         let msg = crate::engine::ytdlp_update_check_blocking();
         let _ = tx.send((msg, crate::engine::ytdlp_info(), crate::engine::ffmpeg_info()));
     });
@@ -1182,7 +1182,7 @@ fn ytdlp_update_probe(
 
 fn ffmpeg_update_probe() -> std::sync::mpsc::Receiver<(String, crate::engine::FfmpegInfo)> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    crate::threads::go(move || {
         let msg = crate::engine::ffmpeg_update_check_blocking();
         let _ = tx.send((msg, crate::engine::ffmpeg_info()));
     });
@@ -1201,7 +1201,7 @@ fn pick_tool(name:&str) -> Option<std::path::PathBuf> {
 }
 fn ffmpeg_install_probe() -> std::sync::mpsc::Receiver<(String,crate::engine::YtdlpInfo,crate::engine::FfmpegInfo)> {
     let (tx,rx)=std::sync::mpsc::channel();
-    std::thread::spawn(move||{
+    crate::threads::go(move||{
         let message=match crate::helpers::install_ffmpeg(){Ok(_)=>"FFmpeg and ffprobe installed and ready.".into(),Err(e)=>format!("FFmpeg install failed: {e:#}")};
         let _=tx.send((message,crate::engine::ytdlp_info(),crate::engine::ffmpeg_info()));
     });rx
@@ -3347,7 +3347,7 @@ fn phone_remote_page(ui: &mut Ui) {
         if find_now {
             PHONE_FINDING.store(true, std::sync::atomic::Ordering::Relaxed);
             let ctx = ui.ctx().clone();
-            std::thread::spawn(move || {
+            crate::threads::go(move || {
                 let v = crate::sendto::discover();
                 // A paired computer still known by its address gets its own name.
                 for c in crate::sendto::computers() {
@@ -3695,7 +3695,7 @@ fn send_to_ui(ui: &mut Ui) {
         if button(ui, if finding { "Looking\u{2026}" } else { "Find devices on this network" }, false).clicked() && !finding {
             PHONE_FINDING.store(true, std::sync::atomic::Ordering::Relaxed);
             let ctx = ui.ctx().clone();
-            std::thread::spawn(move || {
+            crate::threads::go(move || {
                 let v = crate::sendto::discover();
                 for c in crate::sendto::computers() {
                     let host = c.address.split("://").nth(1).unwrap_or(&c.address).split(':').next().unwrap_or("").to_string();
@@ -3923,7 +3923,7 @@ fn ras_entries() -> Vec<String> {
 /// Dial `name` with Windows' rasdial, retrying as the Redial options say.
 fn dial(name: String, user: String, pass: String) {
     #[cfg(windows)]
-    std::thread::spawn(move || {
+    crate::threads::go(move || {
         use std::os::windows::process::CommandExt;
         let tries = crate::model::ui_pref_str("dial_redial", "0").trim().parse::<u32>().unwrap_or(0);
         let wait = crate::model::ui_pref_str("dial_redial_wait", "30").trim().parse::<u64>().unwrap_or(30).clamp(1, 3600);
@@ -6414,7 +6414,7 @@ impl SettingsApp {
         // Every installed family, read off this thread the first time.
         if self.font_list.is_none() && self.font_list_rx.is_none() {
             let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
+            crate::threads::go(move || {
                 let _ = tx.send(crate::fonts::installed_fonts());
             });
             self.font_list_rx = Some(rx);
@@ -6529,7 +6529,7 @@ impl SettingsApp {
         if let Some(name) = fetch.filter(|_| !busy) {
             let (tx, rx) = std::sync::mpsc::channel();
             self.font_note = format!("Downloading {name}…");
-            std::thread::spawn(move || {
+            crate::threads::go(move || {
                 let _ = tx.send(crate::fonts::downloadable_font(&name));
             });
             self.font_job = Some(rx);
@@ -6550,7 +6550,7 @@ impl SettingsApp {
             let url = self.font_link.trim().to_string();
             let (tx, rx) = std::sync::mpsc::channel();
             self.font_note = "Downloading the font…".into();
-            std::thread::spawn(move || {
+            crate::threads::go(move || {
                 let _ = tx.send(crate::fonts::install_from_link(&url));
             });
             self.font_job = Some(rx);
@@ -7544,7 +7544,7 @@ impl SettingsApp {
                             let b = ui.add_enabled_ui(!installing, |ui| btn_icon(ui, "\u{e2c4}", label, rt.is_none() && !own)).inner;
                             if b.on_hover_text("Downloads a portable Deno (about 45 MB) next to yt-dlp — nothing else to set up").clicked() {
                                 let (tx, rx) = std::sync::mpsc::channel();
-                                std::thread::spawn(move || {
+                                crate::threads::go(move || {
                                     let _ = tx.send(crate::engine::deno_install_blocking().map_err(|e| format!("{e:#}")));
                                 });
                                 self.deno_rx = Some(rx);
@@ -8764,7 +8764,7 @@ impl SettingsApp {
         if open_older && self.older.is_none() && self.older_rx.is_none() {
             let (tx, rx) = std::sync::mpsc::channel();
             self.older_rx = Some(rx);
-            std::thread::spawn(move || {
+            crate::threads::go(move || {
                 let res = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()

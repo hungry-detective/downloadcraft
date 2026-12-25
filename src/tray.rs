@@ -83,7 +83,7 @@ fn install_show_listener() {
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    std::thread::spawn(|| {
+    crate::threads::go(|| {
         let name = wide(SHOW_EVENT);
         let ev = unsafe { win32::CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
         if ev == 0 {
@@ -241,7 +241,7 @@ pub fn start_keepalive() {
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    std::thread::spawn(|| {
+    crate::threads::go(|| {
         let mut seen = FRAMES.load(Ordering::Relaxed);
         let mut ticks = 0u32;
         loop {
@@ -460,7 +460,7 @@ fn arm_quit_watchdog() {
     if ARMED.swap(true, Ordering::SeqCst) {
         return;
     }
-    std::thread::spawn(|| {
+    crate::threads::go(|| {
         std::thread::sleep(std::time::Duration::from_secs(5));
         std::process::exit(0);
     });
@@ -578,7 +578,7 @@ unsafe fn hold_above(hwnd: isize) {
         0,
         win32::SWP_NOMOVE | win32::SWP_NOSIZE | win32::SWP_SHOWWINDOW,
     );
-    std::thread::spawn(move || {
+    crate::threads::go(move || {
         let mut ever_foreground = false;
         let mut stable = 0u32;
         let mut lost = 0u32;

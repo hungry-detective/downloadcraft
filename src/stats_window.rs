@@ -63,7 +63,7 @@ pub fn run() -> eframe::Result<()> {
 
 fn close_soon(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-    std::thread::spawn(|| {
+    crate::threads::go(|| {
         std::thread::sleep(Duration::from_millis(400));
         std::process::exit(0);
     });

@@ -445,6 +445,10 @@ pub struct EngineOpts {
     /// Origin / Authorization / CDN x-* headers the browser player sent with
     /// the captured media, replayed so token-checked CDNs don't answer 403.
     pub captured_headers: CapturedHeaders,
+    /// The player's site ("https://player.example"), sent as Origin to every
+    /// other site this download asks. Set for the second try of a stream whose
+    /// server refused the first: a player's own requests always carry it.
+    pub page_origin: String,
     /// The browser's side of a captured download: its request headers,
     /// method/body, server IP and proxy (see model::BrowserContext).
     pub browser: Option<crate::model::BrowserContext>,
@@ -651,6 +655,41 @@ fn site_of_url(url: &str) -> Option<String> {
     Some(labels[n.saturating_sub(keep)..].join("."))
 }
 
+impl EngineOpts {
+    /// The browser's headers that go with a request to `url`: those captured
+    /// for its site, and the player's Origin for any other site than its own.
+    pub(crate) fn headers_for(&self, url: &str) -> Vec<(String, String)> {
+        let mut out = if self.captured_headers.applies_to(url) { self.captured_headers.headers.clone() } else { Vec::new() };
+        let origin = self.page_origin.trim();
+        if !origin.is_empty() && !out.iter().any(|(n, _)| n == "origin") && cross_origin(origin, url).is_some() {
+            out.push(("origin".to_string(), origin.to_string()));
+        }
+        out
+    }
+}
+
+/// The site `page` is on ("https://player.example"), when `url` is on another
+/// host: what a browser sends that host as Origin.
+pub(crate) fn cross_origin(page: &str, url: &str) -> Option<String> {
+    let p = reqwest::Url::parse(page.trim()).ok().filter(|p| matches!(p.scheme(), "http" | "https"))?;
+    let u = reqwest::Url::parse(url).ok()?;
+    (p.host_str()? != u.host_str()?).then(|| p.origin().ascii_serialization())
+}
+
+/// The length a Facebook or Instagram file's own link names (`efg`, a small
+/// JSON with "duration_s"). A page with several videos (stories) can hand
+/// over another one's length; the link never does.
+pub fn link_duration(url: &str) -> Option<u64> {
+    let u = reqwest::Url::parse(url).ok()?;
+    let host = u.host_str()?;
+    if !(host.ends_with(".fbcdn.net") || host.ends_with(".cdninstagram.com")) {
+        return None;
+    }
+    let efg = u.query_pairs().find(|(k, _)| k == "efg")?.1;
+    let facts: serde_json::Value = serde_json::from_slice(&crate::model::base64_decode(&efg)?).ok()?;
+    facts.get("duration_s")?.as_u64().filter(|s| *s > 0 && *s < 86_400)
+}
+
 impl Default for EngineOpts {
     fn default() -> Self {
         Self {
@@ -675,6 +714,7 @@ impl Default for EngineOpts {
             global_limit: None,
             per_host_conns: 0,
             captured_headers: CapturedHeaders::default(),
+            page_origin: String::new(),
             browser: None,
             ytdlp_visitor_data: String::new(),
             log_key: String::new(),
@@ -1118,14 +1158,12 @@ impl EngineOpts {
         if !self.cookie.trim().is_empty() {
             r = r.header(reqwest::header::COOKIE, self.cookie.trim().to_string());
         }
-        if url.is_some_and(|u| self.captured_headers.applies_to(u)) {
-            for (name, value) in &self.captured_headers.headers {
-                if let (Ok(n), Ok(v)) = (
-                    reqwest::header::HeaderName::from_bytes(name.as_bytes()),
-                    reqwest::header::HeaderValue::from_str(value),
-                ) {
-                    r = r.header(n, v);
-                }
+        for (name, value) in url.map(|u| self.headers_for(u)).unwrap_or_default() {
+            if let (Ok(n), Ok(v)) = (
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                reqwest::header::HeaderValue::from_str(&value),
+            ) {
+                r = r.header(n, v);
             }
         }
         let digest = if self.username.trim().is_empty() { None } else { mutex_guard(&self.digest).clone() };
@@ -1597,6 +1635,9 @@ async fn download_job(
     if opts.own_limit.is_none() {
         opts.own_limit = Some(shared.limit_bps.clone());
     }
+    if opts.expected_duration_secs > 0 {
+        opts.expected_duration_secs = link_duration(&url).unwrap_or(opts.expected_duration_secs);
+    }
     shared.expected_duration.store(opts.expected_duration_secs, Ordering::SeqCst);
     shared.expects_audio.store(opts.require_audio, Ordering::SeqCst);
     let log = opts.log_key.clone();
@@ -1830,6 +1871,43 @@ fn shield_headers(h: &reqwest::header::HeaderMap) -> bool {
         || h.get("x-cdn").and_then(|v| v.to_str().ok()).is_some_and(|v| v.to_ascii_lowercase().contains("incapsula"))
 }
 
+/// The site did not answer (in time): the network, not the page.
+fn no_answer(e: &anyhow::Error) -> bool {
+    let net = |r: &reqwest::Error| r.is_timeout() || r.is_connect();
+    e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(net)) || {
+        let low = format!("{e:#}").to_ascii_lowercase();
+        ["took too long", "timed out", "error sending request"].iter().any(|w| low.contains(w))
+    }
+}
+
+/// Read a page with `read` (given the try's number, from 0), again after each
+/// of `waits` seconds while the site gives no answer: several large downloads
+/// can fill the line so that a page does not come through in a minute.
+async fn when_network_is_busy<T, F, Fut>(log: &str, shared: &SharedState, waits: &[u64], mut read: F) -> Result<T>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut n = 0;
+    loop {
+        let err = match read(n).await {
+            Ok(v) => return Ok(v),
+            Err(e) => e,
+        };
+        let Some(&secs) = waits.get(n).filter(|_| no_answer(&err)) else { return Err(err) };
+        n += 1;
+        job_log(log, format!("no answer from the site ({err:#}), the network may be busy: try {} of {}", n + 1, waits.len() + 1));
+        shared.set_phase("Network busy, trying again");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        while std::time::Instant::now() < until {
+            if shared.cancelled.load(Ordering::SeqCst) {
+                return Err(anyhow!("cancelled"));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+}
+
 /// Safety net after the main path failed, in order:
 /// 1. YouTube: yt-dlp, when it has not run yet (the native engine went
 ///    first) - and once more with the page's visitor id after a bot check;
@@ -1851,6 +1929,17 @@ async fn fallback_chain(
     // Every other way goes through the same proxy.
     if proxy_sign_in(&format!("{err:#}").to_ascii_lowercase()) {
         return Err(err);
+    }
+    // A signed link whose time is over is refused whoever asks: the other
+    // ways only threw away what had arrived.
+    if let Some(secs) = downloadcraft_engine::link_expired(url).filter(|_| is_final_http_error(&err)) {
+        let life = log_duration(std::time::Duration::from_secs(secs));
+        job_log(&opts.log_key, format!("the site's link worked for {life} only, and that time is over"));
+        return Err(if format!("{err:#}").contains("link expired") {
+            err
+        } else {
+            final_err(format!("link expired: the site's link works for {life} only. Click Download on its page again for a fresh one"))
+        });
     }
     let dbg = std::env::var("DOWNLOAD_CRAFT_DEBUG").is_ok();
     let actual = mutex_guard(&shared.resolved_name).clone().map(|n| dest.with_file_name(n)).unwrap_or_else(|| dest.clone());
@@ -1912,6 +2001,27 @@ async fn fallback_chain(
                     }
                 }
                 None => err = err.context(SIGN_IN_FIRST),
+            }
+        }
+    }
+    // A player's stream host that wants to know which site the player is on:
+    // a browser's request to another site always names it (Origin), ours did
+    // not ("Forbidden, Origin: (none)", IMDb's embedded players). Once more
+    // with it, for the playlist and every piece.
+    let refused = {
+        let e = format!("{err:#}");
+        ["(400 ", "(401 ", "(403 "].iter().any(|c| e.contains(c))
+    };
+    if refused && opts.page_origin.is_empty() && !shared.ytdlp_tried.load(Ordering::SeqCst) && opts.browser.as_ref().is_none_or(|b| !b.is_post()) {
+        if let Some(origin) = cross_origin(&opts.referer, url) {
+            job_log(&opts.log_key, format!("refused without the player's site: trying again as {origin} asks for it"));
+            let mut o2 = opts.clone();
+            o2.page_origin = origin;
+            reset_counters(shared);
+            match Box::pin(download_inner(url.to_string(), dest.clone(), connections, o2, shared.clone())).await {
+                Ok(()) => return Ok(()),
+                Err(e) if shared.cancelled.load(Ordering::SeqCst) || e.to_string() == "cancelled" => return Err(e),
+                Err(e) => job_log(&opts.log_key, format!("with the player's site too: {e:#}")),
             }
         }
     }
@@ -2495,6 +2605,7 @@ async fn download_inner(
     // on the app's own connections. When it cannot read the video, yt-dlp
     // takes over as before.
     let mut own_hit: Option<ResolvedMedia> = None;
+    let mut yt_no_answer = false;
     // A download yt-dlp started (the app's reader could not read the page
     // then) continues in yt-dlp: the app's engine cannot use its files and
     // would begin again at 0.
@@ -2503,7 +2614,11 @@ async fn download_inner(
         job_log(&opts.log_key, "yt-dlp's unfinished files are here: yt-dlp continues them");
     }
     if is_yt && !ytdlp_started && youtube_own_reader_allowed(&opts) && youtube_id(&url).is_some() {
-        match crate::youtube::resolve(&client, &opts, &url, &shared).await {
+        let read = when_network_is_busy(&opts.log_key, &shared, &[5, 15], |n| {
+            let limit = std::time::Duration::from_secs(if n == 0 { 60 } else { 120 });
+            crate::youtube::resolve_within(&client, &opts, &url, &shared, limit)
+        });
+        match read.await {
             Ok(hit) => {
                 job_log(&opts.log_key, "read by the app's own YouTube reader");
                 own_hit = Some(hit);
@@ -2512,7 +2627,11 @@ async fn download_inner(
             Err(e) => {
                 shared.youtube_own_failed.store(true, Ordering::SeqCst);
                 job_log(&opts.log_key, &format!("the app's YouTube reader could not read the page ({e:#}): yt-dlp takes over"));
-                crate::crash::reader_failed("YouTube", &format!("{e:#}"));
+                // No answer in time is the network's doing: nothing to report.
+                yt_no_answer = no_answer(&e);
+                if !yt_no_answer {
+                    crate::crash::reader_failed("YouTube", &format!("{e:#}"));
+                }
                 if std::env::var("DOWNLOAD_CRAFT_DEBUG").is_ok() {
                     eprintln!("[dbg] youtube own reader failed: {e:#}");
                 }
@@ -2849,6 +2968,9 @@ async fn download_inner(
                 if let Some(why) = ytdlp_says.take() {
                     return Err(anyhow!("{why}"));
                 }
+                if yt_no_answer {
+                    return Err(anyhow!("YouTube did not answer in time: the internet connection is very busy or slow right now. Resume goes on from where it stopped"));
+                }
                 return Err(anyhow!(
                     "page has no downloadable video link — open it in your browser and click the floating ⬇ Download this video button, then pick a quality"
                 ));
@@ -2994,6 +3116,9 @@ async fn download_inner(
                     }
                 }
             }
+            // The link's time is over: no other way of asking helps, and what
+            // arrived stays for a fresh link.
+            Err(e) if last_segmented && is_final_http_error(&e) && downloadcraft_engine::link_expired(&url).is_some() => return Err(e),
             Err(e)
                 if !fell_back_single
                     && last_segmented
@@ -3085,6 +3210,93 @@ mod tests {
         let len: u64 = std::fs::read_dir(dest.parent().unwrap()).unwrap().flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum();
         eprintln!("result: {r:?}, {len} bytes");
         assert!(r.is_ok() && len > 0);
+    }
+
+    /// A page that does not come through on a full line is asked for again;
+    /// any other failure is not, and Cancel ends the wait.
+    #[tokio::test]
+    async fn a_page_without_an_answer_is_read_again() {
+        let shared = SharedState::new();
+        let slow = |fails: usize| move |n: usize| async move {
+            if n < fails { Err(anyhow!("reading the page took too long")) } else { Ok(n) }
+        };
+        assert_eq!(when_network_is_busy("", &shared, &[0, 0], slow(2)).await.unwrap(), 2);
+        assert!(no_answer(&when_network_is_busy("", &shared, &[0, 0], slow(9)).await.unwrap_err()));
+        let mut asked = 0;
+        let r: Result<()> = when_network_is_busy("", &shared, &[0, 0], |_| {
+            asked += 1;
+            async { Err(anyhow!("this video is private")) }
+        })
+        .await;
+        assert!(r.is_err() && asked == 1);
+        // A server that takes the request and says nothing.
+        let srv = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_millis(200)).build().unwrap();
+        let e = client.get(format!("http://{}", srv.local_addr().unwrap())).send().await.unwrap_err();
+        assert!(no_answer(&anyhow::Error::from(e)));
+        shared.cancelled.store(true, Ordering::SeqCst);
+        let e = when_network_is_busy("", &shared, &[30], slow(9)).await.unwrap_err();
+        assert_eq!(e.to_string(), "cancelled");
+    }
+
+    /// A signed link that died half way (itch.io, 60 seconds): said so, what
+    /// arrived is kept for a fresh link, and nothing else is tried.
+    #[tokio::test]
+    async fn a_dead_signed_link_keeps_what_arrived() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const LEN: usize = 6 * 1024 * 1024;
+        let srv = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", srv.local_addr().unwrap());
+        let (sent, refused) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (s2, r2) = (sent.clone(), refused.clone());
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = srv.accept().await {
+                let (sent, refused) = (s2.clone(), r2.clone());
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match c.read(&mut buf).await {
+                            Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                    if sent.load(Ordering::SeqCst) >= 3 * 1024 * 1024 {
+                        refused.fetch_add(1, Ordering::SeqCst);
+                        let _ = c.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        return;
+                    }
+                    let (a, b) = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("range: bytes="))
+                        .and_then(|r| r.trim().split_once('-'))
+                        .map_or((0, LEN - 1), |(a, b)| (a.parse().unwrap_or(0), b.parse().unwrap_or(LEN - 1)));
+                    let h = format!("HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nContent-Range: bytes {a}-{b}/{LEN}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b + 1 - a);
+                    let _ = c.write_all(h.as_bytes()).await;
+                    if !head.starts_with("head") {
+                        // Cut half way, as a dropped connection.
+                        let n = (b + 1 - a).min(3 * 1024 * 1024);
+                        let _ = c.write_all(&vec![7u8; n]).await;
+                        sent.fetch_add(n, Ordering::SeqCst);
+                    }
+                    let _ = c.flush().await;
+                });
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("dce-it-{}-signed", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("game.zip");
+        let shared = Arc::new(SharedState::new());
+        let url = format!("{base}/game.zip?X-Amz-Date=20200101T000000Z&X-Amz-Expires=60");
+        let err = download(url, dest.clone(), 8, EngineOpts::default(), shared.clone()).await.expect_err("the link is dead");
+        assert!(format!("{err:#}").contains("link expired"), "{err:#}");
+        assert!(has_partial(&dest), "what arrived is gone");
+        assert!(shared.downloaded.load(Ordering::SeqCst) > 0);
+        assert!(refused.load(Ordering::SeqCst) <= 2, "asked {} times more", refused.load(Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4102,7 +4314,6 @@ mod tests {
         // $Time$ timelines and escaped query strings.
         assert_eq!(dash_expand_at("v/$Time$.m4s", 3, "v1", 8000, Some(540000)), "v/540000.m4s");
         assert_eq!(dash_expand_at("v/$Time%010d$.m4s", 3, "v1", 8000, Some(42)), "v/0000000042.m4s");
-        assert_eq!(timeline_origin(r#"<SegmentTimeline><S t="1000" d="180" r="9"/></SegmentTimeline>"#), Some((1000, 180)));
         assert_eq!(xml_attr(r#"<SegmentTemplate media="s-$Number$.m4s?a=1&amp;b=2">"#, "media").as_deref(), Some("s-$Number$.m4s?a=1&b=2"));
         // MPD structure parse.
         let mpd = r#"<?xml version="1.0"?><MPD mediaPresentationDuration="PT60S" type="static"><Period><AdaptationSet mimeType="video/mp4"><SegmentTemplate timescale="30" duration="180" startNumber="1" media="v-$Number$.m4s" initialization="v-init.mp4"/><Representation id="v1" bandwidth="5000000" width="1920" height="1080" codecs="avc1.640028"></Representation></AdaptationSet><AdaptationSet mimeType="audio/mp4"><SegmentTemplate timescale="44" duration="100" media="a-$Number$.m4s" initialization="a-init.mp4"/><Representation id="a1" bandwidth="128000" codecs="mp4a.40.2"></Representation></AdaptationSet></Period></MPD>"#;
@@ -4121,32 +4332,32 @@ mod tests {
 
     #[test]
     fn dash_timeline() {
-        // Uniform repeat timeline: exact count.
-        let tl = "<SegmentTimeline><S t=\"0\" d=\"6\" r=\"2\" /></SegmentTimeline>";
-        assert_eq!(timeline_count(tl, 1.0, None).unwrap(), Some(3));
-        // Multi-entry uniform + contiguous: exact count.
-        let tl2 = "<SegmentTimeline><S t=\"0\" d=\"6\" /><S t=\"6\" d=\"6\" r=\"1\" /></SegmentTimeline>";
-        assert_eq!(timeline_count(tl2, 1.0, None).unwrap(), Some(3));
+        let times = |tl: &str, ts: f64, dur: Option<f64>| timeline_times(&format!("<SegmentTimeline>{tl}</SegmentTimeline>"), ts, dur);
+        assert_eq!(times(r#"<S t="1000" d="6" r="2" />"#, 1.0, None).unwrap(), Some(vec![1000, 1006, 1012]));
+        assert_eq!(times(r#"<S t="0" d="6" /><S t="6" d="6" r="1" />"#, 1.0, None).unwrap(), Some(vec![0, 6, 12]));
         // No timeline: None (duration math fallback).
-        assert_eq!(timeline_count("<SegmentTemplate duration=\"6\" />", 1.0, None).unwrap(), None);
-        // Gap: loud error, never a miscount.
-        let gap = "<SegmentTimeline><S t=\"0\" d=\"6\" /><S t=\"12\" d=\"6\" /></SegmentTimeline>";
-        assert!(timeline_count(gap, 1.0, None).is_err());
-        // Varying durations: loud error.
-        let vary = "<SegmentTimeline><S t=\"0\" d=\"6\" /><S t=\"6\" d=\"4\" /></SegmentTimeline>";
-        assert!(timeline_count(vary, 1.0, None).is_err());
-        // Open repeat with known period: 60 s / 6 s segments = 10.
-        let open = "<SegmentTimeline><S t=\"0\" d=\"6\" r=\"-1\" /></SegmentTimeline>";
-        assert_eq!(timeline_count(open, 1.0, Some(60.0)).unwrap(), Some(10));
+        assert_eq!(timeline_times("<SegmentTemplate duration=\"6\" />", 1.0, None).unwrap(), None);
+        // A gap, and durations that vary (audio's do): each piece's own time.
+        assert_eq!(times(r#"<S t="0" d="6" /><S t="12" d="6" /><S d="4" r="1"/>"#, 1.0, None).unwrap(), Some(vec![0, 12, 18, 22]));
+        assert_eq!(times("<S\n t=\"0\" d=\"440320\"/><S d=\"441344\" r=\"3\"/>", 44100.0, None).unwrap().unwrap().len(), 5);
+        // Open repeat: to the next entry, else to the period's end (60 s of 6 s).
+        assert_eq!(times(r#"<S t="0" d="6" r="-1" />"#, 1.0, Some(60.0)).unwrap().unwrap().len(), 10);
+        assert_eq!(times(r#"<S t="0" d="6" r="-1" /><S t="18" d="5"/>"#, 1.0, None).unwrap(), Some(vec![0, 6, 12, 18]));
         // Open repeat without period: loud error.
-        assert!(timeline_count(open, 1.0, None).is_err());
-        // Oversize timeline: None (caller reports live/oversize cleanly).
-        let big = "<SegmentTimeline><S t=\"0\" d=\"1\" r=\"5000\" /></SegmentTimeline>";
-        assert_eq!(timeline_count(big, 1.0, None).unwrap(), None);
+        assert!(times(r#"<S t="0" d="6" r="-1" />"#, 1.0, None).is_err());
+        // A long film in short pieces fits; an endless list does not.
+        assert_eq!(times(r#"<S t="0" d="1" r="5000" />"#, 1.0, None).unwrap().unwrap().len(), 5001);
+        assert_eq!(times(r#"<S t="0" d="1" r="90000" />"#, 1.0, None).unwrap(), None);
         // End-to-end: rep carries the timeline count over duration math.
         let mpd = r#"<?xml version="1.0"?><MPD type="static"><Period><AdaptationSet mimeType="video/mp4"><SegmentTemplate timescale="1" startNumber="1" media="s-$Number$.m4s"/><SegmentTimeline><S t="0" d="6" r="2" /></SegmentTimeline><Representation id="v1" bandwidth="1000" width="640" height="360" codecs="avc1.64001e"></Representation></AdaptationSet></Period></MPD>"#;
         let (vv, _) = parse_mpd(mpd).expect("timeline mpd");
-        assert_eq!(vv[0].timeline_count, Some(3));
+        assert_eq!(vv[0].timeline, Some(vec![0, 6, 12]));
+        // Addresses under the manifest's, the period's and the track's BaseURL.
+        let mpd = r#"<MPD type="static"><BaseURL>https://cdn.example/v/</BaseURL><Period><BaseURL>one/</BaseURL><AdaptationSet mimeType="video/mp4"><SegmentTemplate duration="6" media="s-$Number$.m4s"/><Representation id="a" bandwidth="1"><BaseURL>hd/</BaseURL></Representation><Representation id="b" bandwidth="2"></Representation></AdaptationSet></Period><Period><AdaptationSet mimeType="audio/mp4"><Representation id="c" bandwidth="1"><BaseURL>/a.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>"#;
+        let (vv, aa) = parse_mpd(mpd).expect("based mpd");
+        let at = "https://site.example/x/list.mpd";
+        assert_eq!((vv[0].base(at), vv[1].base(at)), ("https://cdn.example/v/one/hd/".into(), "https://cdn.example/v/one/".into()));
+        assert_eq!(aa[0].base(at), "https://cdn.example/a.mp4");
     }
 
     #[test]
@@ -5909,4 +6120,75 @@ mod ytdlp_info_tests {
         let t = ytdlp_info_json(r#"{"acodec":"NA","manifest":NA}"#).unwrap();
         assert_eq!(t["acodec"], "NA");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_facebook_links_own_length_wins_over_the_pages() {
+    let efg = crate::model::base64_encode(br#"{"vencode_tag":"dash_vp9","video_id":18,"duration_s":20,"bitrate":156817}"#);
+    let url = format!("https://scontent.fdac90-1.fna.fbcdn.net/o1/v/t2/a.mp4?_nc_cat=105&efg={}&oh=1", efg.replace('=', "%3D"));
+    assert_eq!(link_duration(&url), Some(20));
+    assert_eq!(link_duration(&url.replace("fbcdn.net", "example.net")), None);
+    assert_eq!(link_duration("https://scontent.fbcdn.net/a.mp4?efg=zzz"), None);
+}
+
+#[cfg(test)]
+#[test]
+fn the_players_site_goes_to_other_sites_only() {
+    let o = EngineOpts { page_origin: "https://player.example".into(), ..Default::default() };
+    assert_eq!(o.headers_for("https://cdn.example/seg/x"), vec![("origin".to_string(), "https://player.example".to_string())]);
+    assert!(o.headers_for("https://player.example/x").is_empty());
+    assert!(EngineOpts::default().headers_for("https://cdn.example/x").is_empty());
+    assert_eq!(cross_origin("https://player.example/embed/1?a=b", "https://cdn.example/x").as_deref(), Some("https://player.example"));
+    assert_eq!(cross_origin("", "https://cdn.example/x"), None);
+}
+
+/// A stream host that answers only requests naming the player's site, its
+/// playlist and pieces at links without a file type (IMDb's players).
+#[cfg(test)]
+#[tokio::test]
+async fn a_stream_that_wants_the_players_site_downloads() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut raw, mut buf) = (Vec::new(), [0u8; 4096]);
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut buf).await {
+                        Ok(n) if n > 0 => raw.extend_from_slice(&buf[..n]),
+                        _ => return,
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                let (code, body) = if !head.contains("origin: https://player.example\r\n") {
+                    ("403 Forbidden", b"Forbidden\nOrigin: (none)".to_vec())
+                } else if path == "/seg/list" {
+                    ("200 OK", b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n/seg/one\n#EXTINF:4,\n/seg/two\n#EXT-X-ENDLIST\n".to_vec())
+                } else {
+                    ("200 OK", vec![if path == "/seg/one" { b'a' } else { b'b' }; 3000])
+                };
+                let _ = s.write_all(format!("HTTP/1.1 {code}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await;
+                if !head.starts_with("head") {
+                    let _ = s.write_all(&body).await;
+                }
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    let dir = std::env::temp_dir().join(format!("dce-it-{}-origin", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("film.mp4");
+    let url = format!("http://{addr}/seg/list");
+    let opts = EngineOpts { referer: "https://player.example/".into(), max_retries: 1, ..Default::default() };
+    let shared = Arc::new(SharedState::new());
+    let first = download_inner(url.clone(), dest.clone(), 4, opts.clone(), shared.clone()).await.expect_err("refused without the site");
+    fallback_chain(first, &url, &dest, 4, &opts, &shared).await.expect("downloads once the site is named");
+    let saved = mutex_guard(&shared.resolved_name).clone().map_or(dest.clone(), |n| dest.with_file_name(n));
+    let got = std::fs::read(&saved).unwrap_or_else(|e| panic!("{}: {e}, there: {:?}", saved.display(), std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.file_name()).collect::<Vec<_>>()));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(got.len(), 6000);
+    assert!(got[..3000].iter().all(|b| *b == b'a') && got[3000..].iter().all(|b| *b == b'b'));
 }

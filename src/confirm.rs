@@ -1235,7 +1235,7 @@ impl ConfirmApp {
         self.notice = format!("Sending to {}…", to.name);
         let (tx, rx) = std::sync::mpsc::channel();
         self.send_rx = Some(rx);
-        std::thread::spawn(move || {
+        crate::threads::go(move || {
             let r = crate::sendto::send_captured(&item, &to);
             let _ = tx.send(r.map(|_| to.name.clone()).map_err(|e| format!("Could not send to {}: {e:#}", to.name)));
         });
@@ -1473,7 +1473,7 @@ impl ConfirmApp {
                 // Already on its way (started quietly at open): a second
                 // launch would only bring its window up.
                 if !self.app_warming.is_some_and(|t| t.elapsed() < START_WAIT) {
-                    std::thread::spawn(launch_main_app);
+                    crate::threads::go(launch_main_app);
                 }
             }
             return;
@@ -1634,7 +1634,7 @@ pub(crate) fn wake_ids(targets: &[u64]) {
     request_start(targets);
     // tasklist + cold-start spawn can take seconds (debug builds
     // especially) — never block the dialog on it; close at once.
-    std::thread::spawn(|| {
+    crate::threads::go(|| {
         if !main_app_running() {
             launch_main_app();
         }
@@ -1733,6 +1733,8 @@ pub fn run() -> eframe::Result<()> {
     let duration_secs: u64 = get("--dur")
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|s| *s > 0 && *s < 86400)
+        // A page of stories gives the length of another one: the link knows.
+        .map(|s| engine::link_duration(&url).unwrap_or(s))
         .unwrap_or(0);
 
     // Claim the inbox entry first so the main window won't prompt too.
@@ -1865,7 +1867,7 @@ pub fn run() -> eframe::Result<()> {
         }
         let start = !crate::model::ui_pref_bool("start_dialog_queue_only", false);
         if start && !main_app_running() {
-            std::thread::spawn(launch_main_app);
+            crate::threads::go(launch_main_app);
             let t0 = std::time::Instant::now();
             while !main_app_running() && t0.elapsed() < START_WAIT {
                 std::thread::sleep(std::time::Duration::from_millis(300));
@@ -1883,7 +1885,7 @@ pub fn run() -> eframe::Result<()> {
     if !main_app_running() {
         app.app_warming = Some(std::time::Instant::now());
         app.notice = crate::i18n::t(STARTING).to_string();
-        std::thread::spawn(launch_main_app_quietly);
+        crate::threads::go(launch_main_app_quietly);
     }
 
     // A torrent has its own start window (its files, Start download), which
@@ -2016,7 +2018,7 @@ impl eframe::App for ConfirmApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             if !self.exited {
                 self.exited = true;
-                std::thread::spawn(|| {
+                crate::threads::go(|| {
                     std::thread::sleep(std::time::Duration::from_millis(400));
                     std::process::exit(0);
                 });

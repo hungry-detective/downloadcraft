@@ -191,7 +191,7 @@ pub fn start_heartbeat() {
     if HEARTBEAT_ON.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    std::thread::spawn(|| {
+    crate::threads::go(|| {
         while HEARTBEAT_ON.load(std::sync::atomic::Ordering::SeqCst) {
             touch_heartbeat();
             std::thread::sleep(std::time::Duration::from_secs(2));

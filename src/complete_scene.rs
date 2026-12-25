@@ -234,10 +234,12 @@ fn mark(f: &Frame, x: f32, y: f32, s: f32, kind: Kind, col: Color32) {
         Kind::App => {
             let (a, b) = (p(5.0, 5.0), p(19.0, 19.0));
             f.round_rect(a.0, a.1, b.0, b.1, 3.0 * u, col);
+            // On a white mark (a badge) the plus is in the kind's colour.
+            let plus = if col == Color32::WHITE { kind_color(kind) } else { Color32::WHITE };
             let (c, d) = (p(10.5, 8.0), p(13.5, 16.0));
-            f.rect(c.0, c.1, d.0, d.1, Color32::WHITE);
+            f.rect(c.0, c.1, d.0, d.1, plus);
             let (c, d) = (p(8.0, 10.5), p(16.0, 13.5));
-            f.rect(c.0, c.1, d.0, d.1, Color32::WHITE);
+            f.rect(c.0, c.1, d.0, d.1, plus);
         }
         Kind::Picture => {
             f.poly(&[p(4.0, 19.0), p(10.0, 10.0), p(16.0, 19.0)], col);

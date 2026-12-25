@@ -141,7 +141,7 @@ pub fn offer_link(url: String) {
     if to.is_empty() {
         return;
     }
-    std::thread::spawn(move || {
+    crate::threads::go(move || {
         let to: Vec<Computer> = to.iter().map(reach).collect();
         let _ = block(async {
             let c = reqwest::Client::builder().danger_accept_invalid_certs(true).connect_timeout(std::time::Duration::from_secs(3)).timeout(std::time::Duration::from_secs(6)).build()?;
@@ -311,7 +311,7 @@ fn look_among(to: &Computer, find: impl FnOnce() -> Vec<(String, String)>, there
 pub fn keep_addresses() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        std::thread::spawn(|| {
+        crate::threads::go(|| {
             std::thread::sleep(std::time::Duration::from_secs(4));
             loop {
                 for c in computers() {
@@ -350,7 +350,7 @@ pub fn links() -> Vec<(Computer, Link)> {
     };
     use std::sync::atomic::Ordering::SeqCst;
     if !due.is_empty() && !LOOKING.swap(true, SeqCst) {
-        std::thread::spawn(move || {
+        crate::threads::go(move || {
             for c in &due {
                 look(c);
             }
@@ -446,7 +446,7 @@ pub fn send_row_link_in_background(mut item: DownloadItem, to: Computer) {
     };
     let key = format!("link-{:x}", rand::random::<u64>());
     transfer_begin(&key, if filename.trim().is_empty() { &url } else { &filename }, &to.name, true, 0);
-    std::thread::spawn(move || {
+    crate::threads::go(move || {
         let _one = one;
         // No name typed: the link's own file name when it has one (else the
         // other side named it download.bin).
@@ -537,7 +537,7 @@ pub fn send_script(name: String, text: String) {
         news(format!("Pair a phone first (Settings, Remote control) to install {name} there."));
         return;
     }
-    std::thread::spawn(move || {
+    crate::threads::go(move || {
         let (mut asked, mut why) = (false, String::new());
         for d in &to {
             let key = format!("script-{:x}", rand::random::<u64>());
@@ -721,7 +721,7 @@ pub fn send_in_background(item: DownloadItem, to: Computer) {
     // Its row is there from the click on (packing and connecting come first).
     let key = format!("item-{:x}", rand::random::<u64>());
     transfer_begin(&key, &item.filename, &to.name, true, 0);
-    std::thread::spawn(move || {
+    crate::threads::go(move || {
         let _one = one;
         let name = item.filename.clone();
         let finished = matches!(item.status, crate::model::Status::Completed) && item.dest_path().is_file();

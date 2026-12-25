@@ -1025,10 +1025,8 @@ pub(crate) async fn download_with_ytdlp(
     if !opts.referer.trim().is_empty() {
         cmd.arg("--referer").arg(opts.referer.trim());
     }
-    if opts.captured_headers.applies_to(url) {
-        for (name, value) in &opts.captured_headers.headers {
-            cmd.arg("--add-header").arg(format!("{name}:{value}"));
-        }
+    for (name, value) in opts.headers_for(url) {
+        cmd.arg("--add-header").arg(format!("{name}:{value}"));
     }
     if let Some(p) = opts.effective_proxy(url) {
         cmd.arg("--proxy").arg(p);
@@ -1428,10 +1426,8 @@ pub(crate) fn ytdlp_ask(
     if !opts.referer.trim().is_empty() {
         cmd.arg("--referer").arg(opts.referer.trim());
     }
-    if opts.captured_headers.applies_to(url) {
-        for (name, value) in &opts.captured_headers.headers {
-            cmd.arg("--add-header").arg(format!("{name}:{value}"));
-        }
+    for (name, value) in opts.headers_for(url) {
+        cmd.arg("--add-header").arg(format!("{name}:{value}"));
     }
     if let Some(p) = opts.effective_proxy(url) {
         cmd.arg("--proxy").arg(p);

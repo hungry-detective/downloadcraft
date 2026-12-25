@@ -308,7 +308,7 @@ fn after_archive(path: &std::path::Path, items: &mut [DownloadItem]) {
     let delete = ui("extract_delete");
     let (shown, set) = (vol.first.clone(), vol.set.clone());
     let finished = path.to_path_buf();
-    std::thread::spawn(move || {
+    crate::threads::go(move || {
         let passwords = crate::app::archive_passwords();
         if test {
             match crate::archive::test_with(&first, &passwords) {

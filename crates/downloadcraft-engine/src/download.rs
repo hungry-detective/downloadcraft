@@ -96,9 +96,30 @@ pub fn host_limit(url: &str) -> Option<usize> {
 /// connection, one request from start to end.
 pub fn expires_soon(url: &str) -> bool {
     const SOON: i64 = 15 * 60;
-    let Some(query) = url.split_once('?').map(|(_, q)| q.split('#').next().unwrap_or(q)) else {
-        return false;
-    };
+    match signed_life(url) {
+        Some((Some(at), life)) => at + life - unix_now() <= SOON,
+        Some((None, life)) => life <= SOON,
+        None => false,
+    }
+}
+
+/// How many seconds a pre-signed link works, when that time is over: every
+/// request for it is refused now, whoever asks and however.
+pub fn link_expired(url: &str) -> Option<u64> {
+    match signed_life(url) {
+        Some((Some(at), life)) if at + life <= unix_now() => Some(life.max(0) as u64),
+        _ => None,
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// A pre-signed link's signing time, when it names one, and for how many
+/// seconds it works.
+fn signed_life(url: &str) -> Option<(Option<i64>, i64)> {
+    let query = url.split_once('?').map(|(_, q)| q.split('#').next().unwrap_or(q))?;
     let mut expires: Option<i64> = None;
     let mut signed: Option<i64> = None;
     for pair in query.split('&') {
@@ -109,14 +130,7 @@ pub fn expires_soon(url: &str) -> bool {
             _ => {}
         }
     }
-    let Some(expires) = expires else { return false };
-    match signed {
-        Some(at) => {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-            at + expires - now <= SOON
-        }
-        None => expires <= SOON,
-    }
+    Some((signed, expires?))
 }
 
 /// A signature's time, `20261129T161411Z`, as seconds since 1970 (UTC).
@@ -672,7 +686,12 @@ async fn run_once(
             match job.size_hint {
                 Some(t) if job.ranges_hint && t > 0 => {
                     file::create(&data, Some(t))?;
-                    (SegmentMap::even(t, conns, min_split), true)
+                    // A link that dies within minutes is one piece: cut in
+                    // eight and read by its one connection, each piece was a
+                    // new request, and the last ones came too late (itch.io,
+                    // 403 at 127 of 145 MB).
+                    let parts = if expires_soon(&job.url) { 1 } else { conns };
+                    (SegmentMap::even(t, parts, min_split), true)
                 }
                 _ => {
                     file::create(&data, None)?;
@@ -1656,6 +1675,10 @@ mod expiry_tests {
         assert!(expires_soon("https://storage.googleapis.com/b/f?X-Goog-Expires=300"));
         assert!(!expires_soon("https://example.com/file.zip?expires=60"));
         assert!(!expires_soon("https://example.com/file.zip"));
+        // Over: said only when the link names when it was signed.
+        assert_eq!(link_expired("https://b.r2.example/f?X-Amz-Date=20200101T000000Z&X-Amz-Expires=60"), Some(60));
+        assert_eq!(link_expired(&soon), None);
+        assert_eq!(link_expired("https://storage.googleapis.com/b/f?X-Goog-Expires=300"), None);
     }
 
     /// Now as a signature time (UTC), worked out without a date crate.

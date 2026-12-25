@@ -24,10 +24,10 @@ pub(crate) fn serve_js(run: fn(&str) -> Result<String>) -> std::io::Result<Strin
     let port = listener.local_addr()?.port();
     let key = format!("{:032x}", rand::random::<u128>());
     let wanted = key.clone();
-    std::thread::spawn(move || {
+    crate::threads::go(move || {
         for s in listener.incoming().flatten() {
             let wanted = wanted.clone();
-            std::thread::spawn(move || {
+            crate::threads::go(move || {
                 let _ = answer_js(s, &wanted, run);
             });
         }

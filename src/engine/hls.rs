@@ -376,10 +376,11 @@ pub(crate) async fn download_hls(
     let mut pl_url = playlist_url.to_string();
     let mut text = match fetch_playlist_text(&client, opts, &pl_url).await {
         Ok(t) => t,
-        Err(e) => match cross_origin_referer(&opts.referer, &pl_url) {
-            Some(r) if refused_status(&e) => {
+        Err(e) => match cross_origin(&opts.referer, &pl_url) {
+            Some(site) if refused_status(&e) => {
                 let mut o = opts.clone();
-                o.referer = r;
+                o.referer = cross_origin_referer(&o.referer, &pl_url).unwrap_or(o.referer);
+                o.page_origin = site;
                 origin_opts = o;
                 let t = fetch_playlist_text(&client, &origin_opts, &pl_url).await.map_err(|_| e)?;
                 opts = &origin_opts;
@@ -1080,8 +1081,12 @@ pub async fn stream_facts(client: &reqwest::Client, opts: &EngineOpts, url: &str
     let mut text = match fetch(o.clone(), url.to_string()).await {
         Ok(t) => t,
         Err(e) => {
-            let r = cross_origin_referer(&o.referer, url).filter(|_| refused_status(&e))?;
-            o.referer = r;
+            if !refused_status(&e) {
+                return None;
+            }
+            // As a browser asks another site: with the player's site named.
+            o.page_origin = cross_origin(&o.referer, url)?;
+            o.referer = cross_origin_referer(&o.referer, url).unwrap_or(o.referer);
             fetch(o.clone(), url.to_string()).await.ok()?
         }
     };

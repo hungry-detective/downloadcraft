@@ -814,12 +814,24 @@ pub async fn resolve(
     page_url: &str,
     shared: &Arc<SharedState>,
 ) -> Result<ResolvedMedia> {
+    resolve_within(client, opts, page_url, shared, Duration::from_secs(60)).await
+}
+
+/// [`resolve`] with its own limit for reading the page: on a busy network a
+/// second try gets longer.
+pub async fn resolve_within(
+    client: &reqwest::Client,
+    opts: &EngineOpts,
+    page_url: &str,
+    shared: &Arc<SharedState>,
+    limit: Duration,
+) -> Result<ResolvedMedia> {
     let id = crate::engine::youtube_id(page_url)
         .filter(|id| id.len() == 11 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
         .ok_or_else(|| anyhow!("not a YouTube video link"))?;
     let started = Instant::now();
     shared.set_phase("Reading YouTube");
-    let read = tokio::time::timeout(Duration::from_secs(60), read(client, opts, &id))
+    let read = tokio::time::timeout(limit, read(client, opts, &id))
         .await
         .map_err(|_| anyhow!("reading the page took too long"))??;
     let (hit, wait) = read;

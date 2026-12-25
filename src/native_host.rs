@@ -1273,7 +1273,7 @@ pub fn run() -> eframe::Result<()> {
             "hello" => {
                 note_extension_seen();
                 if !PUSHING.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    std::thread::spawn(push_loop);
+                    crate::threads::go(push_loop);
                 }
                 write_message(&Reply {
                     kind: "pong".into(),

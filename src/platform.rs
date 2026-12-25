@@ -2335,7 +2335,7 @@ fn ask_on_a_thread(
         *asked = Some((id.to_string(), None));
         drop(asked);
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        crate::threads::go(move || {
             let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(ask)).ok().flatten();
             if let Some((_, slot)) = ASKED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                 *slot = Some(answer);

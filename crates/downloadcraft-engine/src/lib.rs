@@ -56,6 +56,7 @@ mod segments;
 pub mod sniff;
 pub mod zip;
 
+pub use download::link_expired;
 pub use limiter::RateLimiter;
 
 use std::future::Future;
