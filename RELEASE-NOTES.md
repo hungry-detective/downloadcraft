@@ -22,8 +22,8 @@
   Instagram feeds, and players that hide their stream).
 - **Recovers faster from trouble.** Connections that go silent are replaced
   within about a second, a cut download goes on at once, and after an outage
-  all connections come back. In our tests it was as fast as or faster than MDM 0.6.1
-  in every case, also with servers that fail.
+  all connections come back. In our seven tests with servers that fail it finished every time, and
+  before MDM 0.6.1.
 
 ## Fixes
 

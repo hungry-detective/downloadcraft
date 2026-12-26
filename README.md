@@ -47,8 +47,7 @@ yt-dlp, and an extension that works with the app — or on its own.
 <sub>Same PC and local test server, 8 connections each. <a href="#speed-measured">How we measured</a></sub></p>
 
 **Faster than MDM too.** Against MDM 0.6.1, the newest version of the other free download manager
-written in Rust: 3.2× faster when connections drop, 2.1× on small files, level or a little ahead on big
-ones, and it finishes downloads from a busy server where MDM gives up. <a href="#against-mdm">See the numbers</a>
+written in Rust: 3.4× faster when connections drop, 2.1× on small files, level on big ones, and it finishes downloads from a busy server where MDM gives up. <a href="#against-mdm">See the numbers</a>
 
 |  | Download Craft | IDM 6.43 |
 |---|---|---|
@@ -273,18 +272,20 @@ turns. The tables show the middle run.
 <!-- race -->
 | Speed | Download Craft | MDM 0.6.1 | |
 |---|---|---|---|
-| 1 GB file | **3.11 s** | 3.17 s | **2% faster** |
+| 1 GB file (average of 27 runs) | **3.51 s** | 3.46 s | level |
 | 300 MB, each connection capped at 4 MB/s | **9.42 s** | 9.49 s | level |
+| 300 MB, connections cut every 20 MB | **0.27 s** | 0.92 s | **3.4× faster** |
 | 1 MB file | **16 ms** | 33 ms | **2.1× faster** |
 
 | When things go wrong (60 MB) | Download Craft | MDM 0.6.1 | |
 |---|---|---|---|
 | Busy server, first 6 requests refused (503) | **7.37 s** | did not finish | **only ours finishes** |
 | Two connections go silent | **1.57 s** | 2.38 s | **1.5× faster** |
+| Server gone for 12 s in the middle | **14.13 s** | 15.89 s | **12% faster** |
 | More than 2 connections refused (429) | **2.89 s** | 3.01 s | **4% faster** |
 | Connections reset every 8 MB | **0.76 s** | 0.90 s | **18% faster** |
 | Replies end early, every 5 MB | **0.90 s** | 0.91 s | level |
-| No resume, cut once in the middle | **8.19 s** | 8.08 s | MDM ahead |
+| No resume, cut once in the middle | **8.06 s** | 8.24 s | **2% faster** |
 <!-- /race -->
 Every run and how it was measured: [`tools/bench/BENCHMARK-MDM.md`](tools/bench/BENCHMARK-MDM.md).
 

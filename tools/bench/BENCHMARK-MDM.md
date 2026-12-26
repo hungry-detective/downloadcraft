@@ -15,35 +15,40 @@ run in turns so that a busy moment hits both. The middle run counts; files up to
 
 | Speed | Download Craft | MDM 0.6.1 | |
 |---|---|---|---|
-| 1 GB file | **3.11 s** | 3.17 s | **2% faster** |
+| 1 GB file (average of 27 runs) | **3.51 s** | 3.46 s | level |
 | 300 MB, each connection capped at 4 MB/s | **9.42 s** | 9.49 s | level |
+| 300 MB, connections cut every 20 MB | **0.27 s** | 0.92 s | **3.4× faster** |
 | 1 MB file | **16 ms** | 33 ms | **2.1× faster** |
 
 | When things go wrong (60 MB) | Download Craft | MDM 0.6.1 | |
 |---|---|---|---|
 | Busy server, first 6 requests refused (503) | **7.37 s** | did not finish | **only ours finishes** |
 | Two connections go silent | **1.57 s** | 2.38 s | **1.5× faster** |
+| Server gone for 12 s in the middle | **14.13 s** | 15.89 s | **12% faster** |
 | More than 2 connections refused (429) | **2.89 s** | 3.01 s | **4% faster** |
 | Connections reset every 8 MB | **0.76 s** | 0.90 s | **18% faster** |
 | Replies end early, every 5 MB | **0.90 s** | 0.91 s | level |
-| No resume, cut once in the middle | **8.19 s** | 8.08 s | MDM ahead |
+| No resume, cut once in the middle | **8.06 s** | 8.24 s | **2% faster** |
 
 All runs (seconds, – = not finished in 40 s):
 
 | Test | Download Craft | MDM |
 |---|---|---|
-| 1 GB file | 3.203, 3.059, 3.178, 3.076, 3.107 | 3.262, 3.173, 3.046, 3.104, 3.283 |
+| 1 GB file (average of 27 runs) | 3.169, 3.119, 2.989, 3.321, 2.996, 2.947, 3.064, 3.077, 3.084, 3.378, 2.899, 3.228, 3.089, 3.043, 3.358, 3.783, 3.885, 3.366, 4.079, 4.362, 3.842, 3.858, 3.946, 3.936, 4.153, 4.235, 4.472 | 2.821, 2.879, 2.968, 2.973, 2.976, 3.138, 2.976, 2.9, 3.095, 2.934, 2.911, 3.15, 2.914, 2.972, 3.082, 3.927, 3.888, 3.981, 4.014, 4.032, 4.765, 4.111, 3.831, 3.7, 4.462, 4.104, 3.968 |
 | 300 MB, each connection capped at 4 MB/s | 9.439, 9.413, 9.419, 9.427, 9.422 | 9.493, 9.488, 9.495, 9.471, 9.494 |
-| 1 MB file | 0.015, 0.014, 0.017, 0.016, 0.017 | 0.037, 0.033, 0.038, 0.026, 0.028 |
+| 300 MB, connections cut every 20 MB | 0.264, 0.276, 0.266, 0.276, 0.27, 0.257, 0.264 | 0.893, 0.972, 0.902, 0.966, 0.899, 0.995, 0.917 |
+| 1 MB file | 0.015, 0.016, 0.015, 0.015, 0.016, 0.016, 0.034 | 0.035, 0.023, 0.032, 0.033, 0.038, 0.033, 0.024 |
 | Busy server, first 6 requests refused (503) | 7.36, 7.37 | –, – |
 | Two connections go silent | 1.57, 1.69, 1.54 | 2.37, 2.39, 2.38 |
+| Server gone for 12 s in the middle | 14.49, 14.11, 14.13 | 15.95, 15.89, 15.88 |
 | More than 2 connections refused (429) | 2.89, 2.92, 2.83 | 3.04, 2.97, 3.01 |
 | Connections reset every 8 MB | 0.78, 0.75, 0.76 | 0.88, 0.91, 0.9 |
 | Replies end early, every 5 MB | 0.89, 0.9, 0.9 | 0.91, 0.94, 0.89 |
-| No resume, cut once in the middle | 8.19, 8.17, 8.21 | 8.08, 8.06, 8.08 |
+| No resume, cut once in the middle | 8.94, 8.05, 8.06 | 8.25, 8.24, 8.2 |
 
-The 1 GB file and the last two failure cases are close: they are limited by this
-PC's disk and by the server, not by the programs, and single runs go either way.
+The 1 GB file is limited by this PC's disk. Medians went either way from race to race,
+so all 27 runs are counted and their average is shown: MDM is about 1% ahead there
+(it won 18 of the 27 pairs). The last two failure cases are close as well.
 
 What changed for it: silent connections are replaced after 1.2 s when nothing else is
 left to do (`TAIL_STALL`), waits after a failure end at 4 s (`LONGEST_WAIT`), an outage is

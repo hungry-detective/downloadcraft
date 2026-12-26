@@ -36,18 +36,18 @@
  "norange": {
   "label": "no resume support, cut once in the middle",
   "dc": [
-   8.19,
-   8.17,
-   8.21
+   8.94,
+   8.05,
+   8.06
   ],
   "mdm": [
-   8.08,
-   8.06,
-   8.08
+   8.25,
+   8.24,
+   8.2
   ],
-  "dc_median": 8.19,
+  "dc_median": 8.06,
   "dc_ok": "3/3",
-  "mdm_median": 8.08,
+  "mdm_median": 8.24,
   "mdm_ok": "3/3"
  },
  "refuse": {
@@ -98,5 +98,22 @@
   "dc_ok": "2/2",
   "mdm_median": null,
   "mdm_ok": "0/2"
+ },
+ "down": {
+  "label": "the server is gone for 12 s in the middle",
+  "dc": [
+   14.49,
+   14.11,
+   14.13
+  ],
+  "mdm": [
+   15.95,
+   15.89,
+   15.88
+  ],
+  "dc_median": 14.13,
+  "dc_ok": "3/3",
+  "mdm_median": 15.89,
+  "mdm_ok": "3/3"
  }
 }

@@ -43,6 +43,9 @@ reimplement the idea, never copy its code):
   for SignPath's production certificate. Then each release tag needs its
   six approvals in SignPath within an hour.
 
+- **1 GB from a very fast server:** level with MDM 0.6.1, which is about 1% ahead
+  (`tools/bench/BENCHMARK-MDM.md`). Both wait for the disk.
+
 ## Later
 
 - **Android app** (the engine on a phone, with its own browser).
