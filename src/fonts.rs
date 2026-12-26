@@ -98,7 +98,7 @@ pub(crate) const SYSTEM_FONTS: &[(&str, &str, u32)] = &[
 pub(crate) const SYSTEM_FONTS: &[(&str, &str, u32)] = &[
     ("arabic", "NotoNaskhArabic-Regular.ttf", 0), ("devanagari", "NotoSansDevanagari-VF.ttf", 0),
     ("bengali", "NotoSansBengali-VF.ttf", 0), ("thai", "NotoSansThai-Regular.ttf", 0),
-    ("cjk", "NotoSansCJK-Regular.ttc", 0),
+    ("cjk", "NotoSansCJK-Regular.ttc", 0), ("symbols", "NotoSansSymbols-Regular-Subsetted.ttf", 0),
 ];
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 pub(crate) const SYSTEM_FONTS: &[(&str, &str, u32)] = &[
@@ -211,6 +211,8 @@ fn wanted_key(c: char) -> Option<&'static str> {
             0x0900..=0x097F => "devanagari",
             0x0980..=0x09FF => "bengali",
             0x0E00..=0x0E7F => "thai",
+            // Arrows: Roboto has none (an empty box in "Type → folder").
+            0x2190..=0x21FF if cfg!(target_os = "android") => "symbols",
             0x1100..=0x11FF | 0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF => "cjk",
             _ => return None,
         })

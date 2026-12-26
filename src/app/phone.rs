@@ -2239,6 +2239,7 @@ impl CraftApp {
             let (r, _) = ui.allocate_exact_size(vec2(w, note.size().y + 10.0), Sense::hover());
             put(ui.painter(), pos2(r.left() + PAD, r.top() + 4.0), note, pl().dim);
             ui.add_space(20.0);
+            crate::settings::keep_typing_in_view(ui);
         });
         if times_changed {
             let ok = |s: &str| s.trim().is_empty() || crate::model::parse_hhmm(s.trim()).is_some();

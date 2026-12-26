@@ -555,6 +555,8 @@ struct Keyboard {
     cursor: usize,
     /// What egui's box said last frame (text, cursor), when it told.
     field: Option<(String, usize)>,
+    /// The box that has the keyboard, and what it asked for.
+    held: Option<(egui::Id, egui::output::IMEOutput)>,
 }
 
 /// UTF-16 index (Java's) to a char index in `s`.
@@ -670,8 +672,27 @@ impl Keyboard {
         ctx.request_repaint();
     }
 
+    /// A box asks for the keyboard only while it can be seen. The keyboard
+    /// itself takes half of the screen, so a box low on the page was out of
+    /// sight once it was up: it was closed, the box could be seen again, it
+    /// was opened, and so on without an end (issue #66). It stays now for as
+    /// long as the box has the focus.
+    fn hold(&mut self, ctx: &egui::Context) {
+        let focus = ctx.memory(|m| m.focused());
+        let asked = ctx.output(|o| o.ime);
+        self.held = match (focus, asked, self.held) {
+            (Some(id), Some(ime), _) => Some((id, ime)),
+            (Some(id), None, Some((had, ime))) if had == id => {
+                ctx.output_mut(|o| o.ime = Some(ime));
+                Some((id, ime))
+            }
+            _ => None,
+        };
+    }
+
     /// After drawing: what the focused box says now (its text and cursor).
     fn after_frame(&mut self, ctx: &egui::Context) {
+        self.hold(ctx);
         let events = ctx.output(|o| o.events.clone());
         for e in events {
             let (info, sel) = match &e {

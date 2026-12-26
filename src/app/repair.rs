@@ -42,6 +42,8 @@ pub(crate) fn fixes_for(reason: &str, has_page: bool) -> Vec<Fix> {
         vec![Folder, Again]
     } else if has(&["checksum", "sha-256", "mismatch", "archive is damaged"]) {
         vec![Fresh, NewLink]
+    } else if has(&["only small pictures"]) {
+        vec![NewLink]
     } else if login_dlg::needs_login(reason) {
         vec![Login, Cookies]
     } else if has(&["not a bot", "sign in", "web page instead", "members-only", "private video", "login"]) {

@@ -1810,6 +1810,8 @@ impl SettingsApp {
     /// Save at the bottom. Android's Back goes from a page to the list, then
     /// closes Settings.
     fn phone_frame(&mut self, ctx: &egui::Context) {
+        // "Type → folder": the phone's own letters have no arrow.
+        crate::fonts::ensure_text(ctx, "\u{2192}");
         use std::sync::atomic::Ordering::Relaxed;
         let t = tok();
         ctx.style_mut(|s| {
@@ -1938,6 +1940,7 @@ impl SettingsApp {
                                 _ => self.pane_rules(ui),
                             }
                             ui.add_space(24.0);
+                            keep_typing_in_view(ui);
                         });
                 }
             });
@@ -4614,6 +4617,24 @@ fn field(ui: &mut Ui, buf: &mut String, width: Option<f32>, hint: &str) -> Respo
         );
     }
     out.inner
+}
+
+/// At the end of a page that scrolls: when the page gets shorter (the phone's
+/// keyboard came up), the box being typed in is scrolled back into sight.
+pub(crate) fn keep_typing_in_view(ui: &Ui) {
+    let (key, now, tall) = (ui.id().with("typing_in_view"), ui.input(|i| i.time), ui.clip_rect().height());
+    let (was, mut until) = ui.data(|d| d.get_temp::<(f32, f64)>(key)).unwrap_or((tall, 0.0));
+    if tall < was - 1.0 {
+        until = now + 0.6;
+    }
+    ui.data_mut(|d| d.insert_temp(key, (tall, until)));
+    if now >= until {
+        return;
+    }
+    if let Some(r) = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id)) {
+        ui.scroll_to_rect(r.rect.expand2(Vec2::new(0.0, 28.0)), None);
+        ui.ctx().request_repaint();
+    }
 }
 
 /// `.checkbox`: 14×14 box (12×12 compact), accent fill + tick when checked.
@@ -8904,6 +8925,45 @@ impl SettingsApp {
 #[cfg(test)]
 mod phone_tests {
     use super::*;
+
+    /// Issue #66: a tap on a box low on the page brings the keyboard, which
+    /// takes half of the screen. The box must still be in sight.
+    #[test]
+    fn the_box_typed_in_stays_above_the_keyboard() {
+        AS_PHONE.with(|c| c.set(true));
+        PHONE_LIST.store(false, std::sync::atomic::Ordering::Relaxed);
+        let ctx = egui::Context::default();
+        crate::fonts::install_in(&ctx, false);
+        let rules = *PHONE_PANES.iter().find(|p| ![0, PANE_LAYOUT, 3, 6, PANE_REMOTE, PANE_YTDLP, PANE_ABOUT].contains(p)).unwrap();
+        let mut app = build_app(rules);
+        let mut time = 0.0;
+        let mut frame = |app: &mut SettingsApp, tall: f32, events: Vec<egui::Event>| {
+            time += 0.016;
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(321.0, tall));
+            ctx.run(egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ctx| app.phone_frame(ctx))
+        };
+        let mut full = frame(&mut app, 640.0, vec![]);
+        for _ in 0..3 {
+            full = frame(&mut app, 640.0, vec![]);
+        }
+        let apps = full.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Apps" => Some(s.shape.visual_bounding_rect().center()),
+            _ => None,
+        });
+        let at = apps.expect("the Apps rule is on the page");
+        assert!(at.y > 330.0 && at.y < 640.0, "low on the page: {at}");
+        for pressed in [true, false] {
+            let press = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            full = frame(&mut app, 640.0, vec![egui::Event::PointerMoved(at), press]);
+        }
+        assert!(full.platform_output.ime.is_some(), "the box has the focus");
+        for _ in 0..60 {
+            full = frame(&mut app, 330.0, vec![]);
+        }
+        AS_PHONE.with(|c| c.set(false));
+        let ime = full.platform_output.ime.expect("still in sight, so it still asks for the keyboard");
+        assert!(ime.rect.bottom() < 330.0, "{:?}", ime.rect);
+    }
 
     /// Every page the phone shows, every card open, on a small phone (360 dp
     /// at the app's 1.12 zoom): nothing stands past the right edge. One wide

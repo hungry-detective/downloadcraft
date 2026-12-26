@@ -216,17 +216,44 @@ pub(crate) fn parse_hex_iv(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+/// What a list of small pictures is refused with (the phone's and the
+/// extension's lists leave them out; a pasted link can still be one).
+pub(crate) const ONLY_PICTURES: &str = "this list holds only small pictures (the player's time line), not the video. Play the video for a few seconds, then download it again";
+
+fn is_picture(data: &[u8]) -> bool {
+    data.starts_with(b"\x89PNG")
+        || data.starts_with(&[0xFF, 0xD8, 0xFF])
+        || data.starts_with(b"GIF8")
+        || data.starts_with(b"BM")
+        || (data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP"))
+        || data.get(4..11) == Some(b"ftypavi")
+}
+
+/// Pieces that are pictures and nothing else, until the first real one.
+#[derive(Default)]
+struct Pictures {
+    seen: std::sync::atomic::AtomicUsize,
+    real: std::sync::atomic::AtomicBool,
+}
+
+impl Pictures {
+    /// Told of each finished piece; whether the list is one of pictures.
+    fn only(&self, piece: &[u8], pieces: usize) -> bool {
+        if !is_picture(piece) {
+            self.real.store(true, Ordering::SeqCst);
+            return false;
+        }
+        let n = self.seen.fetch_add(1, Ordering::SeqCst) + 1;
+        n >= pieces.min(4) && !self.real.load(Ordering::SeqCst)
+    }
+}
+
 /// Some sites put a tiny picture (PNG, JPEG, GIF, BMP, WebP) in front of every
 /// piece, so an image host carries it. The joined file then opened as a 1x1
 /// picture. Only a piece that starts as a picture and holds a real one
 /// (MPEG-TS packets or an MP4 fragment) further in is cut.
 pub(crate) fn without_fake_picture(mut data: Vec<u8>) -> Vec<u8> {
-    let picture = data.starts_with(b"\x89PNG")
-        || data.starts_with(&[0xFF, 0xD8, 0xFF])
-        || data.starts_with(b"GIF8")
-        || data.starts_with(b"BM")
-        || (data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP"));
-    if !picture {
+    if !is_picture(&data) {
         return data;
     }
     let ts = |at: usize| {
@@ -641,6 +668,7 @@ pub(crate) async fn download_hls(
     let abort = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let max_retries = opts.max_retries.max(1);
     let missing = Missing::of(segs.len());
+    let pictures = Arc::new(Pictures::default());
     let mut handles = Vec::new();
     for (idx, seg_url) in segs.iter().enumerate() {
         if done.contains(&idx) {
@@ -657,6 +685,7 @@ pub(crate) async fn download_hls(
         let seg_key = schedule.get(idx).cloned().flatten();
         let key_map = key_map.clone();
         let missing = missing.clone();
+        let (pictures, count) = (pictures.clone(), segs.len());
         let log = opts.log_key.clone();
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await.map_err(|e| anyhow!("semaphore: {e}"))?;
@@ -811,6 +840,10 @@ pub(crate) async fn download_hls(
                     _ => data,
                 };
                 let plain = without_fake_picture(plain);
+                if pictures.only(&plain, count) {
+                    abort.store(true, Ordering::SeqCst);
+                    return Err(anyhow!(ONLY_PICTURES));
+                }
                 // Temp file + rename: a segment file exists only when whole,
                 // so resume can trust any it finds (an abort mid-write used to
                 // leave a short file behind).
@@ -1387,6 +1420,21 @@ mod tests {
         m.tell(&shared, "");
         assert_eq!(shared.expected_duration.load(Ordering::SeqCst), 980);
         assert!(mutex_guard(&shared.note).clone().unwrap().starts_with("4 of 200 pieces"));
+    }
+
+    #[test]
+    fn a_list_of_pictures_is_known() {
+        let jpg = [&[0xFF, 0xD8, 0xFF, 0xE0][..], &[9; 60]].concat();
+        let p = Pictures::default();
+        assert_eq!((0..5).map(|_| p.only(&jpg, 1875)).collect::<Vec<_>>(), [false, false, false, true, true]);
+        // A real piece among them: a film with a picture or two in its list.
+        let p = Pictures::default();
+        assert!(!p.only(&[0x47; 200], 1875));
+        assert!(!(0..9).any(|_| p.only(&jpg, 1875)));
+        // A list of two pictures.
+        let p = Pictures::default();
+        assert_eq!([p.only(&jpg, 2), p.only(&jpg, 2)], [false, true]);
+        assert!(is_picture(b"\0\0\0\x20ftypavif\0\0") && !is_picture(b"\0\0\0\x20ftypisom\0\0") && !is_picture(b"ID3"));
     }
 
     /// Sixty pieces, one of them gone, playlist and key sent as gzip: the

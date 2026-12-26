@@ -3190,8 +3190,22 @@ public class BrowserActivity extends Activity {
         return c;
     }
 
+    /** "https://player.example/" of a page's address; "" for none. */
+    private static String siteOf(String page) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("^https?://[^/?#]+").matcher(page == null ? "" : page);
+        return m.find() ? m.group() + "/" : "";
+    }
+
     private String fetchText(String url, String referer) throws java.io.IOException {
         java.net.HttpURLConnection c = open(url, referer);
+        int code = c.getResponseCode();
+        String site = siteOf(referer);
+        if ((code == 400 || code == 401 || code == 403) && !site.isEmpty() && !site.equals(referer)) {
+            // Some stream servers take only what a browser sends another
+            // site: the player's site, without the page's own address.
+            c.disconnect();
+            c = open(url, site);
+        }
         // Read to its end and not disconnected: the quality's own list comes
         // from the same server, over the same connection.
         try (java.io.InputStream in = c.getInputStream()) {
@@ -3232,6 +3246,40 @@ public class BrowserActivity extends Activity {
         return t >= 3600 ? String.format(Locale.ROOT, "%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60) : String.format(Locale.ROOT, "%d:%02d", t / 60, t % 60);
     }
 
+    /**
+     * A list of pieces without qualities: is it the video? One piece from
+     * its middle is looked at (the first ones may be an advert's).
+     */
+    private void lookInside(Found f, String text) {
+        if (text.contains("#EXT-X-IMAGES-ONLY") || text.contains("#EXT-X-I-FRAMES-ONLY")) {
+            f.unread = true;
+            return;
+        }
+        List<String> pieces = new ArrayList<>();
+        for (String line : text.split("\n")) {
+            line = line.trim();
+            if (!line.isEmpty() && !line.startsWith("#")) pieces.add(line);
+        }
+        if (pieces.isEmpty() || text.contains("#EXT-X-BYTERANGE")) return;
+        java.net.HttpURLConnection c = null;
+        try {
+            c = open(resolve(f.url, pieces.get(pieces.size() / 2)), f.referer);
+            c.setReadTimeout(6000);
+            byte[] b = new byte[64 << 10];
+            int n = 0, k;
+            try (java.io.InputStream in = c.getInputStream()) {
+                while (n < b.length && (k = in.read(b, n, b.length - n)) > 0) n += k;
+            }
+            boolean locked = text.matches("(?s).*#EXT-X-KEY:METHOD=(?!NONE).*");
+            if (!locked && VideoList.pieceKind(b, n) != VideoList.VIDEO) f.unread = true;
+            long whole = n < b.length ? n : c.getContentLengthLong();
+            f.thin = VideoList.thin(whole, f.seconds / pieces.size());
+        } catch (Exception ignored) {
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
     /** Reads one video: a playlist's qualities, length and size, a file's size. */
     private void readFound(Found f) {
         try {
@@ -3258,10 +3306,10 @@ public class BrowserActivity extends Activity {
                             break;
                         }
                     }
-                    // Its qualities and sound lists are no videos of their own,
+                    // Its qualities, sound and picture lists are no videos of their own,
                     // also when the player asks for them only later.
                     for (String u : urls) markVariant(u);
-                    java.util.regex.Matcher sound = java.util.regex.Pattern.compile("#EXT-X-MEDIA:[^\n]*\\bURI=\"([^\"]+)\"").matcher(text);
+                    java.util.regex.Matcher sound = java.util.regex.Pattern.compile("#EXT-X-(?:MEDIA|IMAGE-STREAM-INF|I-FRAME-STREAM-INF):[^\n]*\\bURI=\"([^\"]+)\"").matcher(text);
                     while (sound.find()) markVariant(resolve(f.url, sound.group(1)));
                     // Best first; one per height.
                     List<Integer> order = new ArrayList<>();
@@ -3287,6 +3335,7 @@ public class BrowserActivity extends Activity {
                     }
                 } else {
                     f.seconds = sumExtinf(text);
+                    if (f.seconds >= 60) lookInside(f, text);
                 }
             } else if (f.kind.startsWith("Stream (DASH)")) {
                 String text = fetchText(f.url, f.referer);

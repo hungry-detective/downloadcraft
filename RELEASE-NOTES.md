@@ -1,4 +1,55 @@
-# Download Craft 0.14.1
+# Download Craft 0.14.2
+
+A small release with fixes for Android. On a computer there is one change: a
+clear message for a link that holds no video.
+
+## Fixes
+
+- **Android: the browser could download the wrong thing on film pages.** Some
+  players also load a list of small pictures for their time line, as long as
+  the film itself, and Download Craft took that list for the film (2 hours 36
+  minutes in only 25 MB). It now looks inside the list and picks the video.
+- **Android: Settings flickered** when you tapped a box low on the page, such as
+  the last rules in Categories & Rules (#66). The keyboard opened and closed
+  without end. It now stays open, and the box moves above it.
+- **Android: arrows in Settings** were shown as empty squares.
+- **All systems:** a link that holds only such small pictures now stops with a
+  message that says so, in place of a file that does not play.
+
+## Install
+
+**Windows 10/11.** Run `DownloadCraft-0.14.2-windows-x64-setup.exe` (installs
+for your user, no administrator rights), or extract
+`DownloadCraft-0.14.2-windows-x64-portable.zip` and run `download_craft.exe`.
+Windows on ARM: `DownloadCraft-0.14.2-windows-arm64-setup.exe`; 32-bit
+Windows: `DownloadCraft-0.14.2-windows-x86-setup.exe`. Windows 7/8.1
+(64-bit): extract `DownloadCraft-0.14.2-windows-x64-win7.zip`. Already
+installed: About → Check again.
+
+**macOS 12+.** Unzip `DownloadCraft-0.14.2-macos-Universal.zip` and move
+`Download Craft.app` into Applications. This build is not notarized: right-click
+→ Open the first time.
+
+**Linux (glibc 2.28+).** x86-64: `downloadcraft_0.14.2_amd64.deb` (Ubuntu,
+Debian, Mint), `downloadcraft-0.14.2-1.x86_64.rpm` (Fedora, openSUSE),
+`downloadcraft-0.14.2-1-x86_64.pkg.tar.zst` (Arch) or
+`DownloadCraft-0.14.2-x86_64.AppImage`. ARM64:
+`downloadcraft_0.14.2_arm64.deb`, `downloadcraft-arm64-0.14.2-1.aarch64.rpm`
+or `DownloadCraft-arm64-0.14.2.AppImage`.
+
+**Android 8+ (preview).** Open `DownloadCraft-0.14.2-android.apk` on your
+phone and allow installing it.
+
+**Browser extensions.** Firefox: install
+[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
+or load `DownloadCraft-Firefox-0.11.59.xpi` from
+`about:debugging#/runtime/this-firefox`. Edge: install
+[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
+Chrome and Brave: extract `DownloadCraft-Chrome-0.11.59.zip` and load the
+extracted folder in `chrome://extensions`. With the app running, the
+extension updates itself.
+
+# Earlier: Download Craft 0.14.1
 
 A small release: one crash fixed on Windows, and a much quicker video finder on
 Android.
@@ -13,39 +64,6 @@ Android.
 - **Android: "Download a video" was slow on streams**, and could show only the
   length. It now reads the stream while the video plays, so the list opens
   much sooner, with every quality and its size.
-
-## Install
-
-**Windows 10/11.** Run `DownloadCraft-0.14.1-windows-x64-setup.exe` (installs
-for your user, no administrator rights), or extract
-`DownloadCraft-0.14.1-windows-x64-portable.zip` and run `download_craft.exe`.
-Windows on ARM: `DownloadCraft-0.14.1-windows-arm64-setup.exe`; 32-bit
-Windows: `DownloadCraft-0.14.1-windows-x86-setup.exe`. Windows 7/8.1
-(64-bit): extract `DownloadCraft-0.14.1-windows-x64-win7.zip`. Already
-installed: About → Check again.
-
-**macOS 12+.** Unzip `DownloadCraft-0.14.1-macos-Universal.zip` and move
-`Download Craft.app` into Applications. This build is not notarized: right-click
-→ Open the first time.
-
-**Linux (glibc 2.28+).** x86-64: `downloadcraft_0.14.1_amd64.deb` (Ubuntu,
-Debian, Mint), `downloadcraft-0.14.1-1.x86_64.rpm` (Fedora, openSUSE),
-`downloadcraft-0.14.1-1-x86_64.pkg.tar.zst` (Arch) or
-`DownloadCraft-0.14.1-x86_64.AppImage`. ARM64:
-`downloadcraft_0.14.1_arm64.deb`, `downloadcraft-arm64-0.14.1-1.aarch64.rpm`
-or `DownloadCraft-arm64-0.14.1.AppImage`.
-
-**Android 8+ (preview).** Open `DownloadCraft-0.14.1-android.apk` on your
-phone and allow installing it.
-
-**Browser extensions.** Firefox: install
-[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
-or load `DownloadCraft-Firefox-0.11.59.xpi` from
-`about:debugging#/runtime/this-firefox`. Edge: install
-[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
-Chrome and Brave: extract `DownloadCraft-Chrome-0.11.59.zip` and load the
-extracted folder in `chrome://extensions`. With the app running, the
-extension updates itself.
 
 # Earlier: Download Craft 0.14.0
 
