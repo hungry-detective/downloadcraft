@@ -369,6 +369,8 @@ impl CraftApp {
                         d.status = Status::Paused;
                     } else if task_can_complete(&task.shared, complete || file_done) {
                         d.status = Status::Completed;
+                        (d.retry_at, d.retry_n) = (0, 0);
+                        self.fix_tried.remove(&id);
                         d.cookie.clear();
                         d.extra_headers.clear();
                         // The file on disk is the truth. A retried or merged
@@ -442,10 +444,17 @@ impl CraftApp {
                             ));
                             repaired = true;
                         }
+                        let mut again = false;
                         if !repaired {
                             d.status = Status::Failed(reason.clone());
-                            msg = Some(format!("Failed #{id}: {reason}"));
-                            if login_dlg::needs_login(&reason) {
+                            again = repair::arm(d, &reason, repair::gained(id, task.began_bytes, dl));
+                            msg = Some(match repair::again_in(d) {
+                                Some(t) => format!("Failed #{id}: {reason}. {t}."),
+                                None => format!("Failed #{id}: {reason}"),
+                            });
+                            if again {
+                                // The next try comes by itself: no windows, no notices.
+                            } else if login_dlg::needs_login(&reason) {
                                 ask_login = Some(id);
                             } else if let Some(why) = dead_link_reason(&reason) {
                                 // A YouTube row reads a fresh link itself.
@@ -461,9 +470,11 @@ impl CraftApp {
                             d.total_bytes = None;
                         }
                         if !repaired && !d.prefetch {
-                            crate::model::record_stat_failed(&d.url);
-                            crate::platform::play_event("failed");
-                            notify_failed(id, &d.filename, &reason, &d.page());
+                            if !again {
+                                crate::model::record_stat_failed(&d.url);
+                                crate::platform::play_event("failed");
+                                notify_failed(id, &d.filename, &reason, &d.page());
+                            }
                         } else {
                             repaired_here = true;
                         }
@@ -508,6 +519,8 @@ impl CraftApp {
         }
         // A dead link opens "Refresh download address" (IDM does the same),
         // one at a time.
+        // A new link on its page is looked for quietly first.
+        dead_links.retain(|(id, _)| !self.heal_link(*id));
         if self.refresh_dlg.is_none() {
             if let Some((id, why)) = dead_links.into_iter().next() {
                 self.open_refresh(id, Some(why));

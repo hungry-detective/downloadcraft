@@ -278,6 +278,33 @@ pub(crate) fn status_dot_at(p: &egui::Painter, rect: egui::Rect, text: &str, col
     p.stext(egui::pos2(x0 + 11.0, rect.center().y), egui::Align2::LEFT_CENTER, shown, font, color);
 }
 
+/// The Status cell of a failed download: the word and a small "Fix it"
+/// button; its place is returned (none when the column is too narrow).
+pub(crate) fn failed_cell(p: &egui::Painter, rect: egui::Rect, text: &str, color: egui::Color32, man: &ManState) -> Option<egui::Rect> {
+    let font = egui::FontId::proportional(10.5);
+    let label = crate::i18n::t("Fix it");
+    let w = crate::shaped::width(p, label, &font) + 14.0;
+    if rect.width() < w + 8.0 {
+        status_dot_at(p, rect, text, color);
+        return None;
+    }
+    let word = egui::FontId::proportional(11.0);
+    let tw = 11.0 + crate::shaped::width(p, text, &word);
+    // The word goes when only the button fits.
+    let both = rect.width() >= tw + 8.0 + w + 8.0;
+    let all = if both { tw + 8.0 + w } else { w };
+    let x0 = rect.center().x - all / 2.0;
+    if both {
+        p.circle_filled(egui::pos2(x0 + 3.0, rect.center().y), 3.0, color);
+        p.stext(egui::pos2(x0 + 11.0, rect.center().y), egui::Align2::LEFT_CENTER, text, word, color);
+    }
+    let r = egui::Rect::from_min_size(egui::pos2(x0 + all - w, rect.center().y - 9.0), egui::vec2(w, 18.0));
+    let hot = man.hover(&r);
+    p.rect(r, 9.0, mix(pl().bg, pl().primary, if hot { 0.34 } else { 0.16 }), egui::Stroke::new(1.0_f32, mix(pl().bg, pl().primary, 0.6)), egui::StrokeKind::Inside);
+    p.stext(r.center(), egui::Align2::CENTER_CENTER, label, font, if hot { pl().txt } else { mix(pl().txt, pl().primary, 0.55) });
+    Some(r)
+}
+
 /// Manual checkbox (paint only; input via manual routing).
 pub(crate) fn paint_check(p: &egui::Painter, rect: egui::Rect, checked: bool, hov: bool) {
     p.rect_filled(

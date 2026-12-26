@@ -156,6 +156,14 @@ impl CraftApp {
             match act {
                 "pause" => self.pause_by_hand(id),
                 "resume" => self.resume(id),
+                "fix" => self.fix_row(id),
+                // Three downloads of one site in one folder: offer a rule.
+                "place" => {
+                    let site = c.get("site").and_then(|x| x.as_str()).unwrap_or("");
+                    if let Some(o) = crate::places::offers().into_iter().find(|o| o.site == site) {
+                        notify_place(&o);
+                    }
+                }
                 // A Download window's background download: Start / Cancel.
                 "adopt" => {
                     let text = |k: &str| c.get(k).and_then(|x| x.as_str()).map(str::to_string);
@@ -660,6 +668,7 @@ impl CraftApp {
                     if let Some(s) = g("save_dir").and_then(|x| x.as_str()) {
                         if !s.is_empty() {
                             self.add_dir = s.to_string();
+                            self.dir_at_open = s.to_string();
                         }
                     }
                     if let Some(arr) = g("folder_rules").and_then(|x| x.as_array()) {

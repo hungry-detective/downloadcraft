@@ -2839,6 +2839,115 @@ public class BrowserActivity extends Activity {
 
     private static final String[] MEDIA_EXT = {".m3u8", ".mpd", ".mp4", ".webm", ".m4v", ".mov", ".mkv", ".mp3", ".m4a", ".flv"};
 
+    private final java.util.Set<String> subtitles = Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
+    /** A download's headers with the page's subtitle files among them (the app keeps those). */
+    private String withSubtitles(String headers) {
+        try {
+            org.json.JSONArray list = new org.json.JSONArray();
+            int room = 3800;
+            synchronized (subtitles) {
+                for (String s : subtitles) {
+                    room -= s.length() + 8;
+                    if (room > 0) list.put(new org.json.JSONArray().put(s).put(""));
+                }
+            }
+            if (list.length() == 0) return headers;
+            org.json.JSONObject o = headers.isEmpty() ? new org.json.JSONObject() : new org.json.JSONObject(headers);
+            return o.put("x-dc-subtitles", list.toString()).toString();
+        } catch (org.json.JSONException e) {
+            return headers;
+        }
+    }
+
+    // ---- only a part of the video ----
+
+    /** "@part=from-to" for the next download; "" for all of it. */
+    private String part = "";
+
+    private String takePart() {
+        String p = part;
+        part = "";
+        return p;
+    }
+
+    /** "1:30" or "1:02:30" in seconds; -1 when it is not a time. */
+    static double seconds(String s) {
+        double v = 0;
+        if (s.trim().isEmpty()) return -1;
+        for (String p : s.trim().split(":")) {
+            try {
+                v = v * 60 + Double.parseDouble(p.trim());
+            } catch (NumberFormatException e) {
+                return -1;
+            }
+        }
+        return v;
+    }
+
+    /** The row "Only a part of the video", which asks from where to where. */
+    private void partRow(LinearLayout list) {
+        part = "";
+        TextView row = chip("Only a part of the video", false, null);
+        row.setOnClickListener(v -> {
+            LinearLayout box = new LinearLayout(this);
+            box.setPadding(dp(20), dp(8), dp(20), 0);
+            android.widget.EditText a = new android.widget.EditText(this), b = new android.widget.EditText(this);
+            a.setHint("From, 1:30");
+            b.setHint("To, 5:40");
+            for (android.widget.EditText e : new android.widget.EditText[]{a, b}) {
+                e.setInputType(android.text.InputType.TYPE_CLASS_DATETIME | android.text.InputType.TYPE_DATETIME_VARIATION_TIME);
+                box.addView(e, new LinearLayout.LayoutParams(0, -2, 1));
+            }
+            new android.app.AlertDialog.Builder(this).setTitle("Only a part of the video").setView(box)
+                    .setPositiveButton("OK", (d, w) -> {
+                        double from = a.getText().toString().trim().isEmpty() ? 0 : seconds(a.getText().toString()), to = seconds(b.getText().toString());
+                        if (from < 0 || to <= from + 0.5) {
+                            Toast.makeText(this, "Write times like 1:30, the end after the start.", Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        part = String.format(Locale.ROOT, "@part=%.1f-%.1f", from, to);
+                        row.setText("Part " + a.getText() + " – " + b.getText());
+                    })
+                    .setNegativeButton("The whole video", (d, w) -> {
+                        part = "";
+                        row.setText("Only a part of the video");
+                    }).show();
+        });
+        list.addView(row);
+    }
+
+    /** The post of the video on the screen, in a feed; "" elsewhere. */
+    private String postUrl = "";
+
+    private void findPost(Runnable then) {
+        postUrl = "";
+        String host = hostOf(pageUrl);
+        boolean feed = host.endsWith("facebook.com") || host.endsWith("instagram.com");
+        if (!feed || pageUrl.matches(".*(/reel/|/videos/|[?&]v=|/p/|/share/).*")) {
+            then.run();
+            return;
+        }
+        String js;
+        try (java.io.InputStream in = getAssets().open("feed_post.js")) {
+            java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) b.write(buf, 0, n);
+            js = b.toString("UTF-8");
+        } catch (java.io.IOException e) {
+            then.run();
+            return;
+        }
+        web.evaluateJavascript(js, r -> {
+            try {
+                if (r != null && r.startsWith("\"http")) postUrl = new org.json.JSONArray("[" + r + "]").getString(0);
+            } catch (org.json.JSONException ignored) {
+            }
+            then.run();
+        });
+    }
+
     private void noteMedia(String url, Map<String, String> headers) {
         String l = url.toLowerCase(Locale.ROOT);
         int q = l.indexOf('?');
@@ -2849,6 +2958,11 @@ public class BrowserActivity extends Activity {
                 kind = e.substring(1).toUpperCase(Locale.ROOT);
                 break;
             }
+        }
+        if (path.endsWith(".vtt") || path.endsWith(".srt") || path.endsWith(".ttml")) {
+            // Subtitles the player loaded; not the pictures of its time line.
+            if (subtitles.size() < 20 && !path.matches(".*(thumb|sprite|preview|storyboard|seek).*") && !path.matches(".*[-_/]\\d{2,}\\.vtt$") && !isPiece(path)) subtitles.add(url);
+            return;
         }
         if (kind == null) return;
         if (isPiece(path)) return;
@@ -2931,6 +3045,7 @@ public class BrowserActivity extends Activity {
     /** Another page, or another video on the same one: what was found belongs to the old one. */
     private void forgetVideos() {
         media.clear();
+        subtitles.clear();
         referers.clear();
         variants.clear();
         played.clear();
@@ -3224,15 +3339,20 @@ public class BrowserActivity extends Activity {
 
     private void videoMenu() {
         agent = web.getSettings().getUserAgentString();
-        readPageFacts(this::showVideoSheet);
+        readPageFacts(() -> findPost(this::showVideoSheet));
     }
 
     private void showVideoSheet() {
         LinearLayout list = new LinearLayout(this);
         android.app.Dialog dialog = sheet(list, "Download a video");
         boolean youtube = hostOf(pageUrl).endsWith("youtube.com") || hostOf(pageUrl).endsWith("youtu.be");
-        if (videoPage(pageUrl)) {
+        partRow(list);
+        if (!postUrl.isEmpty() || videoPage(pageUrl)) {
             pageVideo(list, dialog);
+            if (!postUrl.isEmpty()) {
+                showSheet(dialog, list);
+                return;
+            }
             // YouTube's own pieces are no use by themselves.
             if (youtube) {
                 showSheet(dialog, list);
@@ -3316,7 +3436,7 @@ public class BrowserActivity extends Activity {
     /** The video of the page that is open: its picture, title and qualities
      *  with their sizes, read by the app; a tap downloads and the page stays. */
     private void pageVideo(LinearLayout list, android.app.Dialog dialog) {
-        String page = pageUrl;
+        String page = postUrl.isEmpty() ? pageUrl : postUrl;
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         LinearLayout top = new LinearLayout(this);
@@ -3390,7 +3510,7 @@ public class BrowserActivity extends Activity {
                         if (base.length() > 120) base = base.substring(0, 120).trim();
                         String file = base.isEmpty() ? "" : base + "." + ext;
                         String cookie = hostOf(page).contains("youtu") ? "" : CookieManager.getInstance().getCookie(page);
-                        choosePlace(file.isEmpty() ? label : label + " · " + file, "dl\t" + page + "\t" + clean(file) + "\t" + page + "\t" + clean(cookie) + "\t\t" + page + "\t" + clean(thumb) + "\t" + (key + sound[0]).trim());
+                        choosePlace(file.isEmpty() ? label : label + " · " + file, "dl\t" + page + "\t" + clean(file) + "\t" + page + "\t" + clean(cookie) + "\t\t" + page + "\t" + clean(thumb) + "\t" + (key + sound[0]).trim() + takePart());
                     }));
                 }
                 if (q.length() % 2 == 1 && row != null) {
@@ -3672,7 +3792,7 @@ public class BrowserActivity extends Activity {
         String agent = web.getSettings().getUserAgentString();
         String line = "dl\t" + url + "\t" + clean(name) + "\t" + clean(referer) + "\t" + clean(cookie) + "\t" + clean(agent) + "\t" + clean(pageUrl)
                 + "\t" + clean(pageThumb.isEmpty() ? "" : resolve(pageUrl, pageThumb));
-        choosePlace(name, line + "\t", tokensFor(url));
+        choosePlace(name, line + "\t" + takePart(), withSubtitles(tokensFor(url)));
     }
 
     /** With a paired PC that answers now: this phone or the PC (else no question). {@code line}: the download, up to its quality. */

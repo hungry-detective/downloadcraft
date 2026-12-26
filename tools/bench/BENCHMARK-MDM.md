@@ -6,6 +6,54 @@ improving Download Craft, the same way the README's "Speed, measured"
 section reports IDM. MDM is GPL: learn from what it does, never copy its
 code.
 
+## Results (2026-12-26): against MDM 0.6.1
+
+Download Craft 0.14.0 against the official portable build of MDM 0.6.1 (its newest),
+same PC, same local test server, 8 connections each, both from their command line,
+run in turns so that a busy moment hits both. The middle run counts; files up to
+300 MB were checked byte for byte. OBS was running (about 10% CPU).
+
+| Speed | Download Craft | MDM 0.6.1 | |
+|---|---|---|---|
+| 1 GB file | **3.11 s** | 3.17 s | **2% faster** |
+| 300 MB, each connection capped at 4 MB/s | **9.42 s** | 9.49 s | level |
+| 1 MB file | **16 ms** | 33 ms | **2.1× faster** |
+
+| When things go wrong (60 MB) | Download Craft | MDM 0.6.1 | |
+|---|---|---|---|
+| Busy server, first 6 requests refused (503) | **7.37 s** | did not finish | **only ours finishes** |
+| Two connections go silent | **1.57 s** | 2.38 s | **1.5× faster** |
+| More than 2 connections refused (429) | **2.89 s** | 3.01 s | **4% faster** |
+| Connections reset every 8 MB | **0.76 s** | 0.90 s | **18% faster** |
+| Replies end early, every 5 MB | **0.90 s** | 0.91 s | level |
+| No resume, cut once in the middle | **8.19 s** | 8.08 s | MDM ahead |
+
+All runs (seconds, – = not finished in 40 s):
+
+| Test | Download Craft | MDM |
+|---|---|---|
+| 1 GB file | 3.203, 3.059, 3.178, 3.076, 3.107 | 3.262, 3.173, 3.046, 3.104, 3.283 |
+| 300 MB, each connection capped at 4 MB/s | 9.439, 9.413, 9.419, 9.427, 9.422 | 9.493, 9.488, 9.495, 9.471, 9.494 |
+| 1 MB file | 0.015, 0.014, 0.017, 0.016, 0.017 | 0.037, 0.033, 0.038, 0.026, 0.028 |
+| Busy server, first 6 requests refused (503) | 7.36, 7.37 | –, – |
+| Two connections go silent | 1.57, 1.69, 1.54 | 2.37, 2.39, 2.38 |
+| More than 2 connections refused (429) | 2.89, 2.92, 2.83 | 3.04, 2.97, 3.01 |
+| Connections reset every 8 MB | 0.78, 0.75, 0.76 | 0.88, 0.91, 0.9 |
+| Replies end early, every 5 MB | 0.89, 0.9, 0.9 | 0.91, 0.94, 0.89 |
+| No resume, cut once in the middle | 8.19, 8.17, 8.21 | 8.08, 8.06, 8.08 |
+
+The 1 GB file and the last two failure cases are close: they are limited by this
+PC's disk and by the server, not by the programs, and single runs go either way.
+
+What changed for it: silent connections are replaced after 1.2 s when nothing else is
+left to do (`TAIL_STALL`), waits after a failure end at 4 s (`LONGEST_WAIT`), an outage is
+not taken for a connection limit, no forced disk save near the end of a very fast
+download (`nearly_done`), and larger writes on very fast connections.
+
+Run them: `bench_all.py` (speed; `CASES=big,capped,small,drops`, `BASE=` for another port)
+and `recover.py` (failures; it starts its own server). `MDM_EXE` may be
+`misterdownloadmanager-cli.exe` of the portable build.
+
 ## Results (2026-12-22): Download Craft wins every test
 
 Download Craft 0.12.0 with the speed work of 2026-12-22 (uncommitted)

@@ -84,4 +84,5 @@ reimplement the idea, never copy its code):
 - The new recorder at 4K, and in a call with a real second person (tried: real
   YouTube at 720p60, and a Meet room with test voices). Firefox still records the old way (it drops frames
   and bits of sound).
-- "Refresh download address" has no page on the phone.
+- The phone's browser has no button on the video itself and no recorder yet, and
+  does not see streams loaded by a page's worker.

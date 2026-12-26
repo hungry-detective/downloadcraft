@@ -51,6 +51,10 @@ struct Behaviour {
     /// The first connection that asks for byte 0 sends this many bytes,
     /// then goes silent with the socket open (a dead connection). 0 = never.
     freeze_first_after: usize,
+    /// The server is gone (connections closed unanswered) for `gone_for`
+    /// once this many bytes were served. 0 = never.
+    gone_after: usize,
+    gone_for: Duration,
 }
 
 struct Server {
@@ -61,6 +65,7 @@ struct Server {
     peak: AtomicUsize,
     slow_taken: AtomicBool,
     frozen: AtomicBool,
+    gone_since: Mutex<Option<Instant>>,
     served: AtomicU64,
     signature: AtomicU64,
     sig_served: AtomicU64,
@@ -81,6 +86,7 @@ impl Server {
             peak: AtomicUsize::new(0),
             slow_taken: AtomicBool::new(false),
             frozen: AtomicBool::new(false),
+            gone_since: Mutex::new(None),
             served: AtomicU64::new(0),
             signature: AtomicU64::new(1),
             sig_served: AtomicU64::new(0),
@@ -104,9 +110,20 @@ impl Server {
         format!("{}{}", self.base, path)
     }
 
+    /// The server is down right now (`gone_after`).
+    fn gone(&self) -> bool {
+        if self.b.gone_after == 0 || self.served.load(Ordering::SeqCst) < self.b.gone_after as u64 {
+            return false;
+        }
+        self.gone_since.lock().unwrap().get_or_insert_with(Instant::now).elapsed() < self.b.gone_for
+    }
+
     async fn serve(&self, mut sock: TcpStream) -> std::io::Result<()> {
         let mut slow_conn = false;
         loop {
+            if self.gone() {
+                return Ok(());
+            }
             let mut head = Vec::new();
             let mut byte = [0u8; 1];
             while !head.ends_with(b"\r\n\r\n") {
@@ -231,6 +248,9 @@ impl Server {
                 let n = (len - sent).min(16 * 1024);
                 if cut_here && sent + n > b.cut_after {
                     return Ok(false); // drop the connection mid-body
+                }
+                if self.gone() {
+                    return Ok(false);
                 }
                 if freeze_here && sent >= b.freeze_first_after {
                     // Hold the socket open, sending nothing, until the client
@@ -452,6 +472,39 @@ async fn a_dead_connection_is_replaced_before_the_stall_timeout() {
     get(&Downloader::new(reqwest::Client::new()).config(cfg), job).await.unwrap();
     assert!(t0.elapsed() < Duration::from_secs(15), "took {:?}", t0.elapsed());
     assert_eq!(std::fs::read(&dest).unwrap(), body(8 * MIB, 1));
+}
+
+#[tokio::test]
+async fn silence_at_the_end_does_not_hold_the_file() {
+    // Everything else arrives in about a second; the silent connection's
+    // rest is then all that is missing.
+    let srv = Server::start(Behaviour { size: 8 * MIB, rate: 4 * MIB as u64, freeze_first_after: 256 * 1024, ..Default::default() }).await;
+    let dest = tmp("tail");
+    let job = Job::new(srv.url("/f"), &dest).size_hint(Some(8 * MIB as u64), true);
+    let cfg = Config { stall_timeout: Duration::from_secs(30), ..quick() };
+    let t0 = Instant::now();
+    get(&Downloader::new(reqwest::Client::new()).config(cfg), job).await.unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(5), "took {:?}", t0.elapsed());
+    assert_eq!(std::fs::read(&dest).unwrap(), body(8 * MIB, 1));
+}
+
+#[tokio::test]
+async fn an_outage_is_not_a_connection_limit() {
+    // Gone for 6 s in the middle: once it is back, all connections come back
+    // at once (it went on with one, and one more every 8 s).
+    let size = 24 * MIB;
+    let srv = Server::start(Behaviour { size, rate: 2 * MIB as u64, gone_after: 4 * MIB, gone_for: Duration::from_secs(6), ..Default::default() }).await;
+    let dest = tmp("outage");
+    let (log, ev) = recorder();
+    let job = Job::new(srv.url("/f"), &dest).size_hint(Some(size as u64), true);
+    let cfg = Config { stall_timeout: Duration::from_secs(20), max_retries: 8, ..quick() };
+    let t0 = Instant::now();
+    get(&Downloader::new(reqwest::Client::new()).config(cfg).on_event(ev), job).await.unwrap();
+    // 24 MB at 4 x 2 MB/s is 3 s, and 6 s of nothing; with one connection
+    // after the outage the rest alone took 10 s.
+    let log = log.lock().unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(16), "took {:?}: {log:?}", t0.elapsed());
+    assert_eq!(std::fs::read(&dest).unwrap(), body(size, 1));
 }
 
 #[tokio::test]

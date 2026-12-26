@@ -91,6 +91,11 @@ pub fn open_browser(url: &str) {
     let _ = call("browser", &[url]);
 }
 
+/// The app browser's cookies for a page ("" when it has none).
+pub fn cookies_for(url: &str) -> String {
+    call("cookie", &[url]).unwrap_or_default()
+}
+
 /// The app browser's YouTube cookies, when somebody is signed in there.
 pub fn youtube_cookies() -> Option<String> {
     let c = call("cookie", &["https://www.youtube.com/"])?;

@@ -24,9 +24,11 @@ mod marquee;
 mod preview_pane;
 pub(crate) mod phone;
 pub(crate) mod phone_flow;
+pub(crate) mod phone_more;
 pub(crate) mod phone_update;
 mod transfers;
 mod login_dlg;
+pub(crate) mod repair;
 #[cfg(target_os = "android")]
 mod to_card;
 mod windows;
@@ -108,6 +110,8 @@ const MI_QUEUE_PLAY: &str = "\u{e05f}";
 const MI_VIEW_LIST: &str = "\u{e8ef}";
 const MI_ALARM: &str = "\u{e855}";
 const MI_REFRESH: &str = "\u{e5d5}";
+/// build (a wrench): "Fix it".
+const MI_BUILD: &str = "\u{e869}";
 const MI_VERIFIED: &str = "\u{e8e8}";
 const MI_DELETE_FOREVER: &str = "\u{e92b}";
 pub(crate) const MI_CHEVRON_RIGHT: &str = "\u{e5cc}";
@@ -352,6 +356,8 @@ pub(crate) enum RowAct {
     OpenFile,
     CopyUrl,
     RefreshAddress,
+    /// Repair a failed download (`repair.rs`).
+    FixIt,
     /// Move to a queue: 0 = Main, n = the n-th named queue.
     MoveToQueue(u8),
     /// The selected ones in a queue that takes one at a time.
@@ -427,6 +433,8 @@ pub struct CraftApp {
     /// The download the Add dialog started while it is open (IDM's way).
     add_pre: Option<AddPreStart>,
     add_dir: String,
+    /// The folder downloads go to by themselves (what `add_dir` starts as).
+    dir_at_open: String,
     add_file: String,
     add_conns: usize,
     connections_default: usize,
@@ -593,6 +601,14 @@ pub struct CraftApp {
     details_id: Option<u64>,
     /// The "Refresh download address" window, for one row.
     refresh_dlg: Option<RefreshDlg>,
+    /// Repairs running in the background: (row, automatic, answer).
+    fix_jobs: Vec<(u64, bool, std::sync::mpsc::Receiver<repair::FixDone>)>,
+    /// The repairs a row had, so the next "Fix it" does something else.
+    fix_tried: std::collections::HashMap<u64, Vec<repair::Fix>>,
+    /// A row whose new folder is being picked (just pressed).
+    fix_folder: Option<(u64, bool)>,
+    /// `start` opens no progress window (an automatic try).
+    quiet_start: bool,
     login_dlg: Option<login_dlg::LoginDlg>,
     probing: bool,
     probe_size: Option<u64>,
@@ -823,6 +839,7 @@ impl CraftApp {
             add_url: String::new(),
             add_file_auto: String::new(),
             add_pre: None,
+            dir_at_open: dl_dir.clone(),
             add_dir: dl_dir,
             add_file: String::new(),
             add_conns: 8,
@@ -927,6 +944,10 @@ impl CraftApp {
             tray_checked: None,
             details_id: None,
             refresh_dlg: None,
+            fix_jobs: Vec::new(),
+            fix_tried: Default::default(),
+            fix_folder: None,
+            quiet_start: false,
             login_dlg: None,
             probing: false,
             probe_size: None,
@@ -1636,14 +1657,14 @@ fn notify_failed_now(id: u64, name: &str, reason: &str, page: &str) {
             .title(crate::i18n::t("Download failed"))
             .text1(&format!("{name} \u{2014} {short}"))
             .text2(&step)
-            .add_button(crate::i18n::t("Retry"), "retry");
+            .add_button(crate::i18n::t("Fix it"), "retry");
         if page.starts_with("http") {
             toast = toast.add_button(crate::i18n::t("Open page"), "page");
         }
         let toast = toast.on_activated(move |action| {
             match action.as_deref() {
                 Some("retry") => {
-                    crate::model::send_app_cmd(serde_json::json!({ "id": id, "action": "resume" }));
+                    crate::model::send_app_cmd(serde_json::json!({ "id": id, "action": "fix" }));
                 }
                 Some("page") => crate::platform::open_url(&page),
                 _ => {}
@@ -1656,6 +1677,38 @@ fn notify_failed_now(id: u64, name: &str, reason: &str, page: &str) {
     }
     let _ = page;
     notify_now("Download Craft — download failed", &body);
+}
+
+/// The same folder three times for one site: offer to do it by itself.
+fn notify_place(o: &crate::places::Offer) {
+    let o = o.clone();
+    off_ui(move || {
+        let title = crate::i18n::t("Always save there?");
+        let body = format!("{}  \u{2192}  {}", o.site, o.folder);
+        #[cfg(windows)]
+        {
+            use tauri_winrt_notification::Toast;
+            let o = o.clone();
+            let toast = Toast::new(Toast::POWERSHELL_APP_ID)
+                .title(title)
+                .text1(&body)
+                .text2(crate::i18n::t("You saved three downloads from this site in this folder."))
+                .add_button(crate::i18n::t("Always"), "yes")
+                .add_button(crate::i18n::t("No"), "no")
+                .on_activated(move |a| {
+                    match a.as_deref() {
+                        Some("yes") => crate::places::answer(&o, true),
+                        Some("no") => crate::places::answer(&o, false),
+                        _ => {}
+                    }
+                    Ok(())
+                });
+            if toast.show().is_ok() {
+                return;
+            }
+        }
+        notify_now(title, &format!("{body}\n{}", crate::i18n::t("Say yes or no in Settings, Site rules.")));
+    });
 }
 
 /// "Download Craft X is out": a desktop notification that opens About &
@@ -2603,15 +2656,14 @@ impl eframe::App for CraftApp {
             self.push_log(line);
         }
         self.poll_zip();
+        self.fix_folder_tick(ctx);
         let listed = self.playlist_rx.as_ref().and_then(|(u, rx)| rx.try_recv().ok().map(|r| (u.clone(), r)));
         if let Some((url, res)) = listed {
             self.playlist_rx = None;
             match res {
                 Ok((title, items)) if !items.is_empty() => {
                     let n = items.len();
-                    let links: Vec<crate::native_host::PageLink> =
-                        items.into_iter().map(|(url, text)| crate::native_host::PageLink { url, text }).collect();
-                    match crate::native_host::open_links_window(&url, &title, "", &links) {
+                    match crate::playlist::open_window(&url, &title, items) {
                         Ok(()) => self.push_log(format!("{title}: {n} videos - pick them in the window that opened.")),
                         Err(e) => self.push_log(format!("Playlist: {e}")),
                     }

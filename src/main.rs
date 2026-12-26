@@ -38,6 +38,8 @@ mod gdrive;
 mod grabber;
 mod i18n;
 mod links;
+mod places;
+mod playlist;
 mod manual;
 mod model;
 mod native_host;
@@ -164,6 +166,11 @@ fn main() -> eframe::Result<()> {
     // captured download, always on top). Spawned by the native host.
     if args.iter().any(|a| a == "--confirm-download") {
         return window_result(confirm::run());
+    }
+    // The browser's "Playlist" button: list it, then the window to pick from.
+    if let Some(i) = args.iter().position(|a| a == "--playlist") {
+        playlist::run(args.get(i + 1).map_or("", |s| s.as_str()));
+        return Ok(());
     }
     // IDM-style "Download all links" picker (spawned by the native host).
     if args.iter().any(|a| a == "--links") {

@@ -1,4 +1,75 @@
-# Download Craft 0.13.0
+# Download Craft 0.14.0
+
+## What's new
+
+- **Fix it.** A failed download has a button that repairs it: it looks for a
+  fresh link, uses your browser's sign-in, gets the newest yt-dlp, uses fewer
+  connections, or asks for another folder. What has arrived is kept.
+- **Failed downloads try again by themselves** when the internet or a busy
+  server cut them off: after 15 seconds, then later and later, up to 8 times.
+  They wait while the internet is off. (Settings, Downloads, to turn it off.)
+- **Subtitles with your videos.** Turn on "Save subtitles with videos" in
+  Settings and choose the languages. Works for YouTube, streams, and players
+  that load their own. Off until you turn it on.
+- **A whole playlist or season at once.** Tick what you want, one quality for
+  all, numbered names or S01E03, in a folder of its own. What you already
+  have is not ticked. The extension has a "Playlist" button on YouTube.
+- **Folders that learn.** After three downloads from one site into the same
+  folder, Download Craft asks whether that site should always go there. Site
+  rules can also set a quality.
+- **Android catches up:** subtitles, only a part of a video, whole playlists,
+  "Refresh download address", and the browser finds more videos (Facebook and
+  Instagram feeds, and players that hide their stream).
+- **Recovers faster from trouble.** Connections that go silent are replaced
+  within about a second, a cut download goes on at once, and after an outage
+  all connections come back. In our tests it was as fast as or faster than MDM 0.6.1
+  in every case, also with servers that fail.
+
+## Fixes
+
+- **After an outage** a download went on with one connection only.
+- **A removed YouTube video** now says it is unavailable, not "no link".
+- **A freeze on Windows 11** when Windows made its taskbar again (#62, #64).
+- **A crash** when Windows had no memory left for a new thread (#63).
+- **Links that ran out** (itch.io and others) say so and keep what arrived.
+- **YouTube on a very busy connection** is asked again before giving up.
+- **DASH videos** with pieces of uneven length are whole now.
+- **Download complete** shows the file's type in its icon, and its size once.
+
+## Install
+
+**Windows 10/11.** Run `DownloadCraft-0.14.0-windows-x64-setup.exe` (installs
+for your user, no administrator rights), or extract
+`DownloadCraft-0.14.0-windows-x64-portable.zip` and run `download_craft.exe`.
+Windows on ARM: `DownloadCraft-0.14.0-windows-arm64-setup.exe`; 32-bit
+Windows: `DownloadCraft-0.14.0-windows-x86-setup.exe`. Windows 7/8.1
+(64-bit): extract `DownloadCraft-0.14.0-windows-x64-win7.zip`. Already
+installed: About → Check again.
+
+**macOS 12+.** Unzip `DownloadCraft-0.14.0-macos-Universal.zip` and move
+`Download Craft.app` into Applications. This build is not notarized: right-click
+→ Open the first time.
+
+**Linux (glibc 2.28+).** x86-64: `downloadcraft_0.14.0_amd64.deb` (Ubuntu,
+Debian, Mint), `downloadcraft-0.14.0-1.x86_64.rpm` (Fedora, openSUSE),
+`downloadcraft-0.14.0-1-x86_64.pkg.tar.zst` (Arch) or
+`DownloadCraft-0.14.0-x86_64.AppImage`. ARM64:
+`downloadcraft_0.14.0_arm64.deb`, `downloadcraft-arm64-0.14.0-1.aarch64.rpm`
+or `DownloadCraft-arm64-0.14.0.AppImage`.
+
+**Android 8+ (preview).** Open `DownloadCraft-0.14.0-android.apk` on your
+phone and allow installing it.
+
+**Browser extensions.** Firefox: install
+[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
+or load `DownloadCraft-Firefox-0.11.59.xpi` from
+`about:debugging#/runtime/this-firefox`. Edge: install
+[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
+Chrome and Brave: extract `DownloadCraft-Chrome-0.11.59.zip` and load the
+extracted folder in `chrome://extensions`. With the app running, the
+extension updates itself.
+
+# Earlier: Download Craft 0.13.0
 
 ## What's new
 
@@ -33,39 +104,6 @@
 - A faded notice of the extension kept taking clicks at the bottom of pages.
 - A download started before its title was read is now named after the video.
 - With a bigger interface size, the Add download window could open too small.
-
-## Install
-
-**Windows 10/11.** Run `DownloadCraft-0.13.0-windows-x64-setup.exe` (installs
-for your user, no administrator rights), or extract
-`DownloadCraft-0.13.0-windows-x64-portable.zip` and run `download_craft.exe`.
-Windows on ARM: `DownloadCraft-0.13.0-windows-arm64-setup.exe`; 32-bit
-Windows: `DownloadCraft-0.13.0-windows-x86-setup.exe`. Windows 7/8.1
-(64-bit): extract `DownloadCraft-0.13.0-windows-x64-win7.zip`. Already
-installed: About → Check again.
-
-**macOS 12+.** Unzip `DownloadCraft-0.13.0-macos-Universal.zip` and move
-`Download Craft.app` into Applications. This build is not notarized: right-click
-→ Open the first time.
-
-**Linux (glibc 2.28+).** x86-64: `downloadcraft_0.13.0_amd64.deb` (Ubuntu,
-Debian, Mint), `downloadcraft-0.13.0-1.x86_64.rpm` (Fedora, openSUSE),
-`downloadcraft-0.13.0-1-x86_64.pkg.tar.zst` (Arch) or
-`DownloadCraft-0.13.0-x86_64.AppImage`. ARM64:
-`downloadcraft_0.13.0_arm64.deb`, `downloadcraft-arm64-0.13.0-1.aarch64.rpm`
-or `DownloadCraft-arm64-0.13.0.AppImage`.
-
-**Android 8+ (preview).** Open `DownloadCraft-0.13.0-android.apk` on your
-phone and allow installing it.
-
-**Browser extensions.** Firefox: install
-[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
-or load `DownloadCraft-Firefox-0.11.58.xpi` from
-`about:debugging#/runtime/this-firefox`. Edge: install
-[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
-Chrome and Brave: extract `DownloadCraft-Chrome-0.11.58.zip` and load the
-extracted folder in `chrome://extensions`. With the app running, the
-extension updates itself.
 
 # Earlier: Download Craft 0.12.4
 

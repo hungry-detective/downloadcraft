@@ -31,6 +31,7 @@ impl CraftApp {
                 self.resume(id);
             }
         }
+        self.repair_tick();
         let on = crate::model::ui_pref_bool("remote_enabled", false);
         let port = crate::model::ui_pref_str("remote_port", "")
             .trim()
@@ -624,13 +625,15 @@ impl CraftApp {
                 let total = format_bytes(d.total_bytes.unwrap_or(d.downloaded_bytes));
                 (format!("{total} · {}", relative_time(&d.created_at)), pl().dim)
             }
-            Status::Failed(e) => (e.clone(), pl().fail),
+            Status::Failed(_) if self.fixing(id) => (format!("{}…", crate::i18n::t("Fixing")), pl().primary),
+            Status::Failed(e) => (repair::again_in(d).map_or_else(|| e.clone(), |t| format!("{t} · {e}")), pl().fail),
             Status::Paused | Status::Queued => (of_total, pl().dim),
         };
         let acts: [(&str, RowAct); 3] = [
             match &d.status {
                 Status::Downloading => (MI_PAUSE, RowAct::Pause),
                 Status::Completed => (MI_OPEN, RowAct::OpenFile),
+                Status::Failed(_) if self.can_fix(d) => (MI_BUILD, RowAct::FixIt),
                 _ => (MI_PLAY, RowAct::Resume),
             },
             (MI_FOLDER_OPEN, RowAct::OpenFolder),

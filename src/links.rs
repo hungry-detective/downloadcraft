@@ -137,6 +137,8 @@ struct Row {
     size: Option<u64>,
     checked: bool,
     probe: Probe,
+    /// Its name in a numbered list, without the extension.
+    stem: String,
 }
 
 /// What the file is, from its name and (once probed) its Content-Type:
@@ -305,6 +307,9 @@ struct LinksApp {
     page_url: String,
     title: String,
     cookie: String,
+    /// A playlist: its files are numbered ("03 - Title").
+    list: bool,
+    number: bool,
     rows: Vec<Row>,
     filter: String,
     /// Type chip: None = all.
@@ -459,6 +464,14 @@ impl LinksApp {
         p.to_string_lossy().to_string()
     }
 
+    /// The name a row's file gets.
+    fn file_name(&self, r: &Row) -> String {
+        if self.list && self.number && !r.stem.is_empty() {
+            return format!("{}.mp4", r.stem);
+        }
+        engine::sanitize_filename(r.name.trim())
+    }
+
     /// Queue the checked, visible rows; `start` also starts them.
     fn commit(&mut self, start: bool) {
         let picked: Vec<usize> = (0..self.rows.len())
@@ -473,7 +486,7 @@ impl LinksApp {
             let r = &self.rows[i];
             let name = crate::model::apply_rename_template(
                 &self.prefs.rename_template,
-                &engine::sanitize_filename(r.name.trim()),
+                &self.file_name(r),
                 &r.url,
             );
             let mut item = DownloadItem::new(
@@ -483,6 +496,7 @@ impl LinksApp {
                 self.dir_for(&name),
                 self.prefs.connections,
             );
+            item.own_dir = !self.by_category;
             item.referer = self.page_url.clone();
             if same_host(&r.url, &self.page_url) {
                 item.cookie = self.cookie.clone();
@@ -804,7 +818,8 @@ impl LinksApp {
                     }
                     let nx = xs[0] + 38.0;
                     let nw = (xs[0] + widths[0] - nx - 8.0).max(20.0);
-                    let name = crate::app::truncate_to_width(p, &row.name, semi(12.0), t.txt, nw);
+                    let full = if self.list { self.file_name(row) } else { row.name.clone() };
+                    let name = crate::app::truncate_to_width(p, &full, semi(12.0), t.txt, nw);
                     crate::shaped::draw(p, Pos2::new(nx, cy - 1.0), Align2::LEFT_BOTTOM, &name, semi(12.0), t.txt.gamma_multiply(dim));
                     let sub = crate::app::truncate_to_width(p, &row.text, reg(10.5), t.dim, nw);
                     crate::shaped::draw(p, Pos2::new(nx, cy + 1.0), Align2::LEFT_TOP, &sub, reg(10.5), t.dim);
@@ -888,6 +903,13 @@ impl LinksApp {
             for (key, label) in VIDEO_Q {
                 if chip(ui, label, self.video_q == key, true).clicked() {
                     self.video_q = key;
+                }
+            }
+            if self.list {
+                ui.add_space(10.0);
+                let label = crate::i18n::t("Number the names");
+                if chip(ui, label, self.number, true).on_hover_text("01 - Title, or S01E03 when the titles say so").clicked() {
+                    self.number = !self.number;
                 }
             }
             ui.add_space(10.0);
@@ -1197,7 +1219,8 @@ pub fn run() -> eframe::Result<()> {
     let package_dir = (!package.is_empty()).then(|| {
         std::path::PathBuf::from(&prefs.save_dir).join(&package).to_string_lossy().to_string()
     });
-    let rows = batch
+    let list = batch.list;
+    let mut rows: Vec<Row> = batch
         .links
         .into_iter()
         .map(|l| {
@@ -1210,15 +1233,32 @@ pub fn run() -> eframe::Result<()> {
             if is_video(&l.url) {
                 let title = if l.text.trim().is_empty() { "YouTube video" } else { l.text.trim() };
                 let name = format!("{}.mp4", engine::sanitize_filename(title));
-                return Row { url: l.url, text: l.text, name, guessed_name: false, kind: Kind::Video, size: None, checked: true, probe: Probe::Done };
+                return Row { url: l.url, text: l.text, name, guessed_name: false, kind: Kind::Video, size: None, checked: true, probe: Probe::Done, stem: String::new() };
             }
             let (_, html, image) = type_of(&name, None);
             let kind = Kind::of(&name, html, image);
             // Files start checked; pages and links to other sites do not.
             let checked = kind != Kind::Page && kind != Kind::Other && kind != Kind::Image;
-            Row { url: l.url, text: l.text, name, guessed_name: true, kind, size: None, checked, probe: Probe::Pending }
+            Row { url: l.url, text: l.text, name, guessed_name: true, kind, size: None, checked, probe: Probe::Pending, stem: String::new() }
         })
         .collect();
+    // A playlist: numbered names, and what is here already is not ticked.
+    let mut notice = String::new();
+    if list {
+        let entries: Vec<(String, String)> = rows.iter().map(|r| (r.url.clone(), r.text.clone())).collect();
+        let titles: Vec<String> = entries.iter().map(|e| e.1.clone()).collect();
+        let stems = crate::playlist::names(&package, &titles);
+        let dir = std::path::PathBuf::from(package_dir.clone().unwrap_or_default());
+        let have = crate::playlist::have(&dir, &entries, &stems);
+        for ((r, stem), here) in rows.iter_mut().zip(stems).zip(&have) {
+            r.checked = !here;
+            r.stem = stem;
+        }
+        let n = have.iter().filter(|h| **h).count();
+        if n > 0 {
+            notice = format!("{n} {}", crate::i18n::t("here already, not ticked"));
+        }
+    }
     let rt = std::sync::Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -1230,7 +1270,9 @@ pub fn run() -> eframe::Result<()> {
         video_q: "",
         video_c: "",
         page_url: batch.page_url,
-        title: if package.is_empty() { batch.title } else { format!("Package: {package}") },
+        title: if package.is_empty() || list { batch.title } else { format!("Package: {package}") },
+        list,
+        number: list,
         cookie: batch.cookie,
         rows,
         filter: String::new(),
@@ -1245,7 +1287,7 @@ pub fn run() -> eframe::Result<()> {
         probe_rx: None,
         probes_left: 0,
         _rt: rt,
-        notice: String::new(),
+        notice,
         queue_pick: None,
         target_queue: String::new(),
         centered: false,

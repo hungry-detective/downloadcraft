@@ -1,0 +1,24 @@
+name: Something does not work
+description: A download fails, a window looks wrong, the app stops
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, and what did you see?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version and system
+      placeholder: "0.14.0, Windows 10 (About shows the version)"
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: The download's log
+      description: "Progress window, Log tab, Copy log. Remove private links first."
+      render: text

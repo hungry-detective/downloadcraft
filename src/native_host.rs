@@ -130,6 +130,9 @@ pub struct LinksBatch {
     pub package: String,
     #[serde(default)]
     pub passwords: Vec<String>,
+    /// A playlist: numbered names, what is there already not ticked.
+    #[serde(default)]
+    pub list: bool,
 }
 
 /// Validate a page's links and keep the downloadable ones (http/https,
@@ -153,7 +156,16 @@ pub fn links_batch(page_url: &str, title: &str, cookie: &str, links: &[PageLink]
         links: kept,
         package: String::new(),
         passwords: Vec::new(),
+        list: false,
     }
+}
+
+/// A YouTube playlist, listed by a program of its own (a few seconds).
+fn spawn_playlist(url: &str) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(crate::platform::launch_path().map_err(|e| e.to_string())?);
+    cmd.arg("--playlist").arg(url);
+    spawn_detached(cmd);
+    Ok(())
 }
 
 fn spawn_links(msg: &Incoming) -> Result<(), String> {
@@ -681,7 +693,7 @@ fn queued_urls(urls: &[String]) -> Vec<String> {
         .collect()
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct InboxItem {
     pub url: String,
     pub filename: Option<String>,
@@ -1391,6 +1403,14 @@ pub fn run() -> eframe::Result<()> {
                 }
                 Err(e) => write_message(&Reply::err(e)),
             },
+            "playlist" => {
+                let url = msg.url.clone().unwrap_or_default();
+                let r = if crate::engine::is_youtube_list(&url) { spawn_playlist(&url) } else { Err("not a playlist".into()) };
+                match r {
+                    Ok(()) => write_message(&Reply::ok()),
+                    Err(e) => write_message(&Reply::err(e)),
+                }
+            }
             "links" => match spawn_links(&msg) {
                 Ok(()) => write_message(&Reply::ok()),
                 Err(e) => write_message(&Reply::err(e)),

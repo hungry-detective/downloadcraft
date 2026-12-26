@@ -17,6 +17,8 @@ mod mp4join;
 mod webmjoin;
 pub mod space;
 mod dash;
+pub(crate) mod subtitles;
+mod phone_part;
 mod single;
 mod shielded;
 mod phone_ytdlp;
@@ -65,6 +67,10 @@ pub struct SharedState {
     pub external_helper: AtomicBool,
     /// Engine-detected filename (Content-Disposition / video title).
     pub resolved_name: std::sync::Mutex<Option<String>>,
+    /// The subtitle tracks seen while the video was read (subtitles.rs).
+    pub subs: std::sync::Mutex<Vec<subtitles::Track>>,
+    /// Where the pieces kept for "only a part" of a stream begin (ms).
+    pub part_from: AtomicU64,
     /// A picture of what is being downloaded, when a reader found one.
     pub thumb: std::sync::Mutex<Option<String>>,
     /// Whether the server supports range resume.
@@ -135,6 +141,8 @@ impl SharedState {
             merged: AtomicBool::new(false),
             external_helper: AtomicBool::new(false),
             resolved_name: std::sync::Mutex::new(None),
+            subs: Default::default(),
+            part_from: AtomicU64::new(0),
             thumb: std::sync::Mutex::new(None),
             resumable: AtomicBool::new(false),
             part_total: std::sync::Mutex::new(Vec::new()),
@@ -586,6 +594,8 @@ async fn learn_digest(client: &reqwest::Client, opts: &EngineOpts, url: &str) {
 pub struct CapturedHeaders {
     site: String,
     headers: Vec<(String, String)>,
+    /// Subtitle files the page's player loaded.
+    pub(crate) subs: Vec<subtitles::Track>,
 }
 
 impl CapturedHeaders {
@@ -606,13 +616,14 @@ impl CapturedHeaders {
     }
 
     pub fn for_url(url: &str, headers: &std::collections::BTreeMap<String, String>) -> Self {
-        let Some(site) = site_of_url(url) else { return Self::default() };
+        let subs = headers.get(subtitles::SENT_AS).map(|v| subtitles::sent(v)).unwrap_or_default();
+        let Some(site) = site_of_url(url) else { return Self { subs, ..Self::default() } };
         let headers: Vec<(String, String)> = headers
             .iter()
             .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
-            .filter(|(k, v)| replayable_header(k) && !v.is_empty() && !v.contains(['\r', '\n']))
+            .filter(|(k, v)| replayable_header(k) && k != subtitles::SENT_AS && !v.is_empty() && !v.contains(['\r', '\n']))
             .collect();
-        if headers.is_empty() { Self::default() } else { Self { site, headers } }
+        if headers.is_empty() { Self { subs, ..Self::default() } } else { Self { site, headers, subs } }
     }
 
     fn applies_to(&self, url: &str) -> bool {
@@ -1625,7 +1636,10 @@ pub async fn download(url: String, dest: PathBuf, connections: usize, opts: Engi
         return download_job(url, dest, connections, opts, shared).await;
     }
     let (d, s, log) = (dest.clone(), shared.clone(), opts.log_key.clone());
-    space::with_room(d, s, log, download_job(url, dest, connections, opts, shared)).await
+    let (u, d2, o, s2) = (url.clone(), dest.clone(), opts.clone(), shared.clone());
+    space::with_room(d, s, log, download_job(url, dest, connections, opts, shared)).await?;
+    subtitles::save_beside(&u, &d2, &o, &s2).await;
+    Ok(())
 }
 
 async fn download_job(
@@ -1730,6 +1744,10 @@ async fn download_job(
         opts.expected_duration_secs = len;
         shared.expected_duration.store(len, Ordering::SeqCst);
         job_log(&log, format!("start: {url} (only {} to {}, through yt-dlp)", fmt_clock(from), fmt_clock(to)));
+        #[cfg(target_os = "android")]
+        if opts.part.is_some() {
+            return phone_part::download(url, dest, connections, opts, shared, (from, to)).await;
+        }
         let client = opts.build_client()?;
         if ffmpeg_path().is_none() {
             shared.set_phase("Fetching ffmpeg");
@@ -2604,6 +2622,7 @@ async fn download_inner(
     // The app's own reader goes first (Auto and App first): every quality
     // on the app's own connections. When it cannot read the video, yt-dlp
     // takes over as before.
+    let mut ytdlp_says: Option<String> = None;
     let mut own_hit: Option<ResolvedMedia> = None;
     let mut yt_no_answer = false;
     // A download yt-dlp started (the app's reader could not read the page
@@ -2648,6 +2667,7 @@ async fn download_inner(
                             eprintln!("[dbg] yt-dlp path skipped: {e:#}");
                         }
                         job_log(&opts.log_key, format!("yt-dlp could not download it either: {e:#}"));
+                        ytdlp_says = site_refusal(&format!("{e:#}"));
                     }
                 }
             }
@@ -2710,7 +2730,6 @@ async fn download_inner(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
-    let mut ytdlp_says: Option<String> = None;
     if is_html && !is_yt && !wants_page && !shared.ytdlp_tried.load(Ordering::SeqCst) {
         let helper = ensure_ytdlp(&client).await;
         if let Err(e) = &helper {
@@ -3444,6 +3463,12 @@ mod tests {
         );
         // A title that already names a media file is not given a second one.
         assert_eq!(title_filename("Song.m4a", Some(captured)), "Song.m4a");
+        // A video from a list keeps its number.
+        let p = |s: &'static str| Some(std::path::Path::new(s));
+        assert_eq!(title_filename("Dream", p("01 - Dre.mp4")), "01 - Dream.mp4");
+        assert_eq!(title_filename("Home", p("S02E05 - Home.mp4")), "S02E05 - Home.mp4");
+        assert_eq!(title_filename("01 - Dream", p("01 - 01 - Dream.mp4")), "01 - Dream.mp4");
+        assert_eq!(title_filename("Dream", p("2024 - x.mp4")), "Dream.mp4");
         // Bengali is kept as it is.
         assert_eq!(
             title_filename("খেজুর আর হুজুর", Some(captured)),

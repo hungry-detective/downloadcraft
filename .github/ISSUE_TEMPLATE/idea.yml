@@ -1,0 +1,10 @@
+name: An idea
+description: Something Download Craft should be able to do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like to do that you cannot do now?
+    validations:
+      required: true

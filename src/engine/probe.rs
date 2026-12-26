@@ -310,7 +310,10 @@ pub(crate) const TITLE_EXTS: &[&str] = &[
 /// `captured` is the destination as it stood before the title was known; when
 /// it is `None` the caller fixes the extension from the MIME type later.
 pub fn title_filename(title: &str, captured: Option<&std::path::Path>) -> String {
-    let name = sanitize_filename(title);
+    let mut name = sanitize_filename(title);
+    if let Some(tag) = captured.and_then(list_number).filter(|t| !name.starts_with(t.as_str())) {
+        name = format!("{tag} - {name}");
+    }
     let lower = name.to_ascii_lowercase();
     if TITLE_EXTS.iter().any(|e| lower.ends_with(&format!(".{e}"))) {
         return name;
@@ -322,6 +325,16 @@ pub fn title_filename(title: &str, captured: Option<&std::path::Path>) -> String
         Some(ext) if TITLE_EXTS.contains(&ext.as_str()) => format!("{name}.{ext}"),
         _ => name,
     }
+}
+
+/// "07" of "07 - Title.mp4", "S02E05" of "S02E05 - Title.mp4": a video taken
+/// from a list keeps its place there when it is named after its title.
+fn list_number(p: &std::path::Path) -> Option<String> {
+    let name = p.file_name()?.to_str()?;
+    let (tag, _) = name.split_once(" - ")?;
+    let digits = |s: &str, n: std::ops::RangeInclusive<usize>| n.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    let episode = tag.strip_prefix('S').and_then(|t| t.split_once('E')).is_some_and(|(s, e)| digits(s, 2..=2) && digits(e, 2..=3));
+    (episode || digits(tag, 2..=3)).then(|| tag.to_string())
 }
 
 /// Make a server/title string safe as a Windows filename.

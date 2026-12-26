@@ -146,6 +146,15 @@
   "chipPart": {
     "message": "Part"
   },
+  "chipPlaylist": {
+    "message": "Playlist"
+  },
+  "chipPlaylistTip": {
+    "message": "Download the whole playlist: a window shows all its videos with ticks, one quality for all"
+  },
+  "playlistReading": {
+    "message": "Reading the playlist… a window opens."
+  },
   "chipPartTip": {
     "message": "Download only a part of this video (From–To), cut exactly"
   },

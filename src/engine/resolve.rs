@@ -56,7 +56,7 @@ pub(crate) async fn own_social(
     // Named after the post (a page's address is no name), as an MP4.
     let weak = dest.file_name().and_then(|n| n.to_str()).map_or(true, weak_capture_name);
     if opts.allow_rename || weak {
-        let mut name = title_filename(&found.title, None);
+        let mut name = title_filename(&found.title, Some(&dest.with_extension("mp4")));
         if !name.to_ascii_lowercase().ends_with(".mp4") {
             name.push_str(".mp4");
         }

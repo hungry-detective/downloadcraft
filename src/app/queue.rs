@@ -341,7 +341,8 @@ impl CraftApp {
         // Show download window still opens one by hand.
         // A background download for an open Download window gets its window
         // when Start is pressed (see `adopt_prefetch`).
-        if self.progress_windows && !self.downloads[idx].prefetch {
+        self.downloads[idx].retry_at = 0;
+        if self.progress_windows && !self.downloads[idx].prefetch && !self.quiet_start {
             if let Err(e) = Self::spawn_progress(id) {
                 self.push_log(format!("Could not open the progress window for #{id}: {e}"));
             }
@@ -883,6 +884,7 @@ impl CraftApp {
     pub(crate) fn pause_by_hand(&mut self, id: u64) {
         if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
             d.held = true;
+            d.retry_at = 0;
         }
         self.pause(id);
         self.save_queue();
@@ -903,6 +905,7 @@ impl CraftApp {
         }
         if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
             d.held = false;
+            (d.retry_at, d.retry_n) = (0, 0);
         }
         if let Some(t) = self.tasks.get(&id) {
             t.shared.paused.store(false, Ordering::SeqCst);

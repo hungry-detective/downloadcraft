@@ -460,6 +460,10 @@ impl CraftApp {
             v.push(item("Show download window", MI_SPEED, "", ShowProgress));
             v.push(CtxEntry::Sep);
         }
+        if self.can_fix(d) {
+            v.push(item("Fix it", MI_BUILD, "", FixIt));
+            v.push(CtxEntry::Sep);
+        }
         // A video or song not finished yet: play what has arrived.
         if !matches!(d.status, Status::Completed) && crate::preview::can_preview(&d.filename) && !crate::torrent::is_torrent(&d.url) {
             v.push(item("Preview (play while downloading)", MI_PLAY, "", Preview));

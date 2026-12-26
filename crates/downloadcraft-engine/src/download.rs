@@ -28,9 +28,17 @@ const BUSY_ANSWER: Duration = Duration::from_secs(10);
 /// slow: drop it and let a fresh one take its part (the full stall timeout
 /// held the end of the file for up to a minute).
 const SOFT_STALL: Duration = Duration::from_secs(6);
+/// The same at the end of the file, when nothing is left but what silent
+/// connections hold: everything waits for them, and a fresh connection costs
+/// one round trip. Doubled each time it happens (a line that stutters).
+const TAIL_STALL: Duration = Duration::from_millis(1200);
+/// A failed request is tried again at the latest after this long. The time a
+/// download holds out is not shorter for it (see `note_failure`): a server
+/// that is back after 12 s is then noticed at 13, not at 16.
+const LONGEST_WAIT: Duration = Duration::from_secs(4);
 /// How often a waiting connection looks up from its socket (to see a
 /// restart request or a stall).
-const WAKE: Duration = Duration::from_millis(500);
+const WAKE: Duration = Duration::from_millis(250);
 /// How often each connection's speed is measured.
 const SPEED_EVERY: Duration = Duration::from_millis(200);
 
@@ -296,6 +304,19 @@ struct Run {
     /// The most connections allowed so far by the growth steps.
     grow_to: AtomicUsize,
     last_cut: Mutex<Instant>,
+    /// The connections there were before unanswered requests lowered `cap`.
+    before_cuts: AtomicUsize,
+    /// The last connection failed too: not a limit of the server, the line or
+    /// the server was down. This many connections open again once data comes.
+    outage: AtomicUsize,
+    /// The server's limit as it looks now, kept for later downloads once this
+    /// one goes on under it (a link that ends refuses everyone the same way).
+    host_cap: AtomicUsize,
+    /// "Busy" answers in a row while nothing worked.
+    busy: AtomicU32,
+    /// Silent connections replaced at the end of the file.
+    tail_stalls: AtomicU32,
+    last_tail: Mutex<Option<Instant>>,
     live: AtomicUsize,
     /// Most connections seen receiving data at the same time.
     proven: AtomicUsize,
@@ -366,6 +387,33 @@ impl Run {
         let old = self.cap.fetch_min(to, Ordering::SeqCst);
         if to < old {
             self.emit(Event::ConnectionsReduced { to, reason });
+        }
+    }
+
+    /// Data comes again after an outage: all connections at once, not one
+    /// more every few seconds. And the server's limit is believed.
+    fn recover_cap(&self) {
+        if self.streaming_count(usize::MAX) == 0 {
+            return;
+        }
+        self.busy.store(0, Ordering::SeqCst);
+        let back = self.outage.swap(0, Ordering::SeqCst);
+        if back > 0 && !self.single.load(Ordering::SeqCst) {
+            self.before_cuts.store(0, Ordering::SeqCst);
+            let back = back.min(self.grow_to.load(Ordering::SeqCst));
+            if self.cap.fetch_max(back, Ordering::SeqCst) < back {
+                self.emit(Event::ConnectionsAdded { to: back });
+            }
+        }
+        if self.host_cap.load(Ordering::SeqCst) > 0 && lock(&self.last_cut).elapsed() > Duration::from_secs(3) {
+            self.keep_host_cap();
+        }
+    }
+
+    fn keep_host_cap(&self) {
+        let n = self.host_cap.swap(0, Ordering::SeqCst);
+        if n > 0 {
+            remember_host_limit(&self.job.url, n);
         }
     }
 
@@ -518,7 +566,10 @@ impl Run {
         }
         let streak = self.fail_streak.fetch_add(1, Ordering::SeqCst) + 1;
         let budget = self.dl.config.max_retries.max(1) * (self.cap.load(Ordering::SeqCst).clamp(1, 4) as u32);
-        if streak >= budget {
+        // The waits are never longer than LONGEST_WAIT, so the number of tries
+        // alone would give up sooner: the time counts as well.
+        let held_out: Duration = (1..self.dl.config.max_retries.max(1)).map(old_wait).sum();
+        if streak >= budget && (held_out < LONGEST_WAIT || lock(&self.last_progress).elapsed() >= held_out) {
             self.set_fatal(Error::Network(msg));
             return None;
         }
@@ -542,7 +593,7 @@ impl Run {
         if self.others_healthy(worker) || (got_bytes && self.others_connecting(worker)) {
             let live = self.live.load(Ordering::SeqCst);
             let to = live.saturating_sub(1).max(1);
-            remember_host_limit(&self.job.url, to);
+            self.host_cap.store(to, Ordering::SeqCst);
             self.reduce_cap(to, format!("the server refused an extra connection (HTTP {status})"));
             return Err(());
         }
@@ -600,6 +651,18 @@ impl Run {
     }
 
     /// Flush data, then write the journal (never the other way round).
+    /// The rest is a matter of two seconds. Saving forces what was written
+    /// onto the disk, and the finish would wait for that: a third of a
+    /// second of a 1 GB file that takes three. Slower ones do save: the disk
+    /// keeps up, and has less left to write at the end.
+    fn nearly_done(&self, began: Instant) -> bool {
+        let Some(total) = lock(&self.map).total() else { return false };
+        let came: u64 = lock(&self.stats).iter().map(|s| s.bytes.load(Ordering::SeqCst)).sum();
+        let left = total.saturating_sub(self.resumed + came) as f64;
+        let speed = came as f64 / began.elapsed().as_secs_f64().max(0.1);
+        speed > 100e6 && left < speed * 2.0
+    }
+
     async fn save_journal(self: &Arc<Self>) {
         if !self.ranges_ok.load(Ordering::SeqCst) || self.single.load(Ordering::SeqCst) {
             return;
@@ -729,6 +792,12 @@ async fn run_once(
         cap: AtomicUsize::new(conns.min(OPEN_AT_ONCE).min(host_limit(&job.url).unwrap_or(usize::MAX))),
         grow_to: AtomicUsize::new(conns.min(OPEN_AT_ONCE).min(host_limit(&job.url).unwrap_or(usize::MAX))),
         last_cut: Mutex::new(Instant::now()),
+        before_cuts: AtomicUsize::new(0),
+        outage: AtomicUsize::new(0),
+        host_cap: AtomicUsize::new(0),
+        busy: AtomicU32::new(0),
+        tail_stalls: AtomicU32::new(0),
+        last_tail: Mutex::new(None),
         live: AtomicUsize::new(0),
         peak: AtomicUsize::new(0),
         proven: AtomicUsize::new(0),
@@ -839,6 +908,7 @@ async fn monitor(run: Arc<Run>) -> Result<Outcome, Error> {
             break;
         }
         run.snapshot();
+        run.recover_cap();
         run.probe_cap(configured);
         // A pause stops every connection at once: no speed while paused, or
         // just after, says anything about a slow connection.
@@ -870,6 +940,7 @@ async fn monitor(run: Arc<Run>) -> Result<Outcome, Error> {
         // awaited here it held up new connections and speed checks.
         if run.dirty.load(Ordering::SeqCst)
             && last_journal.elapsed() >= cfg.journal_interval
+            && !run.nearly_done(began)
             && saving.as_ref().is_none_or(|h| h.is_finished())
         {
             let r = run.clone();
@@ -1076,6 +1147,7 @@ fn measure(run: &Run, cfg: &crate::Config, last: &mut Vec<u64>, dt: Duration, ju
 }
 
 async fn finish(run: &Arc<Run>) -> Result<Outcome, Error> {
+    run.keep_host_cap();
     let (size, total_known) = {
         let m = lock(&run.map);
         (m.total().unwrap_or_else(|| m.written()), m.total().is_some())
@@ -1219,12 +1291,16 @@ async fn worker(run: Arc<Run>, w: usize) {
                     // silent): give the slot up now, retrying only waits.
                     let ignored = msg.starts_with("no answer");
                     if ignored || quiet_fails >= QUIET_FAILS_BEFORE_CUT {
+                        run.before_cuts.fetch_max(live, Ordering::SeqCst);
                         run.reduce_cap(live.saturating_sub(1), format!("the server did not take another connection ({msg})"));
                         break;
                     }
                     run.emit(Event::Retry { worker: w, error: msg });
                     run.nap(backoff(quiet_fails)).await;
                     continue;
+                }
+                if !progressed && live <= 1 {
+                    run.outage.fetch_max(run.before_cuts.load(Ordering::SeqCst), Ordering::SeqCst);
                 }
                 match run.note_failure(progressed, msg, w) {
                     // Cut after bringing data in: reconnect at once (the
@@ -1249,13 +1325,23 @@ async fn worker(run: Arc<Run>, w: usize) {
                     run.reduce_cap(allowed, format!("the server allows {allowed} connection(s) (HTTP {status})"));
                     break;
                 }
+                // 503 with nothing working is the server being down for a
+                // moment, not this download asking too much (429).
+                let down = status == 503 && retry_after.is_none();
+                let tries = run.busy.fetch_add(1, Ordering::SeqCst);
+                if down {
+                    run.outage.fetch_max(cap, Ordering::SeqCst);
+                }
                 if cap > 1 {
                     run.reduce_cap(cap / 2, format!("the server is throttling (HTTP {status})"));
                 } else if run.note_failure(false, format!("server is throttling (HTTP {status})"), w).is_none() {
                     *lock(&run.fatal) = Some(Error::Throttled { status });
                     break;
                 }
-                let wait = retry_after.unwrap_or_else(|| backoff(run.fail_streak.load(Ordering::SeqCst).max(2)));
+                let wait = retry_after.unwrap_or_else(|| {
+                    let streak = run.fail_streak.load(Ordering::SeqCst);
+                    if down { backoff(streak.max(tries / 2)) } else { old_wait(streak.max(2)) }
+                });
                 run.nap(wait.min(Duration::from_secs(60))).await;
             }
             Err(Fail::Refused { status, url }) => {
@@ -1272,6 +1358,10 @@ fn cfg_stall(run: &Run) -> Duration {
 }
 
 fn backoff(streak: u32) -> Duration {
+    old_wait(streak).min(LONGEST_WAIT)
+}
+
+fn old_wait(streak: u32) -> Duration {
     Duration::from_millis(500u64 << streak.min(6)).min(Duration::from_secs(30))
 }
 
@@ -1484,6 +1574,18 @@ async fn fetch(
                     // Others received data while this one was silent (or
                     // still are): the server is fine, this connection is dead.
                     let server_alive = run.streaming_count(w) > 0 || lock(&run.last_progress).elapsed() < quiet;
+                    // Nothing else to fetch: the file waits for this one.
+                    // Several that went silent together count once.
+                    let last = *lock(&run.last_tail);
+                    let together = last.is_some_and(|t| waited < t);
+                    let tail = TAIL_STALL * (1 << run.tail_stalls.load(Ordering::SeqCst).saturating_sub(together as u32).min(4));
+                    if quiet >= tail && got > 0 && lock(&run.last_progress).elapsed() + TAIL_STALL / 2 < quiet && !lock(&run.map).claimable() {
+                        if !together {
+                            run.tail_stalls.fetch_add(1, Ordering::SeqCst);
+                            *lock(&run.last_tail) = Some(Instant::now());
+                        }
+                        break Next::Stalled(quiet);
+                    }
                     if quiet >= cfg.stall_timeout || (quiet >= SOFT_STALL && server_alive) {
                         break Next::Stalled(quiet);
                     }
@@ -1522,7 +1624,12 @@ async fn fetch(
         if acc < data.len() {
             break Ok(End::Reached);
         }
-        if buf.len() >= cfg.write_buffer {
+        // A very fast connection writes four times as much at once: fewer
+        // writes keep a disk that is the slowest part from falling behind.
+        // The others write sooner, so a crash costs them little.
+        if buf.len() >= cfg.write_buffer
+            && (buf.len() >= cfg.write_buffer * 4 || lock(&run.speeds).get(w).copied().unwrap_or(0.0) < 32e6)
+        {
             if let Err(e) = flush(run, out, id, &mut buf, &mut buf_off, &mut wr).await {
                 break Err(Fail::Fatal(Error::Io(e)));
             }

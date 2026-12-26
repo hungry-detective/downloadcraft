@@ -1461,7 +1461,8 @@ impl ProgressApp {
         );
         if let Status::Failed(e) = &item.status {
             // A failed download: what to do next instead of a time left.
-            row("Next step:", short_step(crate::i18n::t(crate::model::failure_next_step(e))), pl().dm_warn, reg(13.0));
+            let next = crate::app::repair::again_in(item).unwrap_or_else(|| short_step(crate::i18n::t(crate::model::failure_next_step(e))));
+            row("Next step:", next, pl().dm_warn, reg(13.0));
         } else {
         row(
             "Remaining Time:",
@@ -2021,6 +2022,7 @@ impl ProgressApp {
             ]
         } else if failed {
             vec![
+                (Some(DmIcon::Refresh), "Fix it", "fix"),
                 (Some(DmIcon::Folder), "Open folder", "dir"),
                 (None, "Close", "close"),
             ]
@@ -2091,6 +2093,7 @@ impl ProgressApp {
                 match *act {
                     "pause" => send_cmd(self.id, "pause"),
                     "resume" => send_cmd(self.id, "resume"),
+                    "fix" => send_cmd(self.id, "fix"),
                     "cancel" => send_cmd(self.id, "cancel"),
                     "stop" => {
                         send_cmd(self.id, "cancel");

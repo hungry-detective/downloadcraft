@@ -206,8 +206,15 @@ pub fn stop_heartbeat() {
     clear_heartbeat();
 }
 
+fn is_zero<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadItem {
+    /// The folder was picked for this download: a site rule leaves it.
+    #[serde(skip)]
+    pub own_dir: bool,
     pub id: u64,
     pub url: String,
     pub filename: String,
@@ -314,6 +321,12 @@ pub struct DownloadItem {
     /// all, a stopped queue or the quota pause without this).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
+    /// Failed on the network: when it is tried again by itself (unix
+    /// seconds, 0 = not), and how many such tries it had (app/repair.rs).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub retry_at: i64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub retry_n: u32,
     /// A stream fetched in fragments (HLS/DASH) has no size until it is
     /// done: its size guessed from the fragments so far, for the bar, the
     /// "~" size and the time left. Display only, never decides completion.
@@ -533,6 +546,7 @@ impl DownloadItem {
     pub fn new(id: u64, url: String, filename: String, save_dir: String, connections: usize) -> Self {
         let filename = fit_name_to_folder(&save_dir, &filename);
         Self {
+            own_dir: false,
             id,
             url,
             filename,
@@ -569,6 +583,8 @@ impl DownloadItem {
             checksum_repaired: false,
             prefetch: false,
             held: false,
+            retry_at: 0,
+            retry_n: 0,
             est_total: None,
             priority: 0,
             start_at: String::new(),
@@ -697,6 +713,9 @@ pub struct SiteRule {
     /// Save its files in this folder ("" = where they would go).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub folder: String,
+    /// The quality its videos get ("1080p") when none was picked.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quality: String,
 }
 
 impl SiteRule {
@@ -730,6 +749,15 @@ pub fn save_site_rules(v: &[SiteRule]) {
     if let (Some(p), Ok(json)) = (site_rules_path(), serde_json::to_string_pretty(v)) {
         let _ = atomic_write(&p, json.as_bytes());
     }
+}
+
+/// The same folder, however it is written (Windows ignores case).
+pub fn same_folder(a: &str, b: &str) -> bool {
+    let n = |s: &str| {
+        let s = s.trim().replace('\\', "/").trim_end_matches('/').to_string();
+        if cfg!(windows) { s.to_lowercase() } else { s }
+    };
+    n(a) == n(b)
 }
 
 /// The host as typed: "https://www.Example.com/x" -> "www.example.com".
@@ -2261,8 +2289,14 @@ pub fn append_to_queue(item: &mut DownloadItem) -> AppendResult {
         item.url = inner;
     }
     // Settings → Site rules: this site's files have their own folder.
-    if let Some(f) = site_rule(&item.url).map(|r| r.folder).filter(|f| !f.trim().is_empty()) {
-        item.save_dir = f.trim().to_string();
+    // (the page's site counts, not only the server that keeps the file).
+    if let Some(r) = crate::places::rule(&item.url, &item.page()) {
+        if !item.own_dir && !r.folder.trim().is_empty() {
+            item.save_dir = r.folder.trim().to_string();
+        }
+        if item.quality_pref.is_empty() && !r.quality.is_empty() && crate::app::has_qualities(&item.url) {
+            item.quality_pref = r.quality.clone();
+        }
     }
     item.filename = fit_name_to_folder(&item.save_dir, &item.filename);
     let _guard = fs_lock("queue");

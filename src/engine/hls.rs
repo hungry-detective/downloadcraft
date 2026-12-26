@@ -389,6 +389,7 @@ pub(crate) async fn download_hls(
             _ => return Err(e),
         },
     };
+    mutex_guard(&shared.subs).extend(subtitles::in_master(&text, &pl_url));
     let external_audio = hls_external_audio(&text);
     if external_audio || text.contains("#EXT-X-BYTERANGE") || text.contains("BYTERANGE=") {
         if external_audio { shared.expects_audio.store(true, Ordering::SeqCst); }
@@ -409,6 +410,11 @@ pub(crate) async fn download_hls(
             .error_for_status()
             .map_err(|e| anyhow!("variant HTTP: {e}"))?;
         text = plain_text(r).await.map_err(|e| anyhow!("variant read: {e}"))?;
+    }
+    if let Some((from, to)) = opts.part.filter(|_| text.contains("#EXT-X-ENDLIST")) {
+        let (kept, begins) = phone_part::only_pieces(&text, from, to);
+        text = kept;
+        shared.part_from.store((begins * 1000.0) as u64, Ordering::SeqCst);
     }
     if text.contains("#EXT-X-ENDLIST") {
         let seconds: f64 = text.lines().filter_map(|l| l.trim().strip_prefix("#EXTINF:")

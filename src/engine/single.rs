@@ -10,6 +10,17 @@ use super::*;
 /// fixture and googlevideo SABR edges).
 pub(crate) const STRICT_PART_MAX: u64 = 2 * 1024 * 1024;
 
+/// The wait before the next try. A cut after real progress reconnects almost
+/// at once (a second's pause was longer than the pieces of a server that cuts
+/// often); one that brings little each time is left alone for a moment.
+fn wait_after(stalled: u32, gained: u64) -> std::time::Duration {
+    if stalled == 0 && gained >= 1 << 20 {
+        std::time::Duration::from_millis(20)
+    } else {
+        std::time::Duration::from_secs(1 << stalled.min(4))
+    }
+}
+
 /// Classify a retryable attempt error for the end-of-download summary
 /// (cuts vs stalls vs restarts), so the log tells the user what the
 /// server actually kept doing instead of just the last error.
@@ -201,7 +212,7 @@ pub(crate) async fn single_stream(
                 if stalled >= max_retries || attempt >= max_retries * 20 {
                     return Err(with_attempt_summary(e, attempt, cuts, stalls, restarts));
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(1 << stalled.min(4))).await;
+                tokio::time::sleep(wait_after(stalled, len_after.saturating_sub(len_before))).await;
             }
         }
     }
@@ -616,7 +627,7 @@ pub(crate) async fn chunked_stream(
                 if stalled >= max_retries || attempt >= max_retries * 30 {
                     return Err(with_attempt_summary(e, attempt, cuts, stalls, restarts));
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(1 << stalled.min(4))).await;
+                tokio::time::sleep(wait_after(stalled, len_after.saturating_sub(len_before))).await;
             }
         }
     }

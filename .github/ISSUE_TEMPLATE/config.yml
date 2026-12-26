@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Help page
+    url: https://github.com/hungry-detective/downloadcraft/blob/master/docs/HELP.md
+    about: Answers to common questions

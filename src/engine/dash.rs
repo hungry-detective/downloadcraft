@@ -629,6 +629,7 @@ pub async fn download_dash(
             xml_attr(&xml[p..q.min(xml.len())], "mediaPresentationDuration")
         })
         .and_then(|d| parse_pt_duration(&d));
+    mutex_guard(&shared.subs).extend(subtitles::in_mpd(&xml, manifest_url));
     let (videos, audios) = parse_mpd(&xml)?;
     if let Some(seconds) = mpd_dur.filter(|d| d.is_finite() && *d > 0.0) {
         let _ = shared.expected_duration.compare_exchange(0, seconds.round().max(1.0) as u64, Ordering::SeqCst, Ordering::SeqCst);

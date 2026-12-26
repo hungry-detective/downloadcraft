@@ -439,6 +439,11 @@ impl CraftApp {
             }
             RowAct::Convert(kind) => self.convert(id, kind),
             RowAct::RefreshAddress => self.open_refresh(id, None),
+            RowAct::FixIt => {
+                for i in if bulk { sel } else { vec![id] } {
+                    self.fix_row(i);
+                }
+            }
         }
     }
 

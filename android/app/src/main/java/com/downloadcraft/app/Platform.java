@@ -199,6 +199,8 @@ public final class Platform {
                 case "downloads_dir": return downloadsDir(ctx);
                 case "ask_permissions": return askPermissions(ctx);
                 case "mux": return muxOrConvert(a[0], a[1], a[2]);
+                case "cut": return cut(a[0], a[1], a[2], a[3], Double.parseDouble(a[4]), Double.parseDouble(a[5]));
+                case "cut_stop": stopCuts.add(a[0]); return "";
                 case "to_pcm": return toPcm(a[0], a[1]);
                 case "to_aac": return toAac(a[0], a[1]);
                 case "native_dir": return ctx.getApplicationInfo().nativeLibraryDir;
@@ -773,6 +775,115 @@ public final class Platform {
         if (err[0] != null) return "error: " + err[0];
         if (!finished) return "error: took too long";
         synchronized (out.text) { return out.text.toString(); }
+    }
+
+    private static final java.util.Set<String> stopCuts = java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+
+    /**
+     * Copies {@code from}..{@code to} (seconds) of a video, with its sound in
+     * a file of its own or in the same one, into {@code out}. Files or links;
+     * {@code headers} (JSON) go to the server. Nothing is made anew, so it
+     * starts at the last whole picture before {@code from}. "" when it worked.
+     */
+    static String cut(String video, String audio, String out, String headers, double from, double to) {
+        MediaMuxer muxer = null;
+        List<MediaExtractor> all = new ArrayList<>();
+        stopCuts.remove(out);
+        try {
+            java.util.Map<String, String> head = new java.util.HashMap<>();
+            if (!headers.isEmpty()) {
+                org.json.JSONObject o = new org.json.JSONObject(headers);
+                for (java.util.Iterator<String> k = o.keys(); k.hasNext(); ) {
+                    String n = k.next();
+                    head.put(n, o.getString(n));
+                }
+            }
+            String[] inputs = audio.isEmpty() ? new String[]{video} : new String[]{video, audio};
+            List<String> mimes = new ArrayList<>();
+            // One extractor a track: each is sought and read by itself.
+            for (int k = 0; k < inputs.length; k++) {
+                for (String want : inputs.length == 1 ? new String[]{"video/", "audio/"} : new String[]{k == 0 ? "video/" : "audio/"}) {
+                    MediaExtractor ex = new MediaExtractor();
+                    all.add(ex);
+                    if (inputs[k].startsWith("http")) ex.setDataSource(inputs[k], head);
+                    else ex.setDataSource(inputs[k]);
+                    boolean found = false;
+                    for (int t = 0; t < ex.getTrackCount() && !found; t++) {
+                        String mime = ex.getTrackFormat(t).getString(MediaFormat.KEY_MIME);
+                        if (mime == null || !mime.startsWith(want)) continue;
+                        ex.selectTrack(t);
+                        mimes.add(mime);
+                        found = true;
+                    }
+                    if (!found) {
+                        all.remove(ex);
+                        ex.release();
+                    }
+                }
+            }
+            if (all.isEmpty()) return "error: no picture or sound found";
+            // A stream's pieces may keep the clock of the whole video.
+            long first = Math.max(0, all.get(0).getSampleTime());
+            long a = (long) (from * 1e6) + first, b = (long) (to * 1e6) + first;
+            long start = a;
+            for (int i = 0; i < all.size(); i++) {
+                MediaExtractor ex = all.get(i);
+                ex.seekTo(i == 0 ? a : start, i == 0 ? MediaExtractor.SEEK_TO_PREVIOUS_SYNC : MediaExtractor.SEEK_TO_CLOSEST_SYNC);
+                if (i == 0) start = Math.max(0, ex.getSampleTime());
+            }
+            boolean webm = mimes.get(0).contains("vp8") || mimes.get(0).contains("vp9") && mimes.size() > 1 && mimes.get(1).contains("opus") && android.os.Build.VERSION.SDK_INT < 29;
+            muxer = new MediaMuxer(out, webm ? MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM : MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            int[] dst = new int[all.size()];
+            for (int i = 0; i < dst.length; i++) dst[i] = muxer.addTrack(all.get(i).getTrackFormat(all.get(i).getSampleTrackIndex() < 0 ? 0 : all.get(i).getSampleTrackIndex()));
+            muxer.start();
+            ByteBuffer buf = ByteBuffer.allocate(8 << 20);
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            boolean[] ended = new boolean[dst.length];
+            long written = 0;
+            while (true) {
+                if (stopCuts.remove(out)) return "error: stopped by you";
+                int pick = -1;
+                long best = Long.MAX_VALUE;
+                for (int i = 0; i < dst.length; i++) {
+                    if (ended[i]) continue;
+                    long t = all.get(i).getSampleTime();
+                    // Pictures may come a little out of order (B-frames).
+                    if (t < 0 || t > b + (i == 0 ? 200000 : 0)) ended[i] = true;
+                    else if (t < best) {
+                        best = t;
+                        pick = i;
+                    }
+                }
+                if (pick < 0) break;
+                MediaExtractor ex = all.get(pick);
+                buf.clear();
+                int size = ex.readSampleData(buf, 0);
+                if (size < 0) {
+                    ended[pick] = true;
+                    continue;
+                }
+                long t = ex.getSampleTime();
+                if (t <= b && t >= start) {
+                    info.set(0, size, t - start, (ex.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_SYNC) != 0 ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
+                    muxer.writeSampleData(dst[pick], buf, info);
+                    written++;
+                }
+                ex.advance();
+            }
+            if (written == 0) return "error: the video ends before the part starts";
+            muxer.stop();
+            return "";
+        } catch (Throwable e) {
+            return "error: " + e;
+        } finally {
+            for (MediaExtractor ex : all) ex.release();
+            if (muxer != null) {
+                try {
+                    muxer.release();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
     }
 
     static String mux(String video, String audio, String out) {

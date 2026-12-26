@@ -7,7 +7,7 @@
   // Must match manifest version + background.js EXT_VER. The background
   // rejects messages from any other version with a "reload this tab"
   // error, so a stale script can never fail mysteriously.
-  const EXT_VER = "0.11.58";
+  const EXT_VER = "0.11.59";
   // Promise-style calls (the `await api.*` one below) go through this handle
   // so one file serves both engines: Firefox exposes the promise-returning
   // `browser` namespace, Chrome only has `chrome` (promise-capable under MV3).
@@ -3413,6 +3413,22 @@
       tip: dcT("chipRecordTip", "Record this video as it plays: only the player's picture and sound (no mouse, no buttons), saved as MP4"),
       send: () => { try { api.hide(); } catch (e) {} startRecording(document.querySelector("video.html5-main-video") || biggestVideo()); },
     });
+    // The video is part of a playlist: all of it, with ticks (a mix made for
+    // the viewer, "RD…", has no page of its own).
+    const listId = new URLSearchParams(location.search).get("list") || "";
+    if (/^(?!RD|UL|LL$|WL$)[\w-]{5,}$/.test(listId)) {
+      api.addChip({
+        label: "☰ " + dcT("chipPlaylist", "Playlist"),
+        tip: dcT("chipPlaylistTip", "Download the whole playlist: a window shows all its videos with ticks, one quality for all"),
+        send: () => {
+          try { api.hide(); } catch (e) {}
+          toast(dcT("playlistReading", "Reading the playlist… a window opens."), { kind: "info" });
+          chrome.runtime.sendMessage({ type: "playlist", url: "https://www.youtube.com/playlist?list=" + listId }).then((r) => {
+            if (!r || !r.ok) toast((r && r.error) || "Download Craft did not answer. Is it installed and up to date?");
+          }).catch(() => {});
+        },
+      });
+    }
     api.addChip({
       label: "✂ " + dcT("chipPart", "Part"),
       tip: dcT("chipPartTip", "Download only a part of this video (From–To), cut exactly"),

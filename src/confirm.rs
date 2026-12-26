@@ -359,6 +359,8 @@ struct ConfirmApp {
     queue_pick: Option<egui::Pos2>,
     /// The queue the download joins ("" = Main).
     target_queue: String,
+    /// Folder and category switch as the window opened.
+    dir_at_open: (String, bool),
     probe_rx: Option<Receiver<(Option<u64>, Option<String>, Option<(u64, Option<u64>)>)>>,
     rt: Option<std::sync::Arc<tokio::runtime::Runtime>>,
     /// Where the window opens: where the user last left it (issue #27).
@@ -1241,6 +1243,20 @@ impl ConfirmApp {
         });
     }
 
+    /// What was picked here is kept: the category switch (when it was turned),
+    /// and the folder, which becomes an offer after three times.
+    fn keep_choice(&self) {
+        let (dir, by_category) = &self.dir_at_open;
+        if self.remember_path != *by_category {
+            save_remember_category(self.remember_path);
+        }
+        let own = !self.remember_path && !crate::model::same_folder(dir, &self.save_base);
+        let page = if self.page_url.is_empty() { &self.referer } else { &self.page_url };
+        if let Some(o) = crate::places::chose(&self.url, page, &self.save_base, own, &self.quality_pref) {
+            crate::model::send_app_cmd(serde_json::json!({ "id": 0, "action": "place", "site": o.site }));
+        }
+    }
+
     /// The row this dialog describes (name, folder, links and session).
     fn build_item(&self) -> DownloadItem {
         let filename = if self.filename.trim().is_empty() { filename_from_url(&self.url) } else { self.filename.clone() };
@@ -1497,7 +1513,7 @@ impl ConfirmApp {
             }));
             if sent {
                 self.prefetch_id = None;
-                save_remember_category(self.remember_path);
+                self.keep_choice();
                 save_recent_folder(&self.save_base);
                 if start {
                     open_progress_now(id);
@@ -1515,6 +1531,7 @@ impl ConfirmApp {
             self.effective_dir(),
             self.connections,
         );
+        item.own_dir = true;
         item.referer = self.referer.clone();
         item.page_url = self.page_url.clone();
         item.cookie = self.cookie.clone();
@@ -1543,7 +1560,7 @@ impl ConfirmApp {
                 item.total_bytes = Some(len);
                 item.downloaded_bytes = len;
                 let _ = crate::model::record_finished(&mut item);
-                save_remember_category(self.remember_path);
+                self.keep_choice();
                 save_recent_folder(&self.save_base);
                 self.done = true;
                 return;
@@ -1553,7 +1570,7 @@ impl ConfirmApp {
         }
         let id = match crate::model::append_to_queue(&mut item) {
             crate::model::AppendResult::Added(id) => {
-                save_remember_category(self.remember_path);
+                self.keep_choice();
                 save_recent_folder(&self.save_base);
                 id
             }
@@ -1828,7 +1845,19 @@ pub fn run() -> eframe::Result<()> {
         custom_cats: Vec::new(),
         queue_pick: None,
         target_queue: String::new(),
+        dir_at_open: Default::default(),
     };
+    // The site's own folder and quality (Settings → Site rules).
+    if let Some(r) = crate::places::rule(&app.url, if app.page_url.is_empty() { &app.referer } else { &app.page_url }) {
+        if !r.folder.trim().is_empty() {
+            app.save_base = r.folder.trim().to_string();
+            app.remember_path = false;
+        }
+        if app.quality_pref.is_empty() && !r.quality.is_empty() && crate::app::has_qualities(&app.url) {
+            app.quality_pref = r.quality;
+        }
+    }
+    app.dir_at_open = (app.save_base.clone(), app.remember_path);
     // Prefill filename from server when the extension sent none useful.
     // A browser-known size skips probing entirely (server re-probes of
     // media URLs often 403 off-session).

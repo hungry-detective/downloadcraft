@@ -11,7 +11,7 @@ let lastFallbackError = "";
 // Must match manifest version + content.js EXT_VER. Tabs running an older
 // content script are rejected with a "reload the tab" error instead of
 // failing mysteriously (their extension APIs are gone after a reload).
-const EXT_VER = "0.11.58";
+const EXT_VER = "0.11.59";
 
 // Promise-style calls (the `await api.*` ones below) go through this handle so
 // one file serves both engines: Firefox exposes the promise-returning
@@ -319,7 +319,7 @@ async function sendToHost(url, filename, extra) {
       pageUrl: (extra && extra.pageUrl) || null,
       referer: (seenAuth && seenAuth.referer) || (extra && extra.fromRequest && sentReferer) || (extra && extra.referer) || (extra && extra.pageUrl) || null,
       cookie,
-      headers: (seenAuth && Object.keys(seenAuth.headers).length) ? seenAuth.headers : null,
+      headers: withSubtitles(url, (seenAuth && Object.keys(seenAuth.headers).length) ? seenAuth.headers : null),
       mime: (extra && extra.mime) || null,
       size: (extra && extra.size) || null,
       pairUrl: (extra && extra.pairUrl) || null,
@@ -336,6 +336,31 @@ async function sendToHost(url, filename, extra) {
     console.error("[download-craft] native host '" + HOST + "' failed:", lastHostError);
     return false;
   }
+}
+
+// The subtitle files the video's player loaded travel among its headers
+// (the app keeps them and sends them to no server), so that "Save subtitles
+// with videos" works for players that load their own.
+function subtitlesFor(url, lists) {
+  for (const items of lists) {
+    if (!items.some((m) => m.url === url)) continue;
+    const out = [];
+    let room = 3800; // the app takes a header up to 4096
+    for (const m of items) {
+      if (m.kind !== "subtitle" || out.length >= 20) continue;
+      const path = m.url.split(/[?#]/)[0].toLowerCase();
+      // A time line's pictures, or a stream's pieces: not subtitles to keep.
+      if (/(thumb|sprite|preview|storyboard|seek)/.test(path) || /[-_/]\d{2,}\.vtt$/.test(path)) continue;
+      room -= m.url.length + 12;
+      if (room > 0) out.push([m.url, String(m.label || "").slice(0, 40)]);
+    }
+    return out;
+  }
+  return [];
+}
+function withSubtitles(url, headers) {
+  const list = subtitlesFor(url, tabMedia.values());
+  return list.length ? { ...(headers || {}), "x-dc-subtitles": JSON.stringify(list) } : headers;
 }
 
 // What each capture was, so a failure the app reports later can be handed to
@@ -2064,6 +2089,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     if (msg.type === "pageFetchChunk" && typeof msg.id === "string" && sender && sender.tab) {
       return typeof DCBridge !== "undefined" ? DCBridge.relayChunk(msg) : { ok: false };
+    }
+    // A YouTube playlist: the app lists it and opens its "pick links" window.
+    if (msg.type === "playlist" && /^https:\/\/www\.youtube\.com\/playlist\?list=[\w-]+$/.test(msg.url || "")) {
+      const res = await hostSend({ type: "playlist", url: msg.url });
+      return { ok: !!res && res.type === "ok", error: (res && res.error) || null };
     }
     if (msg.type === "captureLink") {
       const cfg = await settings();

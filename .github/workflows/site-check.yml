@@ -1,0 +1,35 @@
+# Once a week: does the released app still download from each kind of place?
+# Free films and test streams only. A failure here is mailed to the owner.
+name: Site check
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * 1"
+permissions:
+  contents: read
+jobs:
+  sites:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: file, url: "https://github.com/hungry-detective/downloadcraft/archive/refs/tags/v0.13.0.zip" }
+          - { name: archive.org, url: "https://archive.org/download/BigBuckBunny_124/Content/big_buck_bunny_720p_surround.mp4" }
+          - { name: HLS stream, url: "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8" }
+          - { name: DASH stream, url: "https://dash.akamaized.net/akamai/bbb_30fps/bbb_30fps.mpd" }
+    steps:
+      - name: Get the released app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R "$GITHUB_REPOSITORY" -p 'DownloadCraft-*-x86_64.AppImage' -O app.AppImage
+          chmod +x app.AppImage
+          sudo apt-get install -y ffmpeg >/dev/null
+      - name: ${{ matrix.name }}
+        run: |
+          mkdir out
+          timeout 900 ./app.AppImage --appimage-extract-and-run get "${{ matrix.url }}" -o out
+          ls -l out
+          test "$(find out -type f -size +100k | wc -l)" -ge 1

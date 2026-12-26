@@ -666,7 +666,7 @@ impl CraftApp {
             return;
         }
         // One video of a playlist: which of the two was meant?
-        if !cfg!(target_os = "android") && crate::engine::video_in_list(self.add_url.trim()).is_some() {
+        if !phone::phone_mode() && crate::engine::video_in_list(self.add_url.trim()).is_some() {
             self.show_add = true;
             self.list_ask = Some(download);
             return;
@@ -753,7 +753,21 @@ impl CraftApp {
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|| crate::model::default_download_dir().to_string_lossy().into_owned());
         }
-        let final_dir = self.save_dir_for(&self.add_file);
+        // The site's own folder (Settings → Site rules), unless another one
+        // was picked here; three picks of one folder offer such a rule.
+        let own_dir = !crate::model::same_folder(&self.add_dir, &self.dir_at_open);
+        self.dir_at_open = self.add_dir.clone();
+        let usual = crate::model::ui_pref_str("save_dir", "");
+        let elsewhere = !usual.is_empty() && !crate::model::same_folder(&self.add_dir, &usual);
+        let mut final_dir = self.save_dir_for(&self.add_file);
+        match crate::places::rule(self.add_url.trim(), &self.add_page).map(|r| r.folder).filter(|f| !f.trim().is_empty() && !own_dir) {
+            Some(f) => final_dir = f.trim().to_string(),
+            None => {
+                if let Some(o) = crate::places::chose(self.add_url.trim(), &self.add_page, &self.add_dir, own_dir || elsewhere, &quality_full) {
+                    notify_place(&o);
+                }
+            }
+        }
         let mut id = match existing {
             Some(pos) => {
                 // Refresh the dead row in place (same id): drop any stale
@@ -778,6 +792,7 @@ impl CraftApp {
             final_dir,
             self.add_conns,
         );
+        item.own_dir = true;
         item.referer = self.add_referer.clone();
         item.page_url = std::mem::take(&mut self.add_page);
         item.thumb = std::mem::take(&mut self.add_thumb);

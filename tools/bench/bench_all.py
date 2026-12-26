@@ -12,7 +12,7 @@ used Chrome DevTools); a watcher presses IDM's Start Download when its
 window opens. Each case runs RUNS times (3); the middle run counts. Every
 file up to 300 MB is checked byte for byte against the original.
 """
-import hashlib, json, os, random, statistics, subprocess, sys, time
+import hashlib, json, os, statistics, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FILES = os.path.join(HERE, "files")
@@ -24,9 +24,10 @@ CLICK = os.path.join(HERE, "idm_click.ps1")
 # command line with `--cli` (MDM_EXE overrides the path).
 MDM = os.environ.get("MDM_EXE", os.path.join(HERE, "..", "..", "misterdownloadmanager-sourcec", "target", "release", "misterdownloadmanager.exe"))
 DL = os.path.join(os.environ.get("USERPROFILE", HERE), "Downloads")
-BASE = "http://127.0.0.1:8765/"
+BASE = os.environ.get("BASE", "http://127.0.0.1:8765/")
 RUNS = int(os.environ.get("RUNS", "3"))
 APPS = (os.environ.get("APPS") or "dc,one,idm").split(",")
+ONLY = (os.environ.get("CASES") or "big,capped,small,drops").split(",")
 CASES = [
     ("big", "file1g", "", "1 GB file"),
     ("capped", "file300m", "?rate=4194304", "300 MB, each connection capped at 4 MB/s"),
@@ -114,7 +115,7 @@ def run_dc(url, dest, size):
 def run_mdm(url, dest, size):
     # The same 8 connections as Download Craft and IDM; done when the whole
     # file is under its name and let go of.
-    p = subprocess.Popen([MDM, "--cli", "get", url, "-o", dest, "-c", "8"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    p = subprocess.Popen(([MDM, "get"] if "cli" in os.path.basename(MDM).lower() else [MDM, "--cli", "get"]) + [url, "-o", dest, "-c", "8"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     done = None
     while done is None and p.poll() is None:
         try:
@@ -162,6 +163,8 @@ def main():
     res_path = os.path.join(HERE, os.environ.get("RESULTS", "results.json"))
     R = json.load(open(res_path)) if os.path.exists(res_path) else {}
     for key, stem, query, label in CASES:
+        if key not in ONLY:
+            continue
         src = os.path.join(FILES, stem + ".bin")
         size = os.path.getsize(src)
         # Read through once: the server then serves it from memory for
@@ -171,21 +174,25 @@ def main():
         want = sha(src) if size <= (300 << 20) else None
         row = R.setdefault(key, {})
         row["label"] = label
-        for app in APPS:
-            times = []
-            for i in range(RUNS):
-                name = f"{stem}__{app}{key}{i}{random.randint(1000, 9999)}.bin"
+        # In turns, not one program after the other: a busy moment of the PC
+        # then hits both.
+        took = {app: [] for app in APPS}
+        for i in range(RUNS):
+            for app in APPS:
+                name = f"{stem}__{app}{key}{i}{time.time_ns() // 1000000}.bin"
                 dest = os.path.join(DL if app == "idm" else OUT, name)
                 done = RUN[app](BASE + name + query, dest, size)
                 start = first_request(name)
                 ok = done is not None and start is not None and (want is None or sha(dest) == want)
-                times.append(round(done - start, 3) if ok else None)
-                print(key, app, i, times[-1], flush=True)
-                time.sleep(1.0)
+                took[app].append(round(done - start, 3) if ok else None)
+                print(key, app, i, took[app][-1], flush=True)
+                time.sleep(float(os.environ.get("REST", "1")))
                 try:
                     os.remove(dest)
                 except OSError:
                     pass
+        for app in APPS:
+            times = took[app]
             good = [x for x in times if x is not None]
             row[app] = times
             row[app + "_median"] = statistics.median(good) if good else None

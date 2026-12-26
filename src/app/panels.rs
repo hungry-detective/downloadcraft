@@ -1061,6 +1061,8 @@ impl CraftApp {
                                 }
                                 for id in &ids {
                                     let id = *id;
+                                    let fixing = self.fixing(id);
+                                    let (can_fix, again) = self.downloads.iter().find(|d| d.id == id).map_or((false, None), |d| (self.can_fix(d), repair::again_short(d)));
                                     let (sel, fname, cat, size_s, prog, spd, eta, date, st, preparing, sized) = {
                                         let d = self
                                             .downloads
@@ -1176,6 +1178,16 @@ impl CraftApp {
                                     }
                                     // Classic: the status as plain words (a
                                     // percentage while unfinished).
+                                    SortCol::Status if fixing || again.is_some() => {
+                                        let text = again.clone().unwrap_or_else(|| format!("{}…", crate::i18n::t("Fixing")));
+                                        status_dot_at(&p, crect, &text, pl().primary);
+                                    }
+                                    SortCol::Status if can_fix => {
+                                        let word = if classic_list { "Error" } else { "Failed" };
+                                        if let Some(r) = failed_cell(&p, crect, crate::i18n::t(word), pl().fail, &self.man) {
+                                            self.hits.push((HitKind::CtxItem(RowAct::FixIt, id), r.intersect(view)));
+                                        }
+                                    }
                                     SortCol::Status if classic_list => {
                                         let (text, col) = match &st {
                                             Status::Completed => ("Complete".to_string(), pl().txt),

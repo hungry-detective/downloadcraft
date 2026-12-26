@@ -350,6 +350,7 @@ impl CraftApp {
                     (DET_PROPS, _) => RowAct::Details,
                     (_, Some(Status::Completed)) => RowAct::OpenFile,
                     (_, Some(Status::Downloading)) => RowAct::ShowProgress,
+                    (_, Some(Status::Failed(_))) => RowAct::FixIt,
                     _ => RowAct::Resume,
                 };
                 self.do_row_act(act, id);
@@ -894,6 +895,9 @@ impl CraftApp {
             Self::pel_fact(ui, crate::i18n::t("Added"), &d.created_at.format("%b %d %H:%M").to_string());
             if let Status::Failed(e) = &d.status {
                 ui.add(egui::Label::new(egui::RichText::new(e).font(f(BODY)).color(pl().error)).wrap());
+                if let Some(t) = repair::again_in(&d) {
+                    ui.add(egui::Label::new(egui::RichText::new(t).font(f(BODY)).color(quiet())).wrap());
+                }
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -902,6 +906,8 @@ impl CraftApp {
                 crate::i18n::t("Open")
             } else if running {
                 crate::i18n::t("Progress")
+            } else if self.can_fix(&d) {
+                crate::i18n::t("Fix it")
             } else {
                 crate::i18n::t("Start")
             };
@@ -1222,14 +1228,24 @@ impl CraftApp {
                     let running = matches!(d.status, Status::Downloading);
                     let sized = d.total_bytes.or(d.est_total).is_some_and(|t| t > 0);
                     let text = match &d.status {
-                        Status::Completed | Status::Failed(_) => word.clone(),
+                        Status::Failed(_) if self.fixing(id) => format!("{}…", crate::i18n::t("Fixing")),
+                        Status::Completed => word.clone(),
                         Status::Downloading if phase.is_some() => phase.clone().unwrap_or_default(),
                         _ if sized && prog > 0.0 => format!("{:.1}%", prog * 100.0),
                         _ if d.downloaded_bytes > 0 => format_bytes(d.downloaded_bytes),
                         _ => word.clone(),
                     };
                     let c3 = cell(3);
-                    put(p, c3.left() + 8.0, cy, &text, fs(BODY), word_c, c3.width() - 10.0);
+                    // A failed row that can be repaired: the button says it
+                    // all, or a clock and the time of the next try.
+                    let fixable = d.retry_at == 0 && self.can_fix(d) && !self.fixing(id);
+                    let again = repair::again_time(d).filter(|_| !self.fixing(id));
+                    if let Some(t) = &again {
+                        pel_glyph(p, egui::pos2(c3.left() + 15.0, cy), "wait", accent());
+                        put(p, c3.left() + 28.0, cy, t, fs(BODY), accent(), c3.width() - 30.0);
+                    } else if !fixable {
+                        put(p, c3.left() + 8.0, cy, &text, fs(BODY), word_c, c3.width() - 10.0);
+                    }
                     if prog > 0.0 && !matches!(d.status, Status::Completed) {
                         let x = smooth_frac(ui.ctx(), id, prog).clamp(0.0, 1.0);
                         let full = egui::Rect::from_min_max(egui::pos2(c3.left() + 8.0, rr.bottom() - 4.5), egui::pos2(c3.right() - 8.0, rr.bottom() - 2.5));
@@ -1249,6 +1265,13 @@ impl CraftApp {
                     self.list_view = Some(view);
                     self.name_cells.push((id, cell(0).intersect(view)));
                     self.hits.push((HitKind::Row(id), rr.intersect(view)));
+                    if fixable {
+                        let w = (crate::shaped::width(p, crate::i18n::t("Fix it"), &egui::FontId::proportional(10.5)) + 24.0).min(c3.width() - 8.0);
+                        let room = egui::Rect::from_min_size(egui::pos2(c3.left() + 4.0, c3.top()), egui::vec2(w, c3.height()));
+                        if let Some(r) = failed_cell(p, room, "", pl().error, &self.man) {
+                            self.hits.push((HitKind::CtxItem(RowAct::FixIt, id), r.intersect(view)));
+                        }
+                    }
                 }
             });
     }

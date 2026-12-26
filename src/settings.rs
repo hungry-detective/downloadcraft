@@ -1127,6 +1127,24 @@ struct SettingsApp {
     older_ask: String,
 }
 
+/// "Save subtitles with videos" and its languages (the same setting on the
+/// Downloads page and under Plugins, YouTube).
+fn subtitle_rows(ui: &mut Ui, s: &mut Settings, at: &str) {
+    switch_row(
+        ui,
+        &format!("subtitles_{at}"),
+        &mut s.subtitles,
+        "Save subtitles with videos",
+        "A video that has subtitles gets them in a file beside it (Film.en.srt), which video players show by themselves. Works for YouTube, streams and players that load their own subtitles.",
+    );
+    if s.subtitles {
+        let mut c = field_row(ui, &format!("sub_langs_{at}"), "Languages", None, Some("Language codes, comma separated: en, bn, hi. \"all\" takes every one."));
+        let w = c.available_width();
+        input_box(&mut c, &format!("sub_langs_in_{at}"), &mut s.subtitle_langs, w, true, false, "en.*");
+    }
+}
+
+
 /// Probe the helper, and optionally re-download it first, off the UI thread.
 /// ffmpeg is asked in the same pass (it also runs a process).
 fn ytdlp_probe(
@@ -3757,6 +3775,20 @@ fn send_to_ui(ui: &mut Ui) {
 
 /// Settings → Site rules: a list of sites, and the chosen one's fields
 /// (saved as they change). Used by both Settings looks.
+/// The offers, read from disk every two seconds (not each frame).
+fn site_offers(ui: &mut Ui) -> Vec<crate::places::Offer> {
+    let id = egui::Id::new("site_offers");
+    let now = ui.input(|i| i.time);
+    if let Some((at, list)) = ui.data(|d| d.get_temp::<(f64, Vec<crate::places::Offer>)>(id)) {
+        if now - at < 2.0 {
+            return list;
+        }
+    }
+    let list = crate::places::offers();
+    ui.data_mut(|d| d.insert_temp(id, (now, list.clone())));
+    list
+}
+
 fn site_rules_ui(ui: &mut Ui) {
     let mut rules = crate::model::site_rules();
     let before = rules.clone();
@@ -3764,6 +3796,19 @@ fn site_rules_ui(ui: &mut Ui) {
     let mut sel: Option<usize> = ui.data(|d| d.get_temp(sel_id)).flatten().filter(|i: &usize| *i < rules.len());
     ui.label(egui::RichText::new("Each site's own settings, for its subdomains too. Empty fields keep the normal ones.").small().weak());
     ui.add_space(4.0);
+    // Three downloads of one site in one folder: a rule on offer.
+    for o in site_offers(ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(format!("{}  \u{2192}  {}", o.site, o.folder)).small());
+            let (yes, no) = (ui.small_button("Always").clicked(), ui.small_button("No").clicked());
+            if yes || no {
+                crate::places::answer(&o, yes);
+                rules = crate::model::site_rules();
+                ui.data_mut(|d| d.remove::<(f64, Vec<crate::places::Offer>)>(egui::Id::new("site_offers")));
+            }
+        });
+    }
+    let before = if rules == before { before } else { rules.clone() };
     ui.horizontal(|ui| {
         if ui.button("+ Add site").clicked() {
             rules.push(crate::model::SiteRule { host: "example.com".into(), ..Default::default() });
@@ -3803,6 +3848,9 @@ fn site_rules_ui(ui: &mut Ui) {
             }
             if !r.folder.is_empty() {
                 bits.push("own folder".into());
+            }
+            if !r.quality.is_empty() {
+                bits.push(r.quality.clone());
             }
             let text = if bits.is_empty() { r.host.clone() } else { format!("{}  \u{b7}  {}", r.host, bits.join(", ")) };
             if ui.selectable_label(sel == Some(i), text).clicked() {
@@ -3850,6 +3898,9 @@ fn site_rules_ui(ui: &mut Ui) {
                     r.folder = f.to_string_lossy().to_string();
                 }
             });
+            ui.end_row();
+            ui.label("Quality");
+            ui.add(egui::TextEdit::singleline(&mut r.quality).desired_width(90.0).hint_text("normal"));
             ui.end_row();
             ui.label("");
             ui.checkbox(&mut r.ignore_certs, "Ignore this site's certificate errors");
@@ -7089,6 +7140,17 @@ impl SettingsApp {
             if slider_row(&mut c, "retries", &mut retries, 1.0, 20.0) {
                 s.max_retries = retries.round() as u32;
             }
+            ui.add_space(6.0);
+            let mut again = crate::model::ui_pref_bool("auto_retry", true);
+            if switch_row(
+                ui,
+                "auto_retry",
+                &mut again,
+                "Try failed downloads again by itself",
+                "A download that the internet or a busy server cut off goes on by itself, first after 15 seconds, then later and later, up to 8 times. It waits while the internet is off. Links that are gone and files that need a sign-in are not tried again: use \"Fix it\" on them.",
+            ) {
+                crate::model::ui_pref_set_bool("auto_retry", again);
+            }
         });
 
         // ---- On completion ----
@@ -7118,6 +7180,8 @@ impl SettingsApp {
                 &mut s.finish_action,
             );
             ui.add_space(8.0);
+            subtitle_rows(ui, s, "done");
+            ui.add_space(6.0);
             let mut test = crate::model::ui_pref_bool("test_archives", true);
             if switch_row(
                 ui,
@@ -7247,12 +7311,7 @@ impl SettingsApp {
                 crate::model::ui_pref_set_bool("embed_meta", embed);
             }
             ui.add_space(4.0);
-            checkbox(ui, &mut s.subtitles, "Save subtitles next to the video", 14.0, 11.5, true);
-            if s.subtitles {
-                let mut c = field_row(ui, "sub_langs", "Languages", None, Some("yt-dlp language codes, comma separated: en.*, bn, all"));
-                let w = c.available_width();
-                input_box(&mut c, "sub_langs_in", &mut s.subtitle_langs, w, true, false, "en.*");
-            }
+            subtitle_rows(ui, s, "yt");
             ui.add_space(10.0);
             // The heading sits with the choice it names.
             sec_head(ui, "Which engine goes first");

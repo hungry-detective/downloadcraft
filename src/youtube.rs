@@ -817,6 +817,9 @@ pub async fn resolve(
     resolve_within(client, opts, page_url, shared, Duration::from_secs(60)).await
 }
 
+/// The captions a video's page listed, from `read` to `resolve_within`.
+static CAPTIONS: std::sync::Mutex<Option<HashMap<String, Vec<crate::engine::subtitles::Track>>>> = std::sync::Mutex::new(None);
+
 /// [`resolve`] with its own limit for reading the page: on a busy network a
 /// second try gets longer.
 pub async fn resolve_within(
@@ -835,6 +838,9 @@ pub async fn resolve_within(
         .await
         .map_err(|_| anyhow!("reading the page took too long"))??;
     let (hit, wait) = read;
+    if let Some(list) = CAPTIONS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&id)) {
+        *shared.subs.lock().unwrap_or_else(|e| e.into_inner()) = list;
+    }
     if wait > MOST_AD_WAIT {
         return Err(anyhow!("the video plays a {wait}s ad first"));
     }
@@ -1101,6 +1107,10 @@ async fn read(client: &reqwest::Client, opts: &EngineOpts, id: &str) -> Result<(
         return Err(anyhow!("a live stream"));
     }
     remember_sizes(id, &player);
+    let list = crate::engine::subtitles::in_youtube(&player);
+    if !list.is_empty() {
+        CAPTIONS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id.to_string(), list);
+    }
     let streams_at = |at: &str| -> Vec<Format> {
         formats_in(player.pointer(at).and_then(Value::as_array).into_iter().flatten())
     };

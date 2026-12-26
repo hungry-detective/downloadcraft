@@ -142,6 +142,10 @@ pub(crate) fn cover(p: &egui::Painter, tex: &egui::TextureHandle, tile: Rect) {
 
 #[derive(Default)]
 pub(crate) struct Phone {
+    /// A playlist waiting to be picked from (phone_more.rs).
+    pub(crate) list: Option<phone_more::PhoneList>,
+    /// "Only a part" is open in the Add sheet.
+    part: bool,
     /// When `phone_only_tick` last ran.
     pub(crate) ticked: Option<Instant>,
     /// Finished files being copied to a card or USB drive (to_card.rs).
@@ -181,7 +185,7 @@ pub(crate) struct Phone {
     searching: bool,
     search: String,
     /// The add sheet is up.
-    adding: bool,
+    pub(super) adding: bool,
     add_link: String,
     add_name: String,
     add_error: String,
@@ -200,7 +204,7 @@ pub(crate) struct Phone {
     /// Asked "Delete the file too?" for this download.
     confirm_delete: Option<u64>,
     /// When the open sheet appeared (its slide-in).
-    sheet_since: f64,
+    pub(super) sheet_since: f64,
     /// Put the cursor in the add sheet's link box once it is drawn.
     focus_link: bool,
     /// The ⋮ menu's sheet is up.
@@ -373,7 +377,7 @@ fn link_color(l: crate::sendto::Link) -> Color32 {
     }
 }
 
-fn wrapped(ui: &egui::Ui, text: &str, size: f32, color: Color32, width: f32, rows: usize) -> Txt {
+pub(super) fn wrapped(ui: &egui::Ui, text: &str, size: f32, color: Color32, width: f32, rows: usize) -> Txt {
     if crate::shaped::needs_shaping(text) {
         crate::fonts::ensure_text(ui.ctx(), text);
         return shaped_lines(ui, text, size, width, rows);
@@ -387,7 +391,7 @@ fn wrapped(ui: &egui::Ui, text: &str, size: f32, color: Color32, width: f32, row
 }
 
 #[derive(Clone, Copy)]
-enum Glyph {
+pub(super) enum Glyph {
     Plus,
     Minus,
     Search,
@@ -472,7 +476,7 @@ fn tab_icon(p: &egui::Painter, r: Rect, f: PhoneFilter, c: Color32) {
 }
 
 /// Small line icons drawn to the 24-unit grid of `dm_icon`.
-fn glyph(p: &egui::Painter, r: Rect, g: Glyph, c: Color32) {
+pub(super) fn glyph(p: &egui::Painter, r: Rect, g: Glyph, c: Color32) {
     let s = r.width().min(r.height()) / 24.0;
     let o = r.center() - vec2(12.0 * s, 12.0 * s);
     let m = |x: f32, y: f32| pos2(o.x + x * s, o.y + y * s);
@@ -725,7 +729,7 @@ fn icon_button(ui: &mut egui::Ui, rect: Rect, id: egui::Id, g: Glyph, fg: Color3
 }
 
 /// A pill button; `primary` fills it with the accent. True when tapped.
-fn pill(ui: &mut egui::Ui, rect: Rect, id: egui::Id, text: &str, primary: bool, danger: bool) -> bool {
+pub(super) fn pill(ui: &mut egui::Ui, rect: Rect, id: egui::Id, text: &str, primary: bool, danger: bool) -> bool {
     let r = ui.interact(rect, id, Sense::click());
     let p = ui.painter();
     let radius = CornerRadius::same((rect.height() / 2.0) as u8);
@@ -752,7 +756,7 @@ fn tool_pill(ui: &mut egui::Ui, rect: Rect, id: egui::Id, g: Glyph, text: &str) 
 }
 
 /// A row in a menu sheet: an icon and a label. True when tapped.
-fn menu_row(ui: &mut egui::Ui, id: &str, g: Glyph, text: &str, danger: bool) -> bool {
+pub(super) fn menu_row(ui: &mut egui::Ui, id: &str, g: Glyph, text: &str, danger: bool) -> bool {
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
     let p = ui.painter();
     if r.is_pointer_button_down_on() {
@@ -868,7 +872,10 @@ fn status_line(d: &DownloadItem) -> String {
             Some(b) => format!("Done · {} · {}", size(b), d.created_at.format("%b %-d, %H:%M")),
             None => "Done".to_string(),
         },
-        Status::Failed(e) => format!("Failed · {}", friendly_error(e)),
+        Status::Failed(e) => match super::repair::again_in(d) {
+            Some(t) => format!("{t} · {}", friendly_error(e)),
+            None => format!("Failed · {}", friendly_error(e)),
+        },
         _ => card_facts(d, None, None).0,
     }
 }
@@ -1021,14 +1028,14 @@ fn os_share(path: &std::path::Path) {
     open_path(path, true);
 }
 
-fn os_browser(url: &str) {
+pub(super) fn os_browser(url: &str) {
     #[cfg(target_os = "android")]
     crate::android::open_browser(url);
     #[cfg(not(target_os = "android"))]
     crate::platform::open_url(if url.is_empty() { "https://www.google.com/" } else { url });
 }
 
-fn clip_text() -> String {
+pub(super) fn clip_text() -> String {
     arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok()).unwrap_or_default()
 }
 
@@ -1192,6 +1199,10 @@ impl CraftApp {
             self.phone_add_sheet(ctx);
         } else if self.login_dlg.is_some() {
             self.phone_login_sheet(ctx);
+        } else if self.phone.list.is_some() {
+            self.phone_list_sheet(ctx);
+        } else if self.refresh_dlg.is_some() {
+            self.phone_refresh_sheet(ctx);
         } else if self.phone.pcs {
             self.phone_pcs_sheet(ctx);
         } else if self.phone.limits {
@@ -1963,7 +1974,7 @@ impl CraftApp {
                     let action = match d.status {
                         Status::Downloading | Status::Queued => Some((Glyph::Pause, RowAct::Pause)),
                         Status::Paused => Some((Glyph::Play, RowAct::Resume)),
-                        Status::Failed(_) => Some((Glyph::Retry, RowAct::Resume)),
+                        Status::Failed(_) => Some((Glyph::Retry, RowAct::FixIt)),
                         Status::Completed => Some((Glyph::Open, RowAct::OpenFile)),
                     };
                     let btn = if has_bar { phone_flow::button_at(look, card) } else { pos2(card.right() - 14.0 - ACT / 2.0, tile.center().y) };
@@ -2279,7 +2290,7 @@ impl CraftApp {
     /// The dimmed backdrop and the sheet's card rising from the bottom; the
     /// body is drawn by `body` inside it. False when the backdrop was tapped
     /// (the sheet should close).
-    fn phone_sheet(&mut self, ctx: &egui::Context, id: &str, body: impl FnOnce(&mut Self, &mut egui::Ui)) -> bool {
+    pub(super) fn phone_sheet(&mut self, ctx: &egui::Context, id: &str, body: impl FnOnce(&mut Self, &mut egui::Ui)) -> bool {
         let screen = ctx.screen_rect();
         let t = ((ctx.input(|i| i.time) - self.phone.sheet_since) / 0.18).clamp(0.0, 1.0) as f32;
         if t < 1.0 {
@@ -2907,6 +2918,32 @@ impl CraftApp {
                         });
                     });
             }
+            // A video that is part of a playlist: the whole list instead.
+            let list = if crate::engine::is_youtube_list(&url) { Some(url.clone()) } else { crate::engine::video_in_list(&url).map(|l| l.1) };
+            if let Some(list) = list {
+                if menu_row(ui, "phone_add_list", Glyph::Queue, "Download the whole playlist", false) {
+                    app.list_playlist(list);
+                    app.phone.adding = false;
+                    app.phone.add_link.clear();
+                    app.phone_note("Reading the playlist…");
+                }
+            }
+            // Only a part of it: from where to where.
+            if is_yt && menu_row(ui, "phone_add_part", Glyph::Clock, if app.phone.part { "Only a part: from, to" } else { "Only a part of the video" }, false) {
+                app.phone.part = !app.phone.part;
+                (app.add_part_from, app.add_part_to) = Default::default();
+            }
+            if is_yt && app.phone.part {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let half = (ui.available_width() - 10.0) / 2.0;
+                    for (k, text, hint) in [(0, &mut app.add_part_from, "From, 1:30"), (1, &mut app.add_part_to, "To, 5:40")] {
+                        ui.allocate_ui(vec2(half, 46.0), |ui| {
+                            field(ui, text, if k == 0 { "phone_part_a" } else { "phone_part_b" }, hint, 0.0);
+                        });
+                    }
+                });
+            }
             field(ui, &mut app.phone.add_name, "phone_add_name", "File name (optional)", 0.0);
 
             // Where it goes, with Change.
@@ -2970,6 +3007,10 @@ impl CraftApp {
         }
         if !keep {
             self.phone.adding = false;
+        }
+        if !self.phone.adding && self.phone.part {
+            self.phone.part = false;
+            (self.add_part_from, self.add_part_to) = Default::default();
         }
     }
 
@@ -3528,6 +3569,7 @@ impl CraftApp {
                 let main = match d.status {
                     Status::Downloading | Status::Queued => Some(("Pause", RowAct::Pause)),
                     Status::Paused => Some(("Resume", RowAct::Resume)),
+                    Status::Failed(_) if _app.can_fix(&d) => Some(("Fix it", RowAct::FixIt)),
                     Status::Failed(_) => Some(("Try again", RowAct::Resume)),
                     Status::Completed => Some(("Download again", RowAct::Redownload)),
                 };
@@ -3743,6 +3785,7 @@ impl CraftApp {
             return;
         }
         self.phone.ticked = Some(Instant::now());
+        self.phone_list_tick();
         self.wifi_only_tick();
         #[cfg(target_os = "android")]
         self.card_tick();
@@ -3995,6 +4038,19 @@ impl CraftApp {
                 self.add_url = url;
                 self.add_file = name;
                 self.add_dir.clear();
+                // A row waits for a fresh link ("Refresh download address").
+                if let Some(w) = crate::model::refresh_wait() {
+                    let mut headers = tokens;
+                    if !agent.is_empty() {
+                        headers.insert("User-Agent".to_string(), agent);
+                    }
+                    let item = crate::native_host::InboxItem { url: std::mem::take(&mut self.add_url), cookie: Some(cookie), page_url: Some(page), referer: Some(referer), headers: Some(headers), ..Default::default() };
+                    self.apply_refreshed_link(w.id, item);
+                    return;
+                }
+                // "1080p@part=30-60": the part goes in its own fields.
+                let (quality, part) = crate::engine::split_part(&quality);
+                (self.add_part_from, self.add_part_to) = part.map(|(a, b)| (format!("{a}"), format!("{b}"))).unwrap_or_default();
                 self.add_quality = quality;
                 self.add_lang.clear();
                 self.add_referer = referer.clone();
@@ -4038,7 +4094,7 @@ impl CraftApp {
 }
 
 /// One of a row of choices in a sheet; filled when it is the chosen one.
-fn choice_chip(ui: &mut egui::Ui, label: &str, on: bool) -> bool {
+pub(super) fn choice_chip(ui: &mut egui::Ui, label: &str, on: bool) -> bool {
     let g = line(ui, label, 14.0, if on { Color32::WHITE } else { pl().txt }, 300.0);
     let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 26.0, 36.0), Sense::click());
     let p = ui.painter();
