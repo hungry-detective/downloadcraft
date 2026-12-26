@@ -16,11 +16,32 @@ final class VideoList {
         boolean variant; // a quality of a stream that is listed too
         boolean part;    // fetched by the page's own code: a whole file or a piece
         boolean unread;  // a web page, or an address that answers nothing
+        volatile boolean read; // looked at, whatever came of it
         double seconds;
         long bytes = -1;
     }
 
     private static final int SHORT = 45, LONG = 120;
+
+    /**
+     * Enough is known to show the list, {@code waited} milliseconds after it
+     * was asked for: everything is read, or the video itself is and the rest
+     * had a moment. One address that never answers holds nothing up.
+     */
+    static boolean enough(List<? extends Item> all, long waited) {
+        boolean every = true, stream = false, whole = false;
+        for (Item f : all) {
+            if (f.read) {
+                if (!f.variant && !f.unread && f.seconds >= LONG) whole = true;
+                continue;
+            }
+            every = false;
+            if (f.stream && !f.variant) stream = true;
+        }
+        if (every) return true;
+        if (whole) return waited >= (stream ? 1500 : 500);
+        return waited >= (stream ? 20000 : 3000);
+    }
 
     /** {@code all}: newest first; {@code player}: how long the video playing is (0: not known). */
     static <T extends Item> List<T> shown(List<T> all, double player) {

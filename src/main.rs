@@ -89,6 +89,20 @@ use std::sync::Arc;
 fn install_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // The graphics device went in the middle of a frame (issue #65):
+        // not a crash to report, the window starts again. The queue on the
+        // disk is current: every change to it is saved as it is made.
+        let file = info.location().map(|l| l.file()).unwrap_or_default();
+        let text = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        if platform::is_gpu_loss(file, text, platform::gpu_lost()) {
+            eprintln!("graphics device lost while drawing: {text}");
+            platform::restart_window();
+        }
         // Kept per crash (`crash-reports/`), and offered for a report on
         // the next start (src/crash.rs).
         crash::record(info);
@@ -125,7 +139,7 @@ fn window_result(result: eframe::Result<()>) -> eframe::Result<()> {
         crate::platform::remember_software_renderer();
         let args: Vec<String> = std::env::args().skip(1).collect();
         if let Ok(exe) = crate::platform::launch_path() {
-            if std::process::Command::new(exe).args(&args).env(RELAUNCHED, "1").spawn().is_ok() {
+            if std::process::Command::new(exe).args(&args).env(RELAUNCHED, "1").env_remove("DOWNLOAD_CRAFT_RENDERER").spawn().is_ok() {
                 return Ok(());
             }
         }
@@ -141,9 +155,13 @@ fn main() -> eframe::Result<()> {
     std::env::remove_var("LD_PRELOAD");
     // Started again by `window_result` after OpenGL failed: the copy that
     // failed lets go of its window slot as it exits, a moment from now.
-    if std::env::var_os(RELAUNCHED).is_some() {
+    // After a lost graphics device the value is the old copy's process id.
+    if let Ok(old) = std::env::var(RELAUNCHED) {
         std::env::remove_var(RELAUNCHED);
-        std::thread::sleep(std::time::Duration::from_millis(800));
+        match old.parse::<u32>() {
+            Ok(pid) if pid > 1 => selfupdate::wait_for_exit(pid),
+            _ => std::thread::sleep(std::time::Duration::from_millis(800)),
+        }
     }
     // Migrate legacy `idm_rust` config (queue/settings/inbox) forward.
     model::migrate_config();

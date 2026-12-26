@@ -86,6 +86,11 @@ pub fn test_mouse(ctx: &egui::Context, raw: &mut egui::RawInput) {
 /// allows. It also shows a window opened by [`native_options_drawn_first`]
 /// on its third frame.
 pub fn frame_cap(ctx: &egui::Context) {
+    // A window without its graphics device stays a still picture for ever.
+    // (The main window looks for itself first: it saves the queue.)
+    if gpu_lost() {
+        restart_window();
+    }
     fill_corners(ctx);
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Mutex;
@@ -322,6 +327,7 @@ static GPU_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 #[cfg(windows)]
 pub fn guard_gpu(cc: &eframe::CreationContext<'_>) {
     let Some(rs) = cc.wgpu_render_state.as_ref() else { return };
+    let _ = DRAWING_SINCE.set(std::time::Instant::now());
     let _ = SURFACE_CTX.set(cc.egui_ctx.clone());
     let ctx = cc.egui_ctx.clone();
     rs.device.on_uncaptured_error(Box::new(move |e| {
@@ -341,6 +347,12 @@ pub fn guard_gpu(cc: &eframe::CreationContext<'_>) {
         if reason != eframe::wgpu::DeviceLostReason::Destroyed {
             eprintln!("graphics device lost ({reason:?}): {msg}");
             GPU_LOST.store(true, std::sync::atomic::Ordering::SeqCst);
+            // At once, not at the next frame: after this call wgpu frees
+            // what the device held, and waits for ever for a lock it holds
+            // itself when the loss was met while a buffer was being made
+            // (seen in a progress window). Saves nothing here; every change
+            // to the queue is on the disk as it is made.
+            restart_window();
             ctx.request_repaint();
         }
     });
@@ -354,6 +366,102 @@ pub fn guard_gpu(_cc: &eframe::CreationContext<'_>) {}
 /// draw again in this process.
 pub fn gpu_lost() -> bool {
     GPU_LOST.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Set on the copy started after a lost graphics device: how many times in
+/// a row that has happened.
+const GPU_RESTARTS: &str = "DOWNLOAD_CRAFT_GPU_RESTARTS";
+
+/// When this process started drawing (for [`gpu_restart_plan`]).
+static DRAWING_SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// What to do after the graphics device was lost: `None` = give up (it keeps
+/// happening), else the restart's number and whether to draw with OpenGL.
+/// A window that worked for a minute starts counting afresh.
+fn gpu_restart_plan(before: u32, worked_for: std::time::Duration) -> Option<(u32, bool)> {
+    let before = if worked_for >= std::time::Duration::from_secs(60) { 0 } else { before };
+    match before {
+        0 => Some((1, false)),
+        // Direct3D was lost twice within a minute: OpenGL instead.
+        1 | 2 => Some((before + 1, true)),
+        _ => None,
+    }
+}
+
+/// Whether a panic is wgpu's answer to a lost graphics device. The device
+/// can go in the middle of a frame, after [`gpu_lost`] was looked at: egui
+/// then panics for want of a buffer (issue #65), and wgpu itself when the
+/// frame is shown.
+pub fn is_gpu_loss(file: &str, message: &str, lost: bool) -> bool {
+    file.contains("wgpu") && (lost || message.contains("Failed to create staging buffer") || message.contains("device is lost"))
+}
+
+/// The downloads (ids with commas) that ran when the graphics device was
+/// lost, for the copy started then: it goes on with them.
+const GO_ON: &str = "DOWNLOAD_CRAFT_GO_ON";
+
+/// Ask for the downloads that a lost graphics device cut off (once, as the
+/// main window opens).
+pub fn go_on_with_downloads() {
+    let Ok(ids) = std::env::var(GO_ON) else { return };
+    std::env::remove_var(GO_ON);
+    let ids: Vec<u64> = ids.split(',').filter_map(|s| s.parse().ok()).collect();
+    if !ids.is_empty() {
+        crate::confirm::request_start(&ids);
+    }
+}
+
+/// The downloads that run now, from the saved list.
+fn running_downloads() -> String {
+    crate::model::config_dir()
+        .and_then(|d| std::fs::read_to_string(d.join("queue.json")).ok())
+        .and_then(|s| serde_json::from_str::<Vec<crate::model::DownloadItem>>(s.trim_start_matches('\u{feff}')).ok())
+        .map(|v| v.iter().filter(|d| d.status.is_active() && !d.prefetch).map(|d| d.id.to_string()).collect::<Vec<_>>().join(","))
+        .unwrap_or_default()
+}
+
+/// Start this window again in a new process, which opens a new graphics
+/// device, and end this one. Returns only when that is not possible.
+pub fn restart_window() {
+    let before = std::env::var(GPU_RESTARTS).ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let worked_for = DRAWING_SINCE.get().map(|t| t.elapsed()).unwrap_or_default();
+    let Some((count, opengl)) = gpu_restart_plan(before, worked_for) else { return };
+    let Ok(exe) = launch_path() else { return };
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut go_on = String::new();
+    if args.iter().any(|a| a == "--progress") {
+        // One process shows every progress window: all of them come back.
+        crate::progress::ask_again(&mut args);
+    } else if args.is_empty() || crate::autostart::is_startup_launch(&args) || args.iter().any(|a| a == "--wait-pid") {
+        // The main window: back into the tray if it was there, and what was
+        // downloading goes on (a normal start leaves it waiting).
+        args.clear();
+        go_on = running_downloads();
+        if crate::tray::is_parked() {
+            args.push(crate::autostart::STARTUP_ARG.to_string());
+        }
+    }
+    let mut cmd = Command::new(exe);
+    cmd.args(&args).env(GPU_RESTARTS, count.to_string());
+    if !go_on.is_empty() {
+        cmd.env(GO_ON, go_on);
+    }
+    if opengl {
+        cmd.env("DOWNLOAD_CRAFT_RENDERER", "gl");
+    }
+    // The new copy waits for this one to be gone, whatever that takes.
+    cmd.env(crate::RELAUNCHED, std::process::id().to_string());
+    if cmd.spawn().is_ok() {
+        // At once: a usual exit lets the graphics driver clean up first,
+        // with its device gone and wgpu's locks held by this thread.
+        // SAFETY: ends this process; nothing of it is used afterwards.
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            TerminateProcess(GetCurrentProcess(), 0);
+        }
+        std::process::exit(0);
+    }
 }
 
 /// The window could not be opened at all: say why, in a file and (Windows)
@@ -969,6 +1077,30 @@ mod executable_tests {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(executable_file(&p));
         std::fs::remove_file(p).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod gpu_tests {
+    use super::*;
+    /// Issue #65: egui's panic when the device goes in the middle of a frame.
+    #[test]
+    fn a_lost_graphics_device_is_not_a_crash() {
+        let egui = r"C:\Users\r\.cargo\registry\src\index\egui-wgpu-0.32.3\src\renderer.rs";
+        assert!(is_gpu_loss(egui, "Failed to create staging buffer for index data. Index count: 13944.", false));
+        assert!(is_gpu_loss(egui, "Error in Surface::present: Validation Error Parent device is lost", false));
+        assert!(is_gpu_loss(egui, "anything", true));
+        // A real fault is still reported, also one of ours after a loss.
+        assert!(!is_gpu_loss(egui, "Tried to update a texture that has not been allocated yet.", false));
+        assert!(!is_gpu_loss(r"src\app\mod.rs", "index out of bounds", true));
+    }
+    #[test]
+    fn a_device_lost_again_and_again_ends_with_opengl_then_a_report() {
+        let (soon, later) = (std::time::Duration::from_secs(5), std::time::Duration::from_secs(600));
+        assert_eq!(gpu_restart_plan(0, soon), Some((1, false)));
+        assert_eq!(gpu_restart_plan(1, soon), Some((2, true)));
+        assert_eq!(gpu_restart_plan(3, soon), None);
+        assert_eq!(gpu_restart_plan(3, later), Some((1, false)));
     }
 }
 

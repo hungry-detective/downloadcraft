@@ -588,6 +588,22 @@ fn test_busy() -> bool {
     std::path::Path::new("gpu-busy").exists()
 }
 
+/// Download Craft, for checks only: `DOWNLOAD_CRAFT_GPU_LOST=<file>`. When
+/// that file is there and holds `at` ("buffer" or "present"), the device is
+/// removed for real, as a driver update does it, and the file deleted.
+fn test_lose(device: &Direct3D12::ID3D12Device, at: &str) {
+    static FILE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(file) = FILE.get_or_init(|| std::env::var_os("DOWNLOAD_CRAFT_GPU_LOST").map(Into::into)) else {
+        return;
+    };
+    if std::fs::read_to_string(file).is_ok_and(|s| s.trim() == at) {
+        let _ = std::fs::remove_file(file);
+        if let Ok(d) = device.cast::<Direct3D12::ID3D12Device5>() {
+            unsafe { d.RemoveDevice() };
+        }
+    }
+}
+
 unsafe impl Send for Surface {}
 unsafe impl Sync for Surface {}
 
@@ -1533,6 +1549,12 @@ impl crate::Queue for Queue {
         let mut swapchain = surface.swap_chain.write();
         let sc = swapchain.as_mut().unwrap();
         sc.acquired_count -= 1;
+        let mut device: Option<Direct3D12::ID3D12Device> = None;
+        if unsafe { self.raw.GetDevice(&mut device) }.is_ok() {
+            if let Some(device) = &device {
+                test_lose(device, "present");
+            }
+        }
 
         let (interval, flags) = match sc.present_mode {
             // We only allow immediate if ALLOW_TEARING is valid.

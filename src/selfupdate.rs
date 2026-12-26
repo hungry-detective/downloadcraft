@@ -473,6 +473,11 @@ pub fn wait_for_previous(args: &[String]) {
     else {
         return;
     };
+    wait_for_exit(pid);
+}
+
+/// Until process `pid` has ended, 20 seconds at most.
+pub fn wait_for_exit(pid: u32) {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::Foundation::CloseHandle;

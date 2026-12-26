@@ -437,6 +437,7 @@ impl crate::Device for super::Device {
         desc: &crate::BufferDescriptor,
     ) -> Result<super::Buffer, crate::DeviceError> {
         let mut desc = desc.clone();
+        super::test_lose(&self.raw, "buffer");
 
         if desc.usage.contains(wgt::BufferUses::UNIFORM) {
             desc.size = desc

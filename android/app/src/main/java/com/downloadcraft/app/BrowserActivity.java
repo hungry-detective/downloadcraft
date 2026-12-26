@@ -2975,6 +2975,7 @@ public class BrowserActivity extends Activity {
                 }
             }
             media.put(url, kind);
+            if (kind.startsWith("Stream")) readAhead(url, kind);
             runOnUiThread(this::refreshChip);
         }
     }
@@ -3037,6 +3038,7 @@ public class BrowserActivity extends Activity {
                 String had = media.get(url);
                 if (had != null && had.startsWith("Stream") || had == null && media.size() >= 60) return;
                 media.put(url, kind.equals("dash") ? "Stream (DASH)" : "Stream (HLS)");
+                readAhead(url, media.get(url));
             }
         }
         refreshChip();
@@ -3052,6 +3054,8 @@ public class BrowserActivity extends Activity {
         loose.clear();
         tokens.clear();
         playing = 0;
+        reads.clear();
+        page++;
     }
 
     /** The site's own "x-..." request headers, for the addresses that had some: some servers want them again. */
@@ -3129,7 +3133,6 @@ public class BrowserActivity extends Activity {
         String kind, referer, length = "", size = "";
         int height;
         final List<String[]> qualities = new ArrayList<>(); // {label, url}
-        volatile boolean read;
     }
 
     private String pageTitle = "", pageThumb = "";
@@ -3189,14 +3192,17 @@ public class BrowserActivity extends Activity {
 
     private String fetchText(String url, String referer) throws java.io.IOException {
         java.net.HttpURLConnection c = open(url, referer);
+        // Read to its end and not disconnected: the quality's own list comes
+        // from the same server, over the same connection.
         try (java.io.InputStream in = c.getInputStream()) {
             java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
             byte[] buf = new byte[16384];
             int n;
             while ((n = in.read(buf)) > 0 && b.size() < (4 << 20)) b.write(buf, 0, n);
             return b.toString("UTF-8");
-        } finally {
+        } catch (java.io.IOException e) {
             c.disconnect();
+            throw e;
         }
     }
 
@@ -3252,6 +3258,11 @@ public class BrowserActivity extends Activity {
                             break;
                         }
                     }
+                    // Its qualities and sound lists are no videos of their own,
+                    // also when the player asks for them only later.
+                    for (String u : urls) markVariant(u);
+                    java.util.regex.Matcher sound = java.util.regex.Pattern.compile("#EXT-X-MEDIA:[^\n]*\\bURI=\"([^\"]+)\"").matcher(text);
+                    while (sound.find()) markVariant(resolve(f.url, sound.group(1)));
                     // Best first; one per height.
                     List<Integer> order = new ArrayList<>();
                     for (int i = 0; i < urls.size(); i++) order.add(i);
@@ -3269,9 +3280,6 @@ public class BrowserActivity extends Activity {
                         String label = h > 0 ? h + "p" : (bw > 0 ? (bw / 1000) + " kbit/s" : "Quality " + (f.qualities.size() + 1));
                         if (f.seconds > 0 && bw > 0) label += " · ~" + human((long) (bw / 8.0 * f.seconds));
                         f.qualities.add(new String[]{label, urls.get(i)});
-                        synchronized (media) {
-                            for (String other : media.keySet()) if (other.equals(urls.get(i))) markVariant(other);
-                        }
                     }
                     if (!f.qualities.isEmpty() && f.seconds > 0) {
                         long bw = facts.get(order.get(0))[1];
@@ -3335,7 +3343,40 @@ public class BrowserActivity extends Activity {
         variants.add(url);
     }
 
-    private String agent = "";
+    private volatile String agent = "";
+
+    /** The streams of this page that were read, or are being read. */
+    private final Map<String, Found> reads = Collections.synchronizedMap(new LinkedHashMap<>());
+    private int page; // counts forgetVideos()
+
+    private Found foundOf(String url, String kind) {
+        Found f = new Found();
+        f.url = url;
+        f.kind = kind;
+        String r = referers.get(url);
+        f.referer = r != null ? r : pageUrl;
+        f.stream = kind.startsWith("Stream");
+        f.audio = kind.equals("MP3") || kind.equals("M4A");
+        return f;
+    }
+
+    /**
+     * Reads a stream's playlist while it plays, so that the sheet has its
+     * qualities, length and size when it is opened. A moment after the player
+     * asked for it: an address good for one use is the player's.
+     */
+    private void readAhead(String url, String kind) {
+        runOnUiThread(() -> {
+            int now = page;
+            web.postDelayed(() -> {
+                if (now != page || isFinishing() || reads.size() >= 8 || reads.containsKey(url) || variants.contains(url)) return;
+                if (agent.isEmpty()) agent = web.getSettings().getUserAgentString();
+                Found f = foundOf(url, kind);
+                reads.put(url, f);
+                new Thread(() -> readFound(f)).start();
+            }, 1500);
+        });
+    }
 
     private void videoMenu() {
         agent = web.getSettings().getUserAgentString();
@@ -3367,15 +3408,15 @@ public class BrowserActivity extends Activity {
             for (Map.Entry<String, String> e : loose.entrySet()) if (!media.containsKey(e.getKey())) entries.add(e);
         }
         Collections.reverse(entries); // newest first: the one playing now
-        List<Found> found = new ArrayList<>();
+        List<Found> found = new ArrayList<>(), fresh = new ArrayList<>();
         for (Map.Entry<String, String> e : entries) {
-            Found f = new Found();
-            f.url = e.getKey();
-            f.kind = e.getValue();
-            String r = referers.get(f.url);
-            f.referer = r != null ? r : pageUrl;
-            f.stream = f.kind.startsWith("Stream");
-            f.audio = f.kind.equals("MP3") || f.kind.equals("M4A");
+            // Read while it played (or still being read); once more when that failed.
+            Found f = reads.get(e.getKey());
+            if (f == null || f.read && f.seconds <= 0 && f.qualities.isEmpty()) {
+                f = foundOf(e.getKey(), e.getValue());
+                fresh.add(f);
+                if (f.stream) reads.put(f.url, f);
+            }
             double[] facts = played.get(f.url);
             if (facts != null && !f.stream) {
                 f.seconds = facts[0];
@@ -3391,46 +3432,103 @@ public class BrowserActivity extends Activity {
         list.addView(wait);
         showSheet(dialog, list);
 
-        // Thumbnail once, shared by the cards.
-        final Bitmap[] thumb = {null};
-        new Thread(() -> {
-            if (!pageThumb.isEmpty()) {
+        // The picture comes by itself: it can be larger than all the rest.
+        Picture picture = new Picture();
+        if (!pageThumb.isEmpty() && !found.isEmpty()) picture.load(resolve(pageUrl, pageThumb), pageUrl);
+        for (Found f : fresh) new Thread(() -> readFound(f)).start();
+
+        // The cards as soon as the video itself is read, and again when a
+        // slower one changes them.
+        LinearLayout cards = new LinearLayout(this);
+        cards.setOrientation(LinearLayout.VERTICAL);
+        list.addView(cards);
+        long start = android.os.SystemClock.uptimeMillis();
+        String[] drawn = {null};
+        Runnable[] look = {null};
+        look[0] = () -> {
+            if (!dialog.isShowing()) return;
+            long waited = android.os.SystemClock.uptimeMillis() - start;
+            boolean every = true;
+            List<Found> known = new ArrayList<>();
+            for (Found f : found) {
+                f.variant = variants.contains(f.url); // its master shows it
+                if (f.read) known.add(f);
+                else every = false;
+            }
+            if (VideoList.enough(found, waited)) {
+                List<Found> shown = VideoList.shown(known, playing);
+                StringBuilder now = new StringBuilder("-");
+                for (Found f : shown) now.append(f.url).append(' ');
+                if (!now.toString().equals(drawn[0])) {
+                    drawn[0] = now.toString();
+                    cards.removeAllViews();
+                    list.removeView(wait);
+                    for (Found f : shown) cards.addView(card(f, picture, dialog));
+                    if (shown.isEmpty() && !videoPage(pageUrl)) {
+                        TextView none = new TextView(this);
+                        none.setText("Only small pieces found. Play the video for a few seconds, then try again.");
+                        none.setTextColor(DIM);
+                        cards.addView(none);
+                    }
+                }
+            }
+            if (!every && waited < 30000) cards.postDelayed(look[0], 100);
+        };
+        look[0].run();
+    }
+
+    /** The page's picture for the cards: they stand without it and get it when it is there. */
+    private final class Picture {
+        private Bitmap bitmap;
+        private boolean coming;
+        private final List<Runnable> waiting = new ArrayList<>();
+
+        void load(String url, String referer) {
+            coming = true;
+            new Thread(() -> {
+                Bitmap b = null;
                 try {
-                    java.net.HttpURLConnection c = open(resolve(pageUrl, pageThumb), pageUrl);
+                    java.net.HttpURLConnection c = open(url, referer);
                     try (java.io.InputStream in = c.getInputStream()) {
-                        thumb[0] = android.graphics.BitmapFactory.decodeStream(in);
+                        java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = in.read(buf)) > 0 && o.size() < (12 << 20)) o.write(buf, 0, n);
+                        byte[] bytes = o.toByteArray();
+                        // A poster of thousands of pixels, for a card 132 dp wide.
+                        android.graphics.BitmapFactory.Options how = new android.graphics.BitmapFactory.Options();
+                        how.inJustDecodeBounds = true;
+                        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length, how);
+                        how.inSampleSize = 1;
+                        while (how.outWidth / (how.inSampleSize * 2) >= dp(132)) how.inSampleSize *= 2;
+                        how.inJustDecodeBounds = false;
+                        b = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length, how);
                     }
                 } catch (Exception ignored) {
                 }
-            }
-            List<Thread> readers = new ArrayList<>();
-            for (Found f : found) {
-                Thread t = new Thread(() -> readFound(f));
-                t.start();
-                readers.add(t);
-            }
-            for (Thread t : readers) {
-                try {
-                    t.join(20000);
-                } catch (InterruptedException ignored) {
-                }
-            }
-            runOnUiThread(() -> {
-                list.removeView(wait);
-                int shown = 0;
-                for (Found f : found) f.variant = variants.contains(f.url); // its master shows it
-                for (Found f : VideoList.shown(found, playing)) {
-                    list.addView(card(f, thumb[0], dialog));
-                    shown++;
-                }
-                if (shown == 0 && !videoPage(pageUrl)) {
-                    TextView none = new TextView(this);
-                    none.setText("Only small pieces found. Play the video for a few seconds, then try again.");
-                    none.setTextColor(DIM);
-                    list.addView(none);
-                }
-            });
-        }).start();
+                Bitmap done = b;
+                runOnUiThread(() -> {
+                    bitmap = done;
+                    coming = false;
+                    for (Runnable r : waiting) r.run();
+                    waiting.clear();
+                });
+            }).start();
+        }
+
+        /** Fills {@code view}, now or later; {@code none} when there is no picture after all. */
+        void into(android.widget.ImageView view, Runnable none) {
+            Runnable put = () -> {
+                if (bitmap != null) view.setImageBitmap(bitmap);
+                else none.run();
+            };
+            if (coming) waiting.add(put);
+            else put.run();
+        }
+
+        boolean expected() {
+            return coming || bitmap != null;
+        }
     }
 
     /** The video of the page that is open: its picture, title and qualities
@@ -3623,7 +3721,7 @@ public class BrowserActivity extends Activity {
         }).start();
     }
 
-    private View card(Found f, Bitmap thumb, android.app.Dialog dialog) {
+    private View card(Found f, Picture thumb, android.app.Dialog dialog) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(12), dp(12), dp(12), dp(12));
@@ -3636,12 +3734,11 @@ public class BrowserActivity extends Activity {
 
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL);
-        if (thumb != null) {
-            FrameLayout pic = new FrameLayout(this);
+        FrameLayout pic = thumb.expected() ? new FrameLayout(this) : null;
+        if (pic != null) {
             pic.setBackground(round(BAR, 9));
             pic.setClipToOutline(true);
             android.widget.ImageView img = new android.widget.ImageView(this);
-            img.setImageBitmap(thumb);
             img.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
             pic.addView(img, new FrameLayout.LayoutParams(-1, -1));
             if (!f.length.isEmpty()) {
@@ -3660,7 +3757,11 @@ public class BrowserActivity extends Activity {
         }
         LinearLayout words = new LinearLayout(this);
         words.setOrientation(LinearLayout.VERTICAL);
-        words.setPadding(thumb != null ? dp(12) : 0, 0, 0, 0);
+        words.setPadding(pic != null ? dp(12) : 0, 0, 0, 0);
+        if (pic != null) thumb.into((android.widget.ImageView) pic.getChildAt(0), () -> {
+            pic.setVisibility(View.GONE);
+            words.setPadding(0, 0, 0, 0);
+        });
         String ext = f.stream ? "mp4" : f.kind.toLowerCase(Locale.ROOT);
         String name = titledName(f.url, ext);
         TextView title = new TextView(this);

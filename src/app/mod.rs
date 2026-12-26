@@ -1065,6 +1065,7 @@ impl CraftApp {
             petal_side_mini: crate::model::ui_pref_bool("petal_side_mini", false),
         };
         app.load_queue();
+        crate::platform::go_on_with_downloads();
         app.load_ui_state();
         app.last_ui_mtime.set(
             Self::ui_state_path()
@@ -2197,18 +2198,14 @@ impl eframe::App for CraftApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        crate::platform::frame_cap(ctx);
         // The graphics device is gone (issue #20): this window can never
         // draw again, so save the queue and start a fresh copy of the app,
         // which opens a new device. Downloads resume from their saved parts.
         if crate::platform::gpu_lost() {
             self.save_queue();
-            if let Ok(exe) = crate::platform::launch_path() {
-                let args: Vec<String> = std::env::args().skip(1).collect();
-                let _ = std::process::Command::new(exe).args(&args).env(crate::RELAUNCHED, "1").spawn();
-            }
-            std::process::exit(0);
+            crate::platform::restart_window();
         }
+        crate::platform::frame_cap(ctx);
         if let Ok(notes) = self.startup_maintenance_rx.try_recv() {
             for note in notes {
                 self.push_log(note);

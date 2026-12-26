@@ -803,6 +803,23 @@ fn open_requests_dir() -> Option<std::path::PathBuf> {
     config_dir().map(|p| p.join("progress-open"))
 }
 
+/// The downloads whose windows are open in this process.
+static OPEN_NOW: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// The host starts again (its graphics device was lost): the command line
+/// opens the first window, and the others are asked for as usual.
+pub fn ask_again(args: &mut Vec<String>) {
+    let Ok(ids) = OPEN_NOW.try_lock() else { return };
+    let Some((first, rest)) = ids.split_first() else { return };
+    *args = vec!["--progress".to_string(), first.to_string()];
+    if let Some(dir) = open_requests_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        for id in rest {
+            let _ = std::fs::write(dir.join(id.to_string()), b"");
+        }
+    }
+}
+
 /// Ask the running host to open `id`'s window. True when it did (or the
 /// window is already open); false when no host picked it up in time.
 fn hand_to_host(id: u64) -> bool {
@@ -947,6 +964,10 @@ impl eframe::App for Host {
         if self.last_scan.elapsed() >= Duration::from_millis(200) {
             self.last_scan = Instant::now();
             self.take_requests();
+        }
+        if let Ok(mut open) = OPEN_NOW.lock() {
+            open.clear();
+            open.extend(self.windows.iter().filter(|w| !w.closed).map(|w| w.id));
         }
         let system_bar = crate::platform::system_title_bar();
         for w in self.windows.iter_mut().filter(|w| !w.closed) {
