@@ -18,12 +18,49 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// app's class loader: FindClass on a native thread sees only system classes).
 static PLATFORM: AtomicUsize = AtomicUsize::new(0);
 
+/// The Java VM and the application's context, when the app was started
+/// without its window ([`begin`]).
+static OWN: (AtomicUsize, AtomicUsize) = (AtomicUsize::new(0), AtomicUsize::new(0));
+
+/// Started without the window (a link shared from another app): from here on
+/// calls go through `context` (the application's), which stays for good.
+/// The other Android libraries get them too, until [`give_back`].
+///
+/// # Safety
+/// `env` and `context` are the ones a JNI method was called with.
+pub unsafe fn begin(env: *mut c_void, context: *mut c_void) -> bool {
+    let env = env as *mut JNIEnv;
+    let e = &**env;
+    let mut vm: *mut JavaVM = null_mut();
+    if (e.GetJavaVM.unwrap())(env, &mut vm) != JNI_OK {
+        return false;
+    }
+    let global = (e.NewGlobalRef.unwrap())(env, context as jobject);
+    OWN.1.store(global as usize, Ordering::Release);
+    OWN.0.store(vm as usize, Ordering::Release);
+    ndk_context::initialize_android_context(vm as *mut c_void, global as *mut c_void);
+    true
+}
+
+/// The window's library is about to set those libraries' context itself, and
+/// stops the app when somebody did already. Our own calls keep theirs.
+///
+/// # Safety
+/// Once, after [`begin`].
+pub unsafe fn give_back() {
+    ndk_context::release_android_context();
+}
+
 /// `Platform.call(name, args)`; `None` when Android is not reachable, the
 /// call threw, or it answered null.
 pub fn call(name: &str, args: &[&str]) -> Option<String> {
-    let ctx = ndk_context::android_context();
-    let vm = ctx.vm() as *mut JavaVM;
-    let context = ctx.context() as jobject;
+    let (vm, context) = match OWN.0.load(Ordering::Acquire) {
+        0 => {
+            let ctx = ndk_context::android_context();
+            (ctx.vm() as *mut JavaVM, ctx.context() as jobject)
+        }
+        vm => (vm as *mut JavaVM, OWN.1.load(Ordering::Acquire) as jobject),
+    };
     if vm.is_null() || context.is_null() {
         return None;
     }

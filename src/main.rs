@@ -5,6 +5,7 @@
 
 mod aes128;
 mod threads;
+mod pulse;
 mod archive;
 mod preview;
 mod sendto;
@@ -369,11 +370,12 @@ fn main() -> eframe::Result<()> {
                 crate::platform::guard_gpu(cc);
                 crate::app::setup_fonts(cc);
                 app::apply_theme(&cc.egui_ctx, &app::stored_theme());
+                crate::pulse::start(&cc.egui_ctx);
                 Ok(Box::new(CraftApp::new(rt)))
             }),
         )
     };
-    let result = run(crate::platform::native_options(viewport));
+    let result = run(crate::platform::native_options_own_size(viewport));
     // The slot must be free for the copy a renderer fallback starts.
     drop(_instance);
     crate::model::stop_heartbeat();

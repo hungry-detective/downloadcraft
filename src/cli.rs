@@ -165,6 +165,9 @@ pub(crate) fn opts_for(item: &DownloadItem, limit_bps: u64) -> EngineOpts {
     o.referer = item.referer.clone();
     o.cookie = item.cookie.clone();
     o.captured_headers = crate::engine::CapturedHeaders::for_url(&item.url, &item.extra_headers);
+    if let Some(own) = item.own_agent() {
+        o.user_agent = own.to_string();
+    }
     o.browser = item.browser.clone();
     o.log_key = item.id.to_string();
     o.mirrors = item.mirrors.clone();

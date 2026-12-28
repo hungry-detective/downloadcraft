@@ -17,7 +17,122 @@ pub fn app_id() -> &'static str {
 /// Window options every window of the app starts with: its viewport, drawn
 /// with OpenGL, or (Windows) with Direct3D 12 once OpenGL failed here — see
 /// [`software_renderer`].
-pub fn native_options(viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
+pub fn native_options(mut viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
+    // The small windows follow the interface size too (issue #70: on a 4K
+    // screen only the main window, Add download and Settings grew).
+    if !cfg!(target_os = "android") {
+        let size = viewport.inner_size.unwrap_or(egui::vec2(1.0, 1.0));
+        let zoom = zoom_that_fits(crate::model::ui_zoom(), size);
+        // Made before the zoom counts, so in points of the unzoomed screen.
+        viewport.inner_size = viewport.inner_size.map(|s| s * zoom);
+        viewport.min_inner_size = viewport.min_inner_size.map(|s| s * zoom);
+        if let Ok(mut g) = SMALL_WINDOW.lock() {
+            *g = Some(SmallWindow { zoom, size, looked: std::time::Instant::now() });
+        }
+    }
+    native_options_own_size(viewport)
+}
+
+/// A window that follows the interface size through [`frame_cap`].
+struct SmallWindow {
+    zoom: f32,
+    /// Its size when it opened, in points.
+    size: egui::Vec2,
+    looked: std::time::Instant,
+}
+
+static SMALL_WINDOW: std::sync::Mutex<Option<SmallWindow>> = std::sync::Mutex::new(None);
+
+/// The interface size, but never so large that a window of `size` points
+/// does not fit on the screen beside the taskbar.
+pub fn zoom_that_fits(zoom: f32, size: egui::Vec2) -> f32 {
+    match crate::model::work_area_unzoomed() {
+        Some(area) => fit_zoom(zoom, size, area),
+        None => zoom,
+    }
+}
+
+fn fit_zoom(zoom: f32, size: egui::Vec2, area: egui::Vec2) -> f32 {
+    if zoom <= 1.0 {
+        return zoom;
+    }
+    let most = ((area.x - 16.0) / size.x.max(1.0)).min((area.y - 40.0) / size.y.max(1.0));
+    zoom.min(most).max(1.0)
+}
+
+/// A window that fits its size to what it shows: when it grows past the
+/// screen at a large interface size, it is drawn a little smaller, and it
+/// moves up when its lower edge would pass the taskbar.
+pub fn resize_to(ctx: &egui::Context, size: egui::Vec2) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+    let k = small_size(ctx, size);
+    let (Some(area), Some(at)) = (crate::model::work_area_rect(ctx), ctx.input(|i| i.viewport().outer_rect)) else { return };
+    let over = at.min.y + size.y * k - area.max.y;
+    if over > 0.0 && area.contains(at.min) {
+        // Just opened: in the middle still. Later: where the user has it.
+        let x = if ctx.input(|i| i.time) < 2.0 { (area.center().x - size.x * k / 2.0).max(area.min.x) } else { at.min.x };
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, (at.min.y - over).max(area.min.y))));
+    }
+}
+
+/// The size a small window has now, in points: the interface size is kept
+/// low enough for it to fit. Returns what the zoom will change by.
+pub fn small_size(ctx: &egui::Context, size: egui::Vec2) -> f32 {
+    let mut g = SMALL_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(w) = g.as_mut() else { return 1.0 };
+    if w.size == size {
+        return 1.0;
+    }
+    w.size = size;
+    let k = zoom_that_fits(crate::model::ui_zoom(), size) / w.zoom.max(0.1);
+    if (k - 1.0).abs() > 0.001 {
+        // Now, not within a second (see `follow_zoom`).
+        if let Some(t) = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(2)) {
+            w.looked = t;
+        }
+        ctx.request_repaint();
+    }
+    k
+}
+
+/// `size` cut to what the screen has room for beside the taskbar.
+pub fn at_most_screen(size: [f32; 2]) -> [f32; 2] {
+    match crate::model::work_area_unzoomed() {
+        Some(a) => [size[0].min((a.x - 16.0).max(320.0)), size[1].min((a.y - 40.0).max(320.0))],
+        None => size,
+    }
+}
+
+/// The zoom of a small window, before its first frame (see `fonts::install`).
+pub fn begin_zoom(ctx: &egui::Context) {
+    if let Some(w) = SMALL_WINDOW.lock().ok().as_deref().and_then(|g| g.as_ref()) {
+        ctx.set_zoom_factor(w.zoom);
+    }
+}
+
+/// The interface size changed while a small window is open: it follows.
+fn follow_zoom(ctx: &egui::Context) {
+    let Ok(mut g) = SMALL_WINDOW.lock() else { return };
+    let Some(w) = g.as_mut() else { return };
+    if w.looked.elapsed() < std::time::Duration::from_secs(1) {
+        return;
+    }
+    w.looked = std::time::Instant::now();
+    let want = zoom_that_fits(crate::model::ui_zoom(), w.size);
+    if (want - w.zoom).abs() < 0.001 {
+        return;
+    }
+    // Commands of this frame are still in the old zoom's points.
+    let k = want / w.zoom.max(0.1);
+    w.zoom = want;
+    ctx.set_zoom_factor(want);
+    if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(r.size() * k));
+    }
+}
+
+/// For the main window and Settings, which size themselves.
+pub fn native_options_own_size(viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions { viewport, ..Default::default() };
     // No waiting for the screen's refresh when a frame is shown (issue
@@ -92,6 +207,7 @@ pub fn frame_cap(ctx: &egui::Context) {
         restart_window();
     }
     fill_corners(ctx);
+    follow_zoom(ctx);
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -1041,6 +1157,17 @@ fn install_flatpak_host(browser: &str, exe: &Path, manifest: &serde_json::Value)
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// A window is never made larger than the screen.
+    #[test]
+    fn a_large_interface_still_fits_the_screen() {
+        let (win, uhd, laptop) = (egui::vec2(660.0, 450.0), egui::vec2(3840.0, 2100.0), egui::vec2(1366.0, 728.0));
+        assert_eq!(fit_zoom(2.0, win, uhd), 2.0);
+        let z = fit_zoom(2.0, win, laptop);
+        assert!(z > 1.0 && win.y * z <= laptop.y && win.x * z <= laptop.x);
+        assert_eq!(fit_zoom(0.75, win, laptop), 0.75);
+        assert_eq!(fit_zoom(1.5, egui::vec2(1400.0, 900.0), laptop), 1.0);
+    }
     #[test]
     fn native_manifests_use_vendor_directories() {
         let brave = native_host_directory("brave").unwrap();

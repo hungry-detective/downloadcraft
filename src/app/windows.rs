@@ -8,10 +8,11 @@ impl CraftApp {
     pub(super) fn check_inbox(&mut self, ctx: &egui::Context) {
     if self.last_inbox_check.elapsed().as_secs() >= 2 {
         self.last_inbox_check = Instant::now();
-        crate::model::touch_heartbeat();
         // Notes the browser extension sent (e.g. a site changed layout).
-        for note in crate::native_host::take_extension_notes() {
-            self.push_log(format!("Browser extension: {note}"));
+        if crate::pulse::there("extension_notes.txt") {
+            for note in crate::native_host::take_extension_notes() {
+                self.push_log(format!("Browser extension: {note}"));
+            }
         }
         crate::crash::step("reading the download list from disk");
         self.watch_ui_state();

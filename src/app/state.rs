@@ -32,9 +32,7 @@ impl CraftApp {
             // frame (a stalled disk then stalled the window, #57).
             if !self.progress_file_cleared {
                 self.progress_file_cleared = true;
-                if path.exists() {
-                    let _ = std::fs::remove_file(&path);
-                }
+                crate::pulse::write_soon(path, None);
             }
             return;
         }
@@ -107,7 +105,8 @@ impl CraftApp {
         if let Ok(json) = serde_json::to_string(&serde_json::json!({
             "items": serde_json::Value::Object(items)
         })) {
-            Self::atomic_write(&path, json.as_bytes());
+            // Ten times a second: not on the window's thread.
+            crate::pulse::write_soon(path, Some(json.into_bytes()));
         }
     }
 
@@ -138,6 +137,10 @@ impl CraftApp {
 
     /// Run pause/resume/cancel orders left by standalone progress windows.
     pub(crate) fn check_cmd(&mut self) {
+        if !crate::pulse::there("cmd.json") {
+            return;
+        }
+        crate::pulse::taken("cmd.json");
         let path = match crate::model::config_dir() {
             Some(p) => p.join("cmd.json"),
             None => return,
@@ -438,10 +441,7 @@ impl CraftApp {
     /// Reload ui.json when the standalone Settings window rewrote it.
     /// Skipped while the Add dialog is open (never clobber typing).
     pub(crate) fn watch_ui_state(&mut self) {
-        let Some(path) = Self::ui_state_path() else {
-            return;
-        };
-        let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
+        let Some((mtime, _)) = crate::pulse::stamp("ui.json") else {
             return;
         };
         let changed = self.last_ui_mtime.get().map(|t| mtime > t).unwrap_or(true);
@@ -537,11 +537,8 @@ impl CraftApp {
         if let Some(path) = Self::ui_state_path() {
             if let Ok(data) = std::fs::read_to_string(path) {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&data) {
-                    self.ui_scale_auto = v.get("ui_scale").is_none();
-                    self.ui_scale = v
-                        .get("ui_scale")
-                        .and_then(|x| x.as_u64())
-                        .map_or(1.0, |pct| (pct.clamp(75, 300) as f32) / 100.0);
+                    self.ui_scale_auto = crate::model::picked_zoom(&v).is_none();
+                    self.ui_scale = crate::model::zoom_in(&v);
                     if let Some(arr) = v.get("columns").and_then(|c| c.as_array()) {
                         let mut order = Vec::new();
                         for item in arr {

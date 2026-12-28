@@ -8,7 +8,9 @@ impl CraftApp {
     /// Options for a side request (ZIP listing) made for an existing row.
     pub(crate) fn side_opts(&self, d: &DownloadItem) -> EngineOpts {
         EngineOpts {
-            user_agent: if self.user_agent.trim().is_empty() {
+            user_agent: if let Some(own) = d.own_agent() {
+                own.to_string()
+            } else if self.user_agent.trim().is_empty() {
                 format!("download_craft/{}", crate::model::APP_VERSION)
             } else {
                 self.user_agent.clone()
@@ -355,7 +357,8 @@ impl CraftApp {
 
     /// Final save folder for a file (optionally into a category subfolder).
     pub(crate) fn save_dir_for(&self, filename: &str) -> String {
-        if self.category_folders {
+        let asked = !self.add_dir.is_empty() && self.add_dir == self.phone.asked_folder;
+        if self.category_folders && !asked {
             // Ordered user rules first (P3.2), category fallback second.
             if let Some(rule) = self.folder_rules.iter().find(|r| r.matches(filename)) {
                 if !rule.folder.trim().is_empty() {

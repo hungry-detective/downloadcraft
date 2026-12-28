@@ -22,6 +22,7 @@ public class MainActivity extends GameActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         Platform.activity = new WeakReference<>(this);
+        Platform.windowComes();
         super.onCreate(savedInstanceState);
         // GameActivity draws under the status and navigation bars; the app
         // does not leave room for them, so keep it between the bars. (After

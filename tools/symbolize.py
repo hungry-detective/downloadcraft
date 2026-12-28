@@ -73,7 +73,7 @@ class Dbghelp:
     def name(self, offset):
         addr = ctypes.c_uint64(self.base + offset)
         info = self.SYMBOL_INFOW()
-        info.SizeOfStruct = ctypes.sizeof(self.SYMBOL_INFOW) - ctypes.sizeof(wt.WCHAR) * 1024 + ctypes.sizeof(wt.WCHAR)
+        info.SizeOfStruct = 88  # sizeof(SYMBOL_INFOW) with a one-letter Name: dbghelp refuses any other
         info.MaxNameLen = 1024
         disp = ctypes.c_uint64(0)
         if not self.dll.SymFromAddrW(self.proc, addr, ctypes.byref(disp), ctypes.byref(info)):

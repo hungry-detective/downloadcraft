@@ -1,4 +1,76 @@
-# Download Craft 0.14.2
+# Download Craft 0.15.0
+
+Sharing a link on Android no longer takes you out of the app you are in, and on
+a computer every window follows the interface size.
+
+## What's new
+
+- **Android: a small sheet over the other app (#71).** Share a video from
+  YouTube, TikTok or any app to Download Craft: its picture, title, qualities
+  with sizes, sound only and subtitles show right there. One tap, and it
+  downloads in the background while you go on watching. Download Craft need not
+  be open. If you like the whole app better, turn the sheet off in Settings →
+  Layout.
+- **Android: other apps can send more than a link (#69).** Referer, user agent,
+  cookies and other headers, a file name and a folder. The names that other
+  download managers use work too. Everything is written down in
+  [docs/ANDROID-INTENTS.md](https://github.com/hungry-detective/downloadcraft/blob/master/docs/ANDROID-INTENTS.md).
+
+## Fixes
+
+- **Small windows on a 4K screen (#70).** Only the main window, Add download and
+  Settings followed the interface size. Now all of them do: Download File Info,
+  the progress window, Download complete, Queues, History and the rest. Saving
+  the settings also no longer turns off the automatic size of a 4K screen. The
+  size is in Settings → Appearance → Interface size, or Ctrl + and Ctrl -.
+- **The window could freeze while the disk was busy (#67).** It read small files
+  itself, and waited when the disk had to wake up or a virus scanner held a
+  file. A thread of its own does that now.
+- **Android: the browser opened from another app** starts its downloads at once,
+  also when Download Craft itself was not open.
+- **Android: a new link could end up in a failed download.** After a site had
+  refused one file, the next link was saved under that file's name. Only a new
+  link for the same file is taken now.
+- **Android: several links shared at once** are all added, not only the last.
+- **Android: a video could be named "- YouTube"** when YouTube did not show its
+  page. The real title is used.
+- **Pause and Resume in the progress window** act at once. They could take up to
+  two seconds.
+
+## Install
+
+**Windows 10/11.** Run `DownloadCraft-0.15.0-windows-x64-setup.exe` (installs
+for your user, no administrator rights), or extract
+`DownloadCraft-0.15.0-windows-x64-portable.zip` and run `download_craft.exe`.
+Windows on ARM: `DownloadCraft-0.15.0-windows-arm64-setup.exe`; 32-bit
+Windows: `DownloadCraft-0.15.0-windows-x86-setup.exe`. Windows 7/8.1
+(64-bit): extract `DownloadCraft-0.15.0-windows-x64-win7.zip`. Already
+installed: About → Check again.
+
+**macOS 12+.** Unzip `DownloadCraft-0.15.0-macos-Universal.zip` and move
+`Download Craft.app` into Applications. This build is not notarized: right-click
+→ Open the first time.
+
+**Linux (glibc 2.28+).** x86-64: `downloadcraft_0.15.0_amd64.deb` (Ubuntu,
+Debian, Mint), `downloadcraft-0.15.0-1.x86_64.rpm` (Fedora, openSUSE),
+`downloadcraft-0.15.0-1-x86_64.pkg.tar.zst` (Arch) or
+`DownloadCraft-0.15.0-x86_64.AppImage`. ARM64:
+`downloadcraft_0.15.0_arm64.deb`, `downloadcraft-arm64-0.15.0-1.aarch64.rpm`
+or `DownloadCraft-arm64-0.15.0.AppImage`.
+
+**Android 8+ (preview).** Open `DownloadCraft-0.15.0-android.apk` on your
+phone and allow installing it.
+
+**Browser extensions.** Firefox: install
+[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
+or load `DownloadCraft-Firefox-0.11.59.xpi` from
+`about:debugging#/runtime/this-firefox`. Edge: install
+[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
+Chrome and Brave: extract `DownloadCraft-Chrome-0.11.59.zip` and load the
+extracted folder in `chrome://extensions`. With the app running, the
+extension updates itself.
+
+# Earlier: Download Craft 0.14.2
 
 A small release with fixes for Android. On a computer there is one change: a
 clear message for a link that holds no video.
@@ -15,39 +87,6 @@ clear message for a link that holds no video.
 - **Android: arrows in Settings** were shown as empty squares.
 - **All systems:** a link that holds only such small pictures now stops with a
   message that says so, in place of a file that does not play.
-
-## Install
-
-**Windows 10/11.** Run `DownloadCraft-0.14.2-windows-x64-setup.exe` (installs
-for your user, no administrator rights), or extract
-`DownloadCraft-0.14.2-windows-x64-portable.zip` and run `download_craft.exe`.
-Windows on ARM: `DownloadCraft-0.14.2-windows-arm64-setup.exe`; 32-bit
-Windows: `DownloadCraft-0.14.2-windows-x86-setup.exe`. Windows 7/8.1
-(64-bit): extract `DownloadCraft-0.14.2-windows-x64-win7.zip`. Already
-installed: About → Check again.
-
-**macOS 12+.** Unzip `DownloadCraft-0.14.2-macos-Universal.zip` and move
-`Download Craft.app` into Applications. This build is not notarized: right-click
-→ Open the first time.
-
-**Linux (glibc 2.28+).** x86-64: `downloadcraft_0.14.2_amd64.deb` (Ubuntu,
-Debian, Mint), `downloadcraft-0.14.2-1.x86_64.rpm` (Fedora, openSUSE),
-`downloadcraft-0.14.2-1-x86_64.pkg.tar.zst` (Arch) or
-`DownloadCraft-0.14.2-x86_64.AppImage`. ARM64:
-`downloadcraft_0.14.2_arm64.deb`, `downloadcraft-arm64-0.14.2-1.aarch64.rpm`
-or `DownloadCraft-arm64-0.14.2.AppImage`.
-
-**Android 8+ (preview).** Open `DownloadCraft-0.14.2-android.apk` on your
-phone and allow installing it.
-
-**Browser extensions.** Firefox: install
-[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
-or load `DownloadCraft-Firefox-0.11.59.xpi` from
-`about:debugging#/runtime/this-firefox`. Edge: install
-[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
-Chrome and Brave: extract `DownloadCraft-Chrome-0.11.59.zip` and load the
-extracted folder in `chrome://extensions`. With the app running, the
-extension updates itself.
 
 # Earlier: Download Craft 0.14.1
 

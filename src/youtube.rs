@@ -418,7 +418,8 @@ fn page_title(html: &str) -> Option<String> {
     let start = html.find("<title>")? + 7;
     let end = html[start..].find("</title>")? + start;
     let title = html[start..end].trim();
-    let title = title.strip_suffix(" - YouTube").unwrap_or(title);
+    // "- YouTube" alone: the page of a video it would not show us.
+    let title = title.strip_suffix("- YouTube").unwrap_or(title).trim();
     let title = title
         .replace("&amp;", "&")
         .replace("&quot;", "\"")
@@ -1424,6 +1425,15 @@ mod tests {
         assert_eq!(known_size(link, 0), Some(1000));
         assert!(facts_from_page("https://m.youtube.com/watch?v=zzzzzzzzzzz", page).is_none());
         assert!(facts_from_page(link, "").is_none());
+    }
+
+    /// A page YouTube would not show has only its own name in the title.
+    #[test]
+    fn a_refused_page_has_no_title() {
+        assert_eq!(page_title("<title> - YouTube</title>"), None);
+        assert_eq!(page_title("<title>- YouTube</title>"), None);
+        assert_eq!(page_title("<title>YouTube</title>"), None);
+        assert_eq!(page_title("<title>Me at the zoo - YouTube</title>").as_deref(), Some("Me at the zoo"));
     }
 
     #[test]

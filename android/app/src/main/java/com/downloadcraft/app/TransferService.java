@@ -28,6 +28,8 @@ public class TransferService extends Service {
     static final String ACTION_UPDATE = "com.downloadcraft.app.UPDATE";
 
     private static volatile boolean running;
+    /** Something is downloading. It can end before Android has started us. */
+    private static volatile boolean wanted;
     private static volatile String title = "", text = "", lines = "";
     private static volatile int percent = -1;
 
@@ -45,6 +47,7 @@ public class TransferService extends Service {
         percent = Integer.parseInt(a[3]);
         lines = a.length > 4 ? a[4] : "";
         Context app = ctx.getApplicationContext();
+        wanted = count > 0;
         if (count <= 0) {
             if (running) app.stopService(new Intent(app, TransferService.class));
             return;
@@ -100,6 +103,11 @@ public class TransferService extends Service {
             ServiceCompat.startForeground(this, NOTICE_ID, n, type);
         } catch (Exception e) {
             android.util.Log.w("DownloadCraft", "startForeground failed", e);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (!wanted) {
+            // Over already: the notice would have stayed for good.
             stopSelf();
             return START_NOT_STICKY;
         }

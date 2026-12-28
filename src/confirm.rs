@@ -2131,7 +2131,7 @@ impl eframe::App for ConfirmApp {
         }
         if (self.win_h - want_h).abs() > 0.5 {
             self.win_h = want_h;
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(DM_W, want_h)));
+            crate::platform::resize_to(ctx, egui::vec2(DM_W, want_h));
         }
         // Esc closes, unless a menu is open (those close on the same key).
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !self.cat_open && !self.recent_open {

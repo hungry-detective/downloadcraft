@@ -59,7 +59,13 @@ fn app_lock() -> Option<std::sync::MutexGuard<'static, AppCell>> {
 /// A file that came inside the app (its assets).
 pub fn asset(name: &str) -> Option<Vec<u8>> {
     use std::io::Read;
-    let app = ANDROID_APP.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    let Some(app) = ANDROID_APP.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        // Started without the window: Java copies it out.
+        let copy = call("asset", &[name])?;
+        let bytes = std::fs::read(&copy).ok();
+        let _ = std::fs::remove_file(&copy);
+        return bytes;
+    };
     let name = std::ffi::CString::new(name).ok()?;
     let mut out = Vec::new();
     app.asset_manager().open(&name)?.read_to_end(&mut out).ok()?;
@@ -380,43 +386,10 @@ fn android_main(app: AndroidApp) {
     // of the same run, and the old screen's loop is let to end first.
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    android_logger::init_once(
-        android_logger::Config::default()
-            .with_max_level(log::LevelFilter::Info)
-            .with_tag("DownloadCraft"),
-    );
-    // A panic's message in logcat, not only "process ended".
-    std::panic::set_hook(Box::new(|info| {
-        log::error!("panic: {info}");
-    }));
-    START.get_or_init(Instant::now);
-
-    if let Some(data) = app.internal_data_path() {
-        std::env::set_var("DOWNLOAD_CRAFT_DATA", &data);
-        // Tools and their caches go there too.
-        std::env::set_var("HOME", &data);
-    }
+    set_up(app.internal_data_path(), app.external_data_path());
     // Notifications (Android 13+) and, on Android 8-10, the storage.
     let _ = call("ask_permissions", &[]);
-    let public = call("downloads_dir", &[]).filter(|d| !d.is_empty());
-    match public {
-        Some(d) => std::env::set_var("DOWNLOAD_CRAFT_DOWNLOADS", d),
-        None => {
-            if let Some(ext) = app.external_data_path() {
-                let downloads = ext.join("Download");
-                let _ = std::fs::create_dir_all(&downloads);
-                std::env::set_var("DOWNLOAD_CRAFT_DOWNLOADS", &downloads);
-            }
-        }
-    }
     log::info!("Download Craft {} starting", crate::model::APP_VERSION);
-
-    let rt = Arc::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime"),
-    );
 
     *ANDROID_APP.lock().unwrap_or_else(|e| e.into_inner()) = Some(app.clone());
     let options = eframe::NativeOptions {
@@ -430,21 +403,106 @@ fn android_main(app: AndroidApp) {
             crate::app::setup_fonts(cc);
             crate::app::apply_theme(&cc.egui_ctx, &crate::app::stored_theme());
             *CTX.lock().unwrap_or_else(|e| e.into_inner()) = Some(cc.egui_ctx.clone());
+            crate::pulse::start(&cc.egui_ctx);
             // A second start of the window (Android made the screen again)
             // keeps the app that is already running.
-            let shared = APP
-                .get_or_init(|| Arc::new(Mutex::new(AppCell(crate::app::CraftApp::new(rt)))))
-                .clone();
-            static BG: std::sync::Once = std::sync::Once::new();
-            BG.call_once(|| {
-                let _ = std::thread::Builder::new().name("background".into()).spawn(background);
-            });
+            // So does one started for a shared link (`begin`).
+            let shared = the_app();
             Ok(Box::new(Root { app: shared, kb: Keyboard::default() }))
         }),
     );
     if let Err(e) = result {
         log::error!("the window could not start: {e}");
     }
+}
+
+/// The log, and where the app's things are kept.
+fn set_up(data: Option<std::path::PathBuf>, external: Option<std::path::PathBuf>) {
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_max_level(log::LevelFilter::Info)
+            .with_tag("DownloadCraft"),
+    );
+    // A panic's message in logcat, not only "process ended".
+    std::panic::set_hook(Box::new(|info| {
+        log::error!("panic: {info}");
+    }));
+    START.get_or_init(Instant::now);
+
+    if let Some(data) = data {
+        std::env::set_var("DOWNLOAD_CRAFT_DATA", &data);
+        // Tools and their caches go there too.
+        std::env::set_var("HOME", &data);
+    }
+    let public = call("downloads_dir", &[]).filter(|d| !d.is_empty());
+    match public {
+        Some(d) => std::env::set_var("DOWNLOAD_CRAFT_DOWNLOADS", d),
+        None => {
+            if let Some(ext) = external {
+                let downloads = ext.join("Download");
+                let _ = std::fs::create_dir_all(&downloads);
+                std::env::set_var("DOWNLOAD_CRAFT_DOWNLOADS", &downloads);
+            }
+        }
+    }
+}
+
+/// The app itself, made once, with its background thread.
+fn the_app() -> Arc<Mutex<AppCell>> {
+    let app = APP
+        .get_or_init(|| {
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+            Arc::new(Mutex::new(AppCell(crate::app::CraftApp::new(Arc::new(rt)))))
+        })
+        .clone();
+    static BG: std::sync::Once = std::sync::Once::new();
+    BG.call_once(|| {
+        let _ = std::thread::Builder::new().name("background".into()).spawn(background);
+    });
+    app
+}
+
+/// The other Android libraries' context, set by us and not by the window yet.
+static LENT: AtomicBool = AtomicBool::new(false);
+
+/// `Platform.beginQuiet(context)`: the app without its window, for a link
+/// shared from another app and for the browser opened on its own. Only
+/// called while no window was made in this process.
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_downloadcraft_app_Platform_beginQuiet(env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void, context: *mut std::ffi::c_void) {
+    if APP.get().is_some() || LENT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if !dcjni::begin(env, context) {
+        return;
+    }
+        let _ = std::thread::Builder::new().name("begin".into()).stack_size(8 << 20).spawn(|| {
+        let dir = |name: &str| call("dir", &[name]).filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
+        set_up(dir("data"), dir("external"));
+        log::info!("Download Craft {} starting without its window", crate::model::APP_VERSION);
+        crate::pulse::start(quiet_ctx());
+        the_app();
+    });
+}
+
+/// `Platform.giveBack()`: the window is about to be made, and its library
+/// sets that context itself (it stops the app when it is set already).
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_downloadcraft_app_Platform_giveBack(_env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void) {
+    if LENT.load(Ordering::SeqCst) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| dcjni::give_back());
+    }
+}
+
+/// egui's context while there is no window (only its light or dark look is used).
+fn quiet_ctx() -> &'static egui::Context {
+    static CTX: OnceLock<egui::Context> = OnceLock::new();
+    CTX.get_or_init(|| {
+        let ctx = egui::Context::default();
+        crate::app::apply_theme(&ctx, &crate::app::stored_theme());
+        ctx
+    })
 }
 
 /// The background thread: what came in, the downloads moving on while the
@@ -467,15 +525,15 @@ fn background() {
             for line in lines.lines() {
                 g.0.droid_incoming(line);
             }
+            // The notice is told again: the share sheet put one up itself.
+            notice_sig.clear();
             if let Some(ctx) = ctx_now() {
                 ctx.request_repaint();
             }
         }
         if idle && last_tick.elapsed() >= Duration::from_millis(900) {
             last_tick = Instant::now();
-            if let Some(ctx) = ctx_now() {
-                g.0.droid_tick(&ctx);
-            }
+            g.0.droid_tick(&ctx_now().unwrap_or_else(|| quiet_ctx().clone()));
         }
         if last_notice.elapsed() < Duration::from_millis(950) {
             continue;

@@ -297,6 +297,8 @@ public class BrowserActivity extends Activity {
         root.addView(bottom, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(64)));
         setContentView(root);
 
+        // Opened on its own (as a browser): its downloads need the app too.
+        Platform.begin(this);
         updateShield();
         Uri start = getIntent().getData();
         restoreTabs();
@@ -3694,69 +3696,12 @@ public class BrowserActivity extends Activity {
      *  of choices, the original first; {@code picked[0]} is what the chosen
      *  one adds to the quality. */
     private void soundRow(LinearLayout into, org.json.JSONArray tracks, String[] picked) throws org.json.JSONException {
-        if (tracks == null || tracks.length() < 2) return;
-        TextView head = new TextView(this);
-        head.setText("Sound language");
-        head.setTextColor(DIM);
-        head.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        head.setPadding(dp(4), 0, 0, dp(2));
-        into.addView(head);
-        LinearLayout row = new LinearLayout(this);
-        List<TextView> all = new ArrayList<>();
-        for (int i = 0; i < tracks.length(); i++) {
-            String key = tracks.getJSONObject(i).optString("key");
-            TextView c = new TextView(this);
-            c.setText(tracks.getJSONObject(i).optString("label"));
-            c.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-            c.setSingleLine(true);
-            c.setGravity(Gravity.CENTER);
-            c.setPadding(dp(14), 0, dp(14), 0);
-            c.setTextColor(i == 0 ? Color.WHITE : FG);
-            c.setBackground(round(i == 0 ? ACCENT : Color.rgb(0x2A, 0x2E, 0x37), 18));
-            c.setOnClickListener(v -> {
-                picked[0] = key;
-                for (TextView one : all) {
-                    one.setTextColor(one == v ? Color.WHITE : FG);
-                    one.setBackground(round(one == v ? ACCENT : Color.rgb(0x2A, 0x2E, 0x37), 18));
-                }
-            });
-            all.add(c);
-            LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(-2, dp(38));
-            l.setMargins(dp(4), dp(4), dp(4), dp(8));
-            row.addView(c, l);
-        }
-        android.widget.HorizontalScrollView slide = new android.widget.HorizontalScrollView(this);
-        slide.setHorizontalScrollBarEnabled(false);
-        slide.addView(row);
-        into.addView(slide);
+        new SheetParts(this, false).soundRow(into, tracks, picked);
     }
 
     /** A quality: its name over its size. */
     private View quality(String label, String size, boolean primary, View.OnClickListener click) {
-        LinearLayout b = new LinearLayout(this);
-        b.setOrientation(LinearLayout.VERTICAL);
-        b.setGravity(Gravity.CENTER);
-        b.setBackground(round(primary ? ACCENT : Color.rgb(0x2A, 0x2E, 0x37), 14));
-        TextView t = new TextView(this);
-        t.setText(label);
-        t.setTextColor(primary ? Color.WHITE : FG);
-        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        t.setGravity(Gravity.CENTER);
-        t.setSingleLine(true);
-        b.addView(t);
-        if (!size.isEmpty()) {
-            TextView s = new TextView(this);
-            s.setText(size);
-            s.setTextColor(primary ? 0xFFDCE7FF : DIM);
-            s.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            s.setGravity(Gravity.CENTER);
-            b.addView(s);
-        }
-        b.setOnClickListener(click);
-        LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(0, dp(52), 1);
-        l.setMargins(dp(4), dp(4), dp(4), dp(4));
-        b.setLayoutParams(l);
-        return b;
+        return new SheetParts(this, false).quality(label, size, primary, click);
     }
 
     private void loadInto(android.widget.ImageView img, String url) {

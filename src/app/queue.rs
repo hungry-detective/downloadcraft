@@ -383,6 +383,8 @@ impl CraftApp {
             max_retries: item.eff_retries(self.max_retries),
             user_agent: if !rule.user_agent.trim().is_empty() {
                 rule.user_agent.trim().to_string()
+            } else if let Some(own) = item.own_agent() {
+                own.to_string()
             } else if self.user_agent.trim().is_empty() {
                 format!("download_craft/{}", crate::model::APP_VERSION)
             } else {
@@ -1122,13 +1124,35 @@ impl CraftApp {
         if dir.trim().is_empty() {
             return;
         }
-        let Ok(rd) = std::fs::read_dir(dir.trim()) else { return };
-        let Some(keep) = crate::model::config_dir().map(|d| d.join("torrent").join("watched")) else { return };
-        for e in rd.flatten() {
-            let p = e.path();
-            if !p.is_file() || !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("torrent")) {
-                continue;
+        // Looked through on a thread of its own (it may be a network folder
+        // or a disk that sleeps); what it found is taken the next time.
+        static FOUND: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+        static LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let found = std::mem::take(&mut *FOUND.lock().unwrap_or_else(|e| e.into_inner()));
+        if found.is_empty() {
+            if !LOOKING.swap(true, Ordering::SeqCst) {
+                struct Done;
+                impl Drop for Done {
+                    fn drop(&mut self) {
+                        LOOKING.store(false, Ordering::SeqCst);
+                    }
+                }
+                let done = Done;
+                crate::threads::go(move || {
+                    let _done = done;
+                    let Ok(rd) = std::fs::read_dir(dir.trim()) else { return };
+                    let new: Vec<_> = rd
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("torrent")) && p.is_file())
+                        .collect();
+                    *FOUND.lock().unwrap_or_else(|e| e.into_inner()) = new;
+                });
             }
+            return;
+        }
+        let Some(keep) = crate::model::config_dir().map(|d| d.join("torrent").join("watched")) else { return };
+        for p in found {
             let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             let _ = std::fs::create_dir_all(&keep);
             let copy = keep.join(format!("{}-{name}", chrono::Local::now().format("%Y%m%d%H%M%S")));
@@ -1342,7 +1366,7 @@ impl CraftApp {
             let pct = if zreset { 100 } else if zin { pct + 10 } else { pct - 10 }.clamp(75, 300);
             self.ui_scale = pct as f32 / 100.0;
             self.ui_scale_auto = false;
-            crate::model::ui_pref_set_u64("ui_scale", pct as u64);
+            crate::model::set_ui_scale(pct as u64);
             return;
         }
         if up || down || home || end {

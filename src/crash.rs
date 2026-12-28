@@ -795,7 +795,7 @@ impl CrashApp {
         let want = (by + bh + 22.0 - o.y).ceil();
         if (want - self.height).abs() > 1.0 {
             self.height = want;
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(W, want)));
+            crate::platform::resize_to(&ctx, egui::vec2(W, want));
         }
         let _ = &self.name;
     }

@@ -855,6 +855,9 @@ impl CraftApp {
             Some(p) => p,
             None => return false,
         };
+        if !crate::pulse::there("native_inbox.json") {
+            return false;
+        }
         let _guard = crate::model::fs_lock("inbox");
         if !_guard.owned() { return false; }
         let data = match std::fs::read_to_string(&path) {
@@ -1015,10 +1018,13 @@ impl CraftApp {
             None => return,
         };
         // Unchanged since the last merge: nothing new to take (read every
-        // 2 seconds, it was the idle window's main disk work).
-        let stamp = std::fs::metadata(&path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+        // 2 seconds, it was the idle window's main disk work). A file as
+        // old as this look is read once more later: some disks keep times
+        // only to 2 seconds.
+        let stamp = crate::pulse::stamp("queue.json");
         if let (Some((t, n)), Some((seen_t, seen_n, at))) = (stamp, self.queue_disk_seen) {
-            if t == seen_t && n == seen_n && at.elapsed() < std::time::Duration::from_secs(30) {
+            let fresh = t.elapsed().map_or(true, |age| age < std::time::Duration::from_secs(60));
+            if t == seen_t && n == seen_n && (!fresh || at.elapsed() < std::time::Duration::from_secs(30)) {
                 return;
             }
         }
@@ -1104,6 +1110,10 @@ impl CraftApp {
             Some(p) => p.join("wake.json"),
             None => return,
         };
+        if !crate::pulse::there("wake.json") {
+            return;
+        }
+        crate::pulse::taken("wake.json");
         let _guard = crate::model::fs_lock("wake");
         if !_guard.owned() { return; }
         let data = match std::fs::read_to_string(&path) {

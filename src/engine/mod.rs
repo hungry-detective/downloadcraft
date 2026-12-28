@@ -621,7 +621,12 @@ impl CapturedHeaders {
         let headers: Vec<(String, String)> = headers
             .iter()
             .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
-            .filter(|(k, v)| replayable_header(k) && k != subtitles::SENT_AS && !v.is_empty() && !v.contains(['\r', '\n']))
+            // "!name": another app on the phone asked for it, so any name goes.
+            .filter_map(|(k, v)| match k.strip_prefix('!') {
+                Some(own) => (!own_business(own)).then(|| (own.to_string(), v)),
+                None => replayable_header(&k).then_some((k, v)),
+            })
+            .filter(|(k, v)| k != subtitles::SENT_AS && !v.is_empty() && !v.contains(['\r', '\n']))
             .collect();
         if headers.is_empty() { Self { subs, ..Self::default() } } else { Self { site, headers, subs } }
     }
@@ -636,6 +641,15 @@ impl CapturedHeaders {
 /// headers are the engine's own business.
 pub fn replayable_header(name: &str) -> bool {
     name == "origin" || name == "authorization" || (name.starts_with("x-") && name != "x-client-data")
+}
+
+/// Headers the engine always sets by itself.
+fn own_business(name: &str) -> bool {
+    name.is_empty()
+        || matches!(
+            name,
+            "host" | "range" | "if-range" | "content-length" | "connection" | "accept-encoding" | "transfer-encoding" | "te" | "upgrade" | "cookie" | "referer" | "user-agent"
+        )
 }
 
 /// Registrable site of a URL's host ("a.b.example.co.uk" -> "example.co.uk",
@@ -1169,14 +1183,18 @@ impl EngineOpts {
         if !self.cookie.trim().is_empty() {
             r = r.header(reqwest::header::COOKIE, self.cookie.trim().to_string());
         }
+        // In place of the defaults above, never beside them (`header` adds a
+        // second one).
+        let mut own = reqwest::header::HeaderMap::new();
         for (name, value) in url.map(|u| self.headers_for(u)).unwrap_or_default() {
             if let (Ok(n), Ok(v)) = (
                 reqwest::header::HeaderName::from_bytes(name.as_bytes()),
                 reqwest::header::HeaderValue::from_str(&value),
             ) {
-                r = r.header(n, v);
+                own.insert(n, v);
             }
         }
+        r = r.headers(own);
         let digest = if self.username.trim().is_empty() { None } else { mutex_guard(&self.digest).clone() };
         if let (Some(mut d), Some(u)) = (digest, url) {
             let uri = reqwest::Url::parse(u)
@@ -3196,6 +3214,21 @@ async fn download_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #69: an app on the phone asks for headers of any name; the
+    /// ones the engine sets itself are left alone.
+    #[test]
+    fn headers_another_app_asked_for_are_sent() {
+        let given = [("!Accept-Language", "bn"), ("!Range", "bytes=0-1"), ("Accept", "*/*"), ("X-Key", "1")];
+        let map = given.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let h = CapturedHeaders::for_url("http://media.example/f.mp4", &map).headers;
+        assert_eq!(h, vec![("accept-language".to_string(), "bn".to_string()), ("x-key".to_string(), "1".to_string())]);
+        let url = "http://media.example/f.mp4";
+        let opts = EngineOpts { captured_headers: CapturedHeaders::for_url(url, &map), ..Default::default() };
+        let sent = opts.apply(reqwest::Client::new().get(url), Some(url)).build().unwrap();
+        let langs: Vec<_> = sent.headers().get_all("accept-language").iter().collect();
+        assert_eq!(langs, ["bn"], "in place of ours, not beside it");
+    }
 
     /// Live: the length and size estimate of a real stream (set DC_STREAM_URL
     /// and DC_STREAM_REFERER), as the Add dialog shows them.

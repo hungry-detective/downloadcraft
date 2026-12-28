@@ -266,6 +266,20 @@ fn folder_dialog(now: &str, title: &str) -> rfd::FileDialog {
     d
 }
 
+/// Phone: whether a shared link opens the small sheet or the app.
+fn shared_links_card(ui: &mut Ui) {
+    let mut open = true;
+    card(ui, "Shared links", None, &mut open, |ui| {
+        let mut sheet = !crate::model::ui_pref_bool("share_full_app", false);
+        if switch_row(ui, "share_sheet", &mut sheet, "Small sheet over the other app", "A link shared from YouTube or another app is chosen and downloaded there. Off: Download Craft opens.") {
+            crate::model::ui_pref_set_bool("share_full_app", !sheet);
+            // The share screen reads it before the app is up.
+            #[cfg(target_os = "android")]
+            crate::android::call("pref_set", &["share_full_app", if sheet { "" } else { "1" }]);
+        }
+    });
+}
+
 /// The phone's download cards: each look shown with a pretend download.
 fn download_cards(ui: &mut Ui) {
     use crate::app::phone_flow as flow;
@@ -652,9 +666,7 @@ fn load() -> Settings {
             ev.2 = f.to_string();
         }
     }
-    if let Some(n) = g("ui_scale").and_then(|x| x.as_u64()) {
-        s.ui_scale = n.clamp(UI_SCALE_MIN as u64, UI_SCALE_MAX as u64) as u32;
-    }
+    s.ui_scale = (crate::model::ui_zoom() * 100.0).round() as u32;
     if let Some(b) = g("system_title_bar").and_then(|x| x.as_bool()) {
         s.system_title_bar = b;
     }
@@ -946,7 +958,12 @@ fn save(s: &Settings) -> bool {
     set(obj, "watch_clipboard", s.watch_clipboard.into());
     set(obj, "start_with_windows", s.start_with_windows.into());
     set(obj, "system_title_bar", s.system_title_bar.into());
-    set(obj, "ui_scale", s.ui_scale.into());
+    // Only a size picked here: Save used to write 100 % over the size a 4K
+    // screen had been given (issue #70).
+    if s.ui_scale != (crate::model::ui_zoom() * 100.0).round() as u32 {
+        set(obj, "ui_scale", s.ui_scale.into());
+        set(obj, "ui_scale_picked", true.into());
+    }
     set(obj, "ui_font", s.ui_font.trim().into());
     set(obj, "accent", s.accent.trim().into());
     set(obj, "extract_auto", s.extract_auto.into());
@@ -1380,7 +1397,7 @@ pub fn run() -> eframe::Result<()> {
         .with_decorations(crate::platform::system_title_bar());
     if !crate::platform::system_title_bar() {
         let size = if classic_look() { [452.0 * settings_scale(), CLASSIC_OPTIONS_H * settings_scale() + TITLE_H] } else { [640.0 * settings_scale(), 460.0 * settings_scale() + TITLE_H] };
-        viewport = viewport.with_inner_size(size);
+        viewport = viewport.with_inner_size(crate::platform::at_most_screen(size));
     }
     if crate::app::phone_mode() {
         viewport = viewport.with_inner_size([412.0, 860.0]).with_min_inner_size([320.0, 480.0]);
@@ -1397,7 +1414,7 @@ pub fn run() -> eframe::Result<()> {
     }
     eframe::run_native(
         "Settings",
-        crate::platform::native_options(viewport),
+        crate::platform::native_options_own_size(viewport),
         Box::new(|cc| {
             crate::platform::guard_gpu(cc);
             crate::app::setup_fonts(cc);
@@ -1502,12 +1519,8 @@ fn settings_scale() -> f32 {
 }
 
 fn read_settings_scale() -> f32 {
-    crate::model::config_dir()
-        .and_then(|p| std::fs::read_to_string(p.join("ui.json")).ok())
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get("ui_scale").and_then(|x| x.as_u64()))
-        .map(|n| n.clamp(UI_SCALE_MIN as u64, UI_SCALE_MAX as u64) as f32 / 100.0)
-        .unwrap_or(1.0)
+    // Not so large that its list and its Save button no longer fit.
+    crate::platform::zoom_that_fits(crate::model::ui_zoom(), egui::vec2(560.0, 445.0))
 }
 
 impl eframe::App for SettingsApp {
@@ -1931,7 +1944,10 @@ impl SettingsApp {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
                             match pane {
                                 0 => skip_cards(REMOTE_CARDS, || self.pane_appearance(ui)),
-                                PANE_LAYOUT => download_cards(ui),
+                                PANE_LAYOUT => {
+                                    shared_links_card(ui);
+                                    download_cards(ui);
+                                }
                                 3 => self.pane_engine(ui),
                                 6 => self.pane_proxy(ui),
                                 PANE_REMOTE => phone_remote_page(ui),
@@ -6395,10 +6411,10 @@ impl SettingsApp {
                 }
             });
             if apply {
-                crate::model::ui_pref_set_u64("ui_scale", *scale as u64);
+                crate::model::set_ui_scale(*scale as u64);
             }
             ui.add_space(4.0);
-            hint(ui, "Text, icons and spacing of the main window and this Settings window, from 75% to 300% (Ctrl + and Ctrl - in the main window too). The main window grows with it. Applies as soon as you let go of the slider.");
+            hint(ui, "Text, icons and spacing of every window, from 75% to 300% (Ctrl + and Ctrl - in the main window too). The windows grow with it. Applies as soon as you let go of the slider.");
         });
         }
 

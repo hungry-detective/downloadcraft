@@ -2298,10 +2298,12 @@ impl eframe::App for CraftApp {
                 self.ui_scale_auto = false;
                 // The monitor's width at Windows' own scale.
                 let wide = m.x * ctx.zoom_factor();
-                if wide >= 4400.0 {
-                    self.ui_scale = 2.0;
-                } else if wide >= 3200.0 {
-                    self.ui_scale = 1.5;
+                self.ui_scale = crate::model::zoom_for_screen(wide);
+                // The other windows read it: they do not measure the screen.
+                let pct = (self.ui_scale * 100.0).round() as u64;
+                let known = crate::model::ui_prefs().and_then(|v| v.get("ui_scale_auto")?.as_u64()).unwrap_or(100);
+                if pct != known && !phone_mode() {
+                    crate::model::ui_pref_set_u64("ui_scale_auto", pct);
                 }
             }
         }
@@ -2345,11 +2347,17 @@ impl eframe::App for CraftApp {
         self.check_scheduler();
         crate::crash::step("checking for downloads to start");
         // A Download window's "Download" starts at once: its start request
-        // is looked for every frame (one file check), not on the 2-second
-        // round below, which kept a clicked download waiting up to 2 s
-        // before anything happened.
-        if crate::model::config_dir().is_some_and(|d| d.join("wake.json").exists()) {
+        // is looked for every frame, not on the 2-second round below, which
+        // kept a clicked download waiting up to 2 s before anything
+        // happened. (`pulse` looks on the disk, and asks for a frame.)
+        if crate::pulse::there("wake.json") {
             self.check_wake();
+        }
+        // Pause, Resume and the rest from the other windows as well: they
+        // took up to 2 s. Changed settings are read first, as in that round.
+        if crate::pulse::there("cmd.json") {
+            self.watch_ui_state();
+            self.check_cmd();
         }
         self.check_inbox(ctx);
         // The rest of the frame is drawing (the label above stayed on through
@@ -2642,8 +2650,10 @@ impl eframe::App for CraftApp {
         self.take_dropped_files(ctx);
         if self.stats_at.elapsed() >= std::time::Duration::from_secs(30) {
             self.stats_at = Instant::now();
-            let s = crate::model::stats();
-            self.stats_line = if s.day_bytes > 0 { format!("today {}", format_bytes(s.day_bytes)) } else { String::new() };
+            // As the background thread last read it: read here, a disk that
+            // had to wake up froze the window for 16 s (issue #67).
+            let today = crate::pulse::today();
+            self.stats_line = if today > 0 { format!("today {}", format_bytes(today)) } else { String::new() };
         }
         self.enforce_quota();
         self.tick_queues();

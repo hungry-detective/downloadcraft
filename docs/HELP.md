@@ -36,6 +36,13 @@ whether that site should always go there. Change it in Settings → Site rules.
 Pair it once: Settings → Remote control on the PC shows a code to scan. Then
 either one can send downloads to the other.
 
+Share a link from YouTube or any app to Download Craft: a small sheet over that
+app shows the qualities, and one tap downloads. To open the whole app instead,
+turn it off in Settings → Layout.
+
+Making an app that sends downloads here, with headers, a name or a folder? See
+[ANDROID-INTENTS.md](ANDROID-INTENTS.md).
+
 ## The app stopped answering
 
 It writes a report and offers it at the next start. Sending it as an issue

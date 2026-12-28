@@ -525,6 +525,8 @@ struct ProgressApp {
     /// its old picture stretched to the new size until the next frame
     /// (about half a second: tall, narrow text, Part Info cut off).
     since_resize: u32,
+    /// The interface size its window was last drawn at (0: not yet).
+    zoom: f32,
     /// Shown on screen yet, and frames drawn in all.
     shown: bool,
     frames_total: u32,
@@ -881,6 +883,7 @@ fn new_window(id: u64, cascade: f32) -> Option<ProgressApp> {
         finish_sel,
         win_h: 0.0,
         since_resize: 0,
+        zoom: 0.0,
         shown: false,
         frames_total: 0,
         finished_at: None,
@@ -970,6 +973,11 @@ impl eframe::App for Host {
             open.extend(self.windows.iter().filter(|w| !w.closed).map(|w| w.id));
         }
         let system_bar = crate::platform::system_title_bar();
+        // All of them share one interface size: the tallest must fit.
+        let tall = self.windows.iter().filter(|w| !w.closed).map(|w| w.win_h).fold(0.0, f32::max);
+        if tall > 0.0 {
+            crate::platform::small_size(ctx, egui::vec2(PG_W, tall));
+        }
         for w in self.windows.iter_mut().filter(|w| !w.closed) {
             // Made only once its height is known (a live download's parts are
             // waited for, 0.3 s at most): with Direct3D, a window resized
@@ -1027,6 +1035,13 @@ impl eframe::App for Host {
             }
             ctx.show_viewport_immediate(vid, vb, |wctx, _| {
                 crate::platform::fill_corners(wctx);
+                // The interface size changed while it is open: the window
+                // is made for the size of that moment.
+                let zoom = wctx.zoom_factor();
+                if w.zoom != 0.0 && w.zoom != zoom {
+                    wctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(PG_W, w.win_h)));
+                }
+                w.zoom = zoom;
                 if show_now {
                     wctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 }
@@ -1083,8 +1098,12 @@ impl ProgressApp {
             Some(_) if parts > 0 && self.parts_open => card_h(parts.min(MAX_PART_ROWS)),
             Some(_) => PG_PART_HEAD_H,
         };
-        (match crate::model::work_area_rect(ctx) {
-            Some(w) => want_h.min((w.height() - 40.0).max(PG_MIN_H)),
+        // The whole screen counts, not what is left of it at a large
+        // interface size: that size gives way instead (`small_size`), or the
+        // row with Pause and Cancel was cut off.
+        let high = crate::model::work_area_unzoomed().map(|a| a.y).or_else(|| crate::model::work_area_rect(ctx).map(|w| w.height()));
+        (match high {
+            Some(h) => want_h.min((h - 40.0).max(PG_MIN_H)),
             None => want_h,
         }) - os_hdr()
     }

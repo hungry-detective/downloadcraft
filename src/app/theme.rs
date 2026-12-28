@@ -2,7 +2,6 @@
 //!
 //! Part of `src/app/mod.rs`, which re-exports everything here.
 
-use super::*;
 
 // ---------- theme ----------
 /// Unified geometry: every card, modal, field, and button across ALL
@@ -403,16 +402,7 @@ pub(crate) fn app_opened_at() -> i64 {
 }
 
 pub fn stored_theme() -> String {
-    config_dir()
-        .map(|d| d.join("ui.json"))
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| {
-            v.get("theme")
-                .and_then(|t| t.as_str())
-                .map(|s| s.to_string())
-        })
-        .unwrap_or_else(|| "dark".to_string())
+    crate::model::ui_pref_str("theme", "dark")
 }
 
 /// Widget-level theme shared by EVERY window: rounded controls, roomy

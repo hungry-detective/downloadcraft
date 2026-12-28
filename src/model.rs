@@ -605,6 +605,12 @@ impl DownloadItem {
         self.max_retries.unwrap_or(global).clamp(1, 20).max(1)
     }
 
+    /// The user agent this link was found with (the phone's browser, another
+    /// app): cookies and links are often good for that one only.
+    pub fn own_agent(&self) -> Option<&str> {
+        self.extra_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.trim()).filter(|v| !v.is_empty())
+    }
+
     /// Effective stall timeout: per-download override or the global setting.
     pub fn eff_timeout(&self, global: u64) -> u64 {
         self.timeout_secs.unwrap_or(global).clamp(5, 600).max(5)
@@ -657,10 +663,7 @@ pub fn category_of(filename: &str) -> &'static str {    let ext = filename
 
 /// The named queues the user made (Queues panel), Main not included.
 pub fn queue_names() -> Vec<String> {
-    let v: serde_json::Value = config_dir()
-        .and_then(|d| std::fs::read_to_string(d.join("ui.json")).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(serde_json::Value::Null);
+    let v = ui_prefs().unwrap_or_default();
     v.get("queues")
         .and_then(|q| q.as_array())
         .map(|a| a.iter().filter_map(|q| q.get("name")?.as_str().map(str::to_string)).filter(|n| !n.trim().is_empty()).collect())
@@ -1407,6 +1410,20 @@ pub fn work_area_rect(ctx: &egui::Context) -> Option<egui::Rect> {
     monitor.map(|m| egui::Rect::from_min_size(egui::Pos2::ZERO, m))
 }
 
+/// The main screen's work area in points at Windows' own scale, asked before
+/// a window exists. None elsewhere.
+pub fn work_area_unzoomed() -> Option<egui::Vec2> {
+    #[cfg(windows)]
+    {
+        let (l, t, r, b) = primary_work_area_px()?;
+        // A program Windows still scales itself is told 96 and unscaled pixels, which fit together as well.
+        let scale = (crate::platform::system_dpi() as f32 / 96.0).max(0.5);
+        Some(egui::vec2((r - l) / scale, (b - t) / scale))
+    }
+    #[cfg(not(windows))]
+    None
+}
+
 /// `SPI_GETWORKAREA` of the primary monitor, in physical pixels.
 #[cfg(windows)]
 fn primary_work_area_px() -> Option<(f32, f32, f32, f32)> {
@@ -1613,19 +1630,23 @@ pub fn delete_user_file(path: &std::path::Path) -> std::io::Result<()> {
 /// with a default, so standalone windows honour app settings without pulling
 /// in the app module.
 pub fn ui_pref_bool(key: &str, default: bool) -> bool {
-    config_dir()
-        .and_then(|p| std::fs::read_to_string(p.join("ui.json")).ok())
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get(key).and_then(|x| x.as_bool()))
-        .unwrap_or(default)
+    ui_prefs().and_then(|v| v.get(key).and_then(|x| x.as_bool())).unwrap_or(default)
+}
+
+/// All of ui.json. The main window's process has it in memory (`pulse`):
+/// the window must not wait for the disk while it draws.
+pub fn ui_prefs() -> Option<std::sync::Arc<serde_json::Value>> {
+    if let Some(v) = crate::pulse::prefs() {
+        return Some(v);
+    }
+    let text = std::fs::read_to_string(config_dir()?.join("ui.json")).ok()?;
+    serde_json::from_str(&text).ok().map(std::sync::Arc::new)
 }
 
 /// Read a string preference out of ui.json with a default, for the helper
 /// logic that runs outside the app window (which helper executable to use).
 pub fn ui_pref_str(key: &str, default: &str) -> String {
-    config_dir()
-        .and_then(|p| std::fs::read_to_string(p.join("ui.json")).ok())
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+    ui_prefs()
         .and_then(|v| v.get(key).and_then(|x| x.as_str()).map(str::to_string))
         .unwrap_or_else(|| default.to_string())
 }
@@ -1668,6 +1689,45 @@ pub fn ui_pref_set_u64(key: &str, value: u64) {
             let _ = atomic_write(&p, json.as_bytes());
         }
     }
+}
+
+/// The interface size the user picked, if any. A bare 100 is not a pick:
+/// Settings' Save used to write it for everyone.
+pub fn picked_zoom(v: &serde_json::Value) -> Option<f32> {
+    let n = v.get("ui_scale")?.as_u64()?;
+    let picked = n != 100 || v.get("ui_scale_picked").and_then(|x| x.as_bool()).unwrap_or(false);
+    picked.then(|| n.clamp(75, 300) as f32 / 100.0)
+}
+
+/// The interface size in these settings: picked, or what the main window
+/// chose for its screen.
+pub fn zoom_in(v: &serde_json::Value) -> f32 {
+    picked_zoom(v)
+        .or_else(|| Some(v.get("ui_scale_auto")?.as_u64()?.clamp(75, 300) as f32 / 100.0))
+        .unwrap_or(1.0)
+}
+
+/// The interface size as a zoom factor, for every window.
+pub fn ui_zoom() -> f32 {
+    ui_prefs().map_or(1.0, |v| zoom_in(&v))
+}
+
+/// The size that suits a screen this wide (in points at the system's own
+/// scale) when nobody picked one: a 4K screen at 100% shows tiny text.
+pub fn zoom_for_screen(wide: f32) -> f32 {
+    if wide >= 4400.0 {
+        2.0
+    } else if wide >= 3200.0 {
+        1.5
+    } else {
+        1.0
+    }
+}
+
+/// The user picked an interface size (in percent).
+pub fn set_ui_scale(pct: u64) {
+    ui_pref_set_bool("ui_scale_picked", true);
+    ui_pref_set_u64("ui_scale", pct);
 }
 
 /// Merge one string into ui.json (used when an action commits a helper choice
@@ -1830,6 +1890,9 @@ pub fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
                 std::io::Write::write_all(&mut file,data)?;
                 drop(file);
                 std::fs::rename(&cleanup.0,path)?;
+                if name=="ui.json" && config_dir().is_some_and(|d| d.join("ui.json")==path) {
+                    crate::pulse::prefs_written(data);
+                }
                 return Ok(());
             }
             Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists => continue,
@@ -2890,6 +2953,19 @@ mod tests {
 
     use super::*;
 
+    /// Issue #70: a 4K screen's automatic size reaches every window, also
+    /// when Settings' Save had written 100 before.
+    #[test]
+    fn the_interface_size_of_every_window() {
+        let zoom = |v: serde_json::Value| zoom_in(&v);
+        assert_eq!(zoom(serde_json::json!({})), 1.0);
+        assert_eq!(zoom(serde_json::json!({ "ui_scale_auto": 150 })), 1.5);
+        assert_eq!(zoom(serde_json::json!({ "ui_scale": 100, "ui_scale_auto": 150 })), 1.5);
+        assert_eq!(zoom(serde_json::json!({ "ui_scale": 100, "ui_scale_picked": true, "ui_scale_auto": 150 })), 1.0);
+        assert_eq!(zoom(serde_json::json!({ "ui_scale": 125, "ui_scale_auto": 150 })), 1.25);
+        assert_eq!((zoom_for_screen(1920.0), zoom_for_screen(3840.0), zoom_for_screen(5120.0)), (1.0, 1.5, 2.0));
+    }
+
     #[test]
     fn queue_start_times() {
         use chrono::TimeZone;
@@ -3743,6 +3819,7 @@ fn change_stats(f: impl FnOnce(&mut Stats)) {
     if let (Some(p), Ok(j)) = (stats_path(), serde_json::to_string(&s)) {
         let _ = atomic_write(&p, j.as_bytes());
     }
+    crate::pulse::note_today(s.day_bytes);
 }
 
 /// Count one finished download (its size on disk).

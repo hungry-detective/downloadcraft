@@ -487,7 +487,7 @@ impl SetupApp {
         let want = (y - o.y) + 52.0;
         if (want - self.win_h).abs() > 1.0 {
             self.win_h = want;
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(SW, want)));
+            crate::platform::resize_to(&ctx, egui::vec2(SW, want));
         }
         let fy = full.max.y - 32.0;
         // Show at start-up when something is missing.

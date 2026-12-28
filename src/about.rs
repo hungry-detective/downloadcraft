@@ -551,7 +551,7 @@ impl AboutApp {
         let want = (y - o.y) + 20.0 + 56.0;
         if (want - self.win_h).abs() > 1.0 {
             self.win_h = want;
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(AW, want)));
+            crate::platform::resize_to(&ctx, egui::vec2(AW, want));
         }
 
         // ---- footer ----

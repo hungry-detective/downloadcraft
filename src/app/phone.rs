@@ -191,6 +191,11 @@ pub(crate) struct Phone {
     add_error: String,
     /// The folder picked in the add sheet (empty = the usual one).
     add_folder: String,
+    /// The folder another app asked for: files go straight into it, not into
+    /// a "Video" or "Music" folder inside it.
+    pub(super) asked_folder: String,
+    /// What another app sent along with a link: link, Referer, cookies, headers.
+    add_from: Option<(String, String, String, std::collections::BTreeMap<String, String>)>,
     /// The download whose sheet is up.
     open: Option<u64>,
     /// Its full list of actions is up (⋮ in the download window), and that
@@ -3079,6 +3084,9 @@ impl CraftApp {
             }
         }
         self.add_dir = self.phone.add_folder.clone();
+        if let Some((_, referer, cookie, headers)) = self.phone.add_from.take_if(|f| f.0 == self.add_url) {
+            (self.add_referer, self.add_cookie, self.add_headers) = (referer, cookie, headers);
+        }
         self.show_add = false;
         self.commit_add(start);
         if self.show_add {
@@ -3097,6 +3105,7 @@ impl CraftApp {
         self.phone.add_link.clear();
         self.phone.add_name.clear();
         self.phone.add_folder.clear();
+        self.phone.asked_folder.clear();
         self.add_quality.clear();
         self.add_lang.clear();
         self.phone.filter = PhoneFilter::All;
@@ -3807,7 +3816,7 @@ impl CraftApp {
         self.poll_verify_jobs();
         self.write_progress_snapshot();
         self.check_scheduler();
-        if crate::model::config_dir().is_some_and(|d| d.join("wake.json").exists()) {
+        if crate::pulse::there("wake.json") {
             self.check_wake();
         }
         self.check_inbox(ctx);
@@ -3980,7 +3989,41 @@ impl CraftApp {
                 let link = f.next().unwrap_or("").trim();
                 if !link.is_empty() {
                     self.phone_take_link(link);
+                    // From an app that names more than the link (issue #69).
+                    let mut next = || f.next().unwrap_or("").trim().to_string();
+                    let (name, folder, referer, cookie, agent, headers) = (next(), next(), next(), next(), next(), next());
+                    if !name.is_empty() {
+                        self.phone.add_name = name;
+                    }
+                    self.phone.asked_folder = folder.clone();
+                    self.phone.add_folder = folder;
+                    let mut headers: std::collections::BTreeMap<String, String> = serde_json::from_str(&headers).unwrap_or_default();
+                    if !agent.is_empty() {
+                        headers.insert("User-Agent".to_string(), agent);
+                    }
+                    self.phone.add_from = Some((link.to_string(), referer, cookie, headers));
                 }
+            }
+            // The share sheet asks what a link of any kind is: answered with "facts".
+            "link" => {
+                let mut next = || f.next().unwrap_or("").trim().to_string();
+                let (id, url, referer, cookie, agent, headers) = (next(), next(), next(), next(), next(), next());
+                let opts = crate::engine::EngineOpts {
+                    user_agent: if !agent.is_empty() { agent } else if self.user_agent.trim().is_empty() { format!("download_craft/{}", crate::model::APP_VERSION) } else { self.user_agent.clone() },
+                    timeout_secs: self.timeout_secs,
+                    proxy_url: self.proxy_url.clone(),
+                    referer,
+                    cookie,
+                    captured_headers: crate::engine::CapturedHeaders::for_url(&url, &serde_json::from_str(&headers).unwrap_or_default()),
+                    ..Default::default()
+                };
+                self.rt.spawn(async move {
+                    let mut v = link_facts(opts, &url).await;
+                    v["subs"] = crate::model::ui_pref_bool("subtitles", false).into();
+                    #[cfg(target_os = "android")]
+                    crate::android::call("facts", &[&id, &v.to_string()]);
+                    let _ = (id, v);
+                });
             }
             // The browser asks what a video page offers: answered with "facts".
             "facts" => {
@@ -4016,6 +4059,8 @@ impl CraftApp {
                 let on = f.next().unwrap_or("").trim().to_string();
                 // The site's own "x-..." request headers, which its server may want again.
                 let tokens: std::collections::BTreeMap<String, String> = f.next().and_then(|j| serde_json::from_str(j.trim()).ok()).unwrap_or_default();
+                // The folder another app asked for (the share sheet showed it).
+                let folder = f.next().unwrap_or("").trim().to_string();
                 if url.is_empty() {
                     return;
                 }
@@ -4040,7 +4085,10 @@ impl CraftApp {
                 self.add_file = name;
                 self.add_dir.clear();
                 // A row waits for a fresh link ("Refresh download address").
-                if let Some(w) = crate::model::refresh_wait() {
+                // Only the same thing again: the wait starts by itself when a
+                // link has died, and the next film is not that one's link.
+                let again = |id: u64| self.downloads.iter().find(|d| d.id == id).is_some_and(|d| same_thing(&d.filename, &d.page(), &self.add_file, &page));
+                if let Some(w) = crate::model::refresh_wait().filter(|w| again(w.id)) {
                     let mut headers = tokens;
                     if !agent.is_empty() {
                         headers.insert("User-Agent".to_string(), agent);
@@ -4064,11 +4112,35 @@ impl CraftApp {
                 }
                 self.add_headers.extend(tokens);
                 self.show_add = false;
+                // For this download only: the usual folder stays the usual one.
+                self.phone.asked_folder = folder.clone();
+                let usual = (!folder.is_empty()).then(|| std::mem::replace(&mut self.add_dir, folder));
                 self.commit_add(true);
+                self.phone.asked_folder.clear();
+                if let Some(d) = usual {
+                    self.dir_at_open = d.clone();
+                    self.add_dir = d;
+                }
                 if self.show_add {
                     self.show_add = false;
                     let why = self.log.get(log_before..).and_then(|l| l.last()).cloned().unwrap_or_default();
-                    let _ = notify_rust::Notification::new().summary("Download Craft couldn't add that").body(&why).show();
+                    // The same link at the same quality is in the list: a
+                    // paused one goes on, a finished one is named.
+                    let was = why.contains("already queued").then(|| {
+                        let q = self.add_quality_full();
+                        self.downloads.iter().find(|d| d.url == self.add_url.trim() && crate::model::same_quality(&d.quality_pref, &q))
+                    });
+                    let was = was.flatten().map(|d| (d.id, d.filename.clone(), d.status.clone()));
+                    let (title, body) = match was {
+                        Some((_, name, Status::Completed)) => ("Already downloaded", name),
+                        Some((id, name, Status::Paused)) => {
+                            self.resume(id);
+                            ("Going on with a paused download", name)
+                        }
+                        Some((_, name, _)) => ("Already in your list", name),
+                        None => ("Download Craft couldn't add that", why.split_once("] ").map_or(why.clone(), |(_, w)| w.to_string())),
+                    };
+                    let _ = notify_rust::Notification::new().summary(title).body(&body).show();
                 }
                 self.phone.tab = PhoneTab::Downloads;
                 self.phone.filter = PhoneFilter::All;
@@ -4087,11 +4159,26 @@ impl CraftApp {
             "cmd" => match f.next().unwrap_or("") {
                 "pauseall" => self.stop_all(),
                 "resumeall" => self.resume_all(),
+                "subtitles" => crate::model::ui_pref_set_bool("subtitles", true),
+                "nosubtitles" => crate::model::ui_pref_set_bool("subtitles", false),
                 _ => {}
             },
             _ => {}
         }
     }
+}
+
+/// A link that came now is for the download `was` (its name and page): the
+/// same name, or the same page when the new one has no name of its own.
+fn same_thing(was: &str, was_page: &str, name: &str, page: &str) -> bool {
+    let plain = |s: &str| {
+        let stem = std::path::Path::new(s.trim()).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+        stem.chars().filter(|c| c.is_alphanumeric()).collect::<String>()
+    };
+    if name.trim().is_empty() || crate::engine::weak_capture_name(name) {
+        return !page.is_empty() && page == was_page;
+    }
+    plain(name) == plain(was)
 }
 
 /// One of a row of choices in a sheet; filled when it is the chosen one.
@@ -4186,6 +4273,65 @@ async fn page_video_facts(opts: crate::engine::EngineOpts, url: &str, page: &str
     serde_json::json!({ "title": best.title, "thumb": best.thumb, "q": q })
 }
 
+/// What a shared link is, for the share sheet: a video with its qualities, or
+/// a file with its size. "app": the app itself has to ask more about it (a
+/// playlist, a folder).
+async fn link_facts(opts: crate::engine::EngineOpts, url: &str) -> serde_json::Value {
+    if crate::engine::is_youtube_list(url) || crate::folders::is_folder_link(url) || crate::hf::is_model_page(url) || crate::hosts::is_folder(url) {
+        return serde_json::json!({ "app": true, "q": [] });
+    }
+    let one = |title: String, name: String, size: Option<u64>, about: String| {
+        let size = size.filter(|s| *s > 0).map(crate::model::format_bytes).unwrap_or_default();
+        serde_json::json!({ "title": title, "name": name, "about": about, "thumb": "", "q": [{ "key": "", "label": "Download", "size": size }] })
+    };
+    if has_qualities(url) {
+        let mut v = page_video_facts(opts.clone(), url, "").await;
+        if v["q"].as_array().is_some_and(|q| !q.is_empty()) {
+            v["video"] = true.into();
+            // YouTube did not show the page (it asks for a sign-in): the
+            // title alone is still given out.
+            if v["title"].as_str().is_none_or(|t| matches!(t.trim(), "" | "- YouTube" | "YouTube") || t.starts_with("youtube_")) {
+                v["title"] = "".into();
+                if let (Some(id), Ok(client)) = (crate::engine::youtube_id(url), opts.build_client()) {
+                    v["title"] = crate::youtube::oembed_title(&client, &id).await.unwrap_or_default().into();
+                }
+            }
+            return v;
+        }
+        // Instagram, and a site whose own reader found nothing.
+        let Ok(client) = opts.build_client() else { return one(String::new(), String::new(), None, String::new()) };
+        let found = crate::engine::post_facts(&client, &opts, url, |_| {}).await.unwrap_or_default();
+        let best = found.sides.first().map_or("Best".to_string(), |h| format!("Best ({h}p)"));
+        let size = found.size.map(crate::model::format_bytes).unwrap_or_default();
+        let mut q = vec![serde_json::json!({ "key": "", "label": best, "size": size })];
+        q.extend(found.sides.iter().skip(1).take(4).map(|h| serde_json::json!({ "key": format!("{h}p"), "label": format!("{h}p"), "size": "" })));
+        q.push(serde_json::json!({ "key": "mp3", "label": "Audio (MP3)", "size": "" }));
+        return serde_json::json!({ "title": found.title, "thumb": found.thumb, "video": true, "q": q });
+    }
+    let link_name = filename_from_url(url);
+    let Ok(client) = opts.build_client() else { return one(String::new(), link_name, None, String::new()) };
+    let (size, _, ctype, disp) = crate::engine::probe(&client, &opts, url).await;
+    if crate::engine::is_stream_manifest(url, ctype.as_deref(), "") {
+        let facts = crate::engine::stream_facts(&client, &opts, url).await;
+        let about = facts.map(|(secs, _)| format!("Video stream · {}", crate::engine::fmt_clock(secs as f64))).unwrap_or_else(|| "Video stream".into());
+        return one(String::new(), String::new(), facts.and_then(|f| f.1), about);
+    }
+    if ctype.as_deref().is_some_and(|c| c.contains("text/html")) {
+        // A page: the video in it, when there is one.
+        let shared = Arc::new(crate::engine::SharedState::new());
+        return match crate::engine::resolve_media(&client, &opts, url, &shared).await {
+            Some(hit) => {
+                let size = crate::engine::probe(&client, &opts, &hit.url).await.0;
+                let title = hit.title.trim().to_string();
+                let name = if title.is_empty() { String::new() } else { crate::engine::title_filename(&title, None) };
+                one(title, name, size, "Video from this page".into())
+            }
+            None => serde_json::json!({ "title": "", "about": "This is a web page", "page": true, "q": [] }),
+        };
+    }
+    one(String::new(), disp.filter(|n| !n.trim().is_empty()).unwrap_or(link_name), size, String::new())
+}
+
 /// The item sheet's "Remove" asks first; the closure that draws it cannot
 /// borrow the app, so the request goes through egui's temp memory.
 fn request_confirm(ctx: &egui::Context, id: u64) {
@@ -4199,6 +4345,15 @@ fn take_confirm(ctx: &egui::Context) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A dead link waits for its fresh one; the next film is a new download.
+    #[test]
+    fn a_fresh_link_goes_only_to_its_own_download() {
+        assert!(same_thing("Film (2026).mp4", "https://a/1", "Film (2026).mkv", "https://b/9"));
+        assert!(!same_thing("Show - Ep 1.mp4", "https://player/", "Show - Ep 2.mp4", "https://player/"));
+        assert!(same_thing("Film.mp4", "https://a/1", "", "https://a/1"));
+        assert!(!same_thing("Film.mp4", "", "", ""));
+    }
 
     /// After a drag out of the window the lost release frees the pointer,
     /// and is no click.

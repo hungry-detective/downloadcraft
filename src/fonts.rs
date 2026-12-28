@@ -342,6 +342,7 @@ fn ui_font_files() -> (String, String) {
 }
 
 pub fn install(cc: &eframe::CreationContext<'_>, primary: bool) {
+    crate::platform::begin_zoom(&cc.egui_ctx);
     install_in(&cc.egui_ctx, primary);
 }
 

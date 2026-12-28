@@ -76,7 +76,7 @@ public final class Platform {
      * What came in for the app (links shared or opened, the browser's
      * downloads, notification buttons), one entry each, read by Rust with
      * "take_incoming". Entries: "url\t<link>", "dl\t<link>\t<name>\t<referer>\t<cookie>\t<agent>",
-     * "file\t<path>", "cmd\t<what>".
+     * "file\t<path>", "cmd\t<what>"; with what another app said about a link: see SharedLink.
      */
     static final ConcurrentLinkedQueue<String> incoming = new ConcurrentLinkedQueue<>();
 
@@ -193,6 +193,11 @@ public final class Platform {
                     return "";
                 }
                 case "take_incoming": return takeIncoming();
+                case "dir": {
+                    File d = a[0].equals("data") ? ctx.getFilesDir() : ctx.getExternalFilesDir(null);
+                    return d == null ? "" : d.getPath();
+                }
+                case "asset": return assetCopy(ctx, a[0]);
                 case "pick_folder": return pickFolder(ctx, a.length > 0 ? a[0] : "", a.length > 1 ? a[1] : "");
                 case "pick_file": return pickFile(ctx);
                 case "save_path": return savePath(ctx, a[0]);
@@ -455,6 +460,40 @@ public final class Platform {
         if (f.isFile()) MediaScannerConnection.scanFile(ctx, new String[]{f.getPath()}, null, null);
     }
 
+    // ---- the app without its window ----
+
+    /** The app (libdownloadcraft.so) runs or is starting in this process. */
+    static volatile boolean running;
+
+    private static native void beginQuiet(Context app);
+
+    private static native void giveBack();
+
+    /** For a screen of ours that opened first: the app runs behind it, without its window. Main thread only. */
+    static void begin(Context ctx) {
+        if (running) return;
+        running = true;
+        System.loadLibrary("downloadcraft");
+        channels(ctx);
+        beginQuiet(ctx.getApplicationContext());
+    }
+
+    /** The window is about to start: it takes over from {@link #begin}. Main thread only. */
+    static void windowComes() {
+        if (running) giveBack();
+        running = true;
+    }
+
+    private static String assetCopy(Context ctx, String name) throws Exception {
+        File out = File.createTempFile("asset", ".bin", ctx.getCacheDir());
+        try (InputStream in = ctx.getAssets().open(name); OutputStream o = new FileOutputStream(out)) {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) o.write(buf, 0, n);
+        }
+        return out.getPath();
+    }
+
     // ---- links in ----
 
     private static String takeIncoming() {
@@ -472,11 +511,19 @@ public final class Platform {
     static void take(Context ctx, Intent intent) {
         if (intent == null) return;
         String action = intent.getAction();
+        SharedLink one = SharedLink.of(intent);
+        if (one != null) {
+            incoming.add(one.forTheApp());
+            intent.setAction(null).replaceExtras((android.os.Bundle) null);
+            return;
+        }
         if (Intent.ACTION_SEND.equals(action)) {
             String text = intent.getStringExtra(Intent.EXTRA_TEXT);
             Uri stream = intent.getParcelableExtra(Intent.EXTRA_STREAM);
             if (text != null) {
-                for (String link : links(text)) incoming.add("url\t" + link);
+                // Several at once: the Add sheet takes them together.
+                List<String> all = links(text);
+                if (!all.isEmpty()) incoming.add("url\t" + android.text.TextUtils.join(" ", all));
             } else if (stream != null) {
                 String p = copyIn(ctx, stream);
                 if (p != null) incoming.add("file\t" + p);
@@ -706,14 +753,19 @@ public final class Platform {
     private static String askPermissions(Context ctx) {
         Activity a = activity.get();
         if (a == null) return null;
+        String[] want = wantsPermissions(ctx);
+        if (want.length == 0) return "";
+        main.post(() -> a.requestPermissions(want, REQ_PERMS));
+        return "asked";
+    }
+
+    static String[] wantsPermissions(Context ctx) {
         List<String> want = new ArrayList<>();
         if (Build.VERSION.SDK_INT >= 33 && !canNotify(ctx)) want.add(Manifest.permission.POST_NOTIFICATIONS);
         if (Build.VERSION.SDK_INT <= 29 && ContextCompat.checkSelfPermission(ctx, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
             want.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
         }
-        if (want.isEmpty()) return "";
-        main.post(() -> a.requestPermissions(want.toArray(new String[0]), REQ_PERMS));
-        return "asked";
+        return want.toArray(new String[0]);
     }
 
     // ---- joining a video's picture and sound (no FFmpeg on the phone) ----
