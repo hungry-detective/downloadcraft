@@ -24,6 +24,7 @@ const BUILTIN: &[(&str, &str)] = &[
     ("hi", include_str!("../lang/hi.json")),
     ("zh", include_str!("../lang/zh.json")),
     ("id", include_str!("../lang/id.json")),
+    ("pl", include_str!("../lang/pl.json")),
 ];
 
 struct Lang {
@@ -189,6 +190,12 @@ mod tests {
         // The built-in Bengali file parses and names itself.
         assert_eq!(load_from("bn", &[]).map.get("Settings").copied(), Some("সেটিংস"));
         assert!(available().iter().any(|(c, n)| c == "bn" && n == "বাংলা"));
+        // Every built-in file parses and names itself.
+        for (code, json) in BUILTIN {
+            let names: serde_json::Value = serde_json::from_str(json).unwrap_or_else(|e| panic!("lang/{code}.json: {e}"));
+            assert!(names["@name"].as_str().is_some_and(|n| !n.is_empty()), "lang/{code}.json has no @name");
+        }
+        assert!(available().iter().any(|(c, n)| c == "pl" && n == "Polski"));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

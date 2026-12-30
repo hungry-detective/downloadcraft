@@ -83,7 +83,7 @@
   "Main": "Główna",
   "Queues": "Kolejki",
   "Grabber": "Pobieracz",
-  "Queues: start, stop, schedule (also in Tasks)": "Kolejki: uruchamianie, zatrzymywanie, harmonogram (także w Zasadach/Zadaniach)",
+  "Queues: start, stop, schedule (also in Tasks)": "Kolejki: uruchamianie, zatrzymywanie, harmonogram (także w Zadaniach)",
   "Start queue": "Uruchom kolejkę",
   "Stop queue": "Zatrzymaj kolejkę",
   "Fix it": "Napraw",
