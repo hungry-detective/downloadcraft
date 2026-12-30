@@ -23,6 +23,17 @@ use crate::window::{Window, WindowAttributes};
 
 pub use crate::window::Theme;
 
+/// Download Craft: the token of a click elsewhere (its tray icon), which the
+/// next `focus_window` shows to the compositor. Wayland raises a window, or
+/// brings it back from minimized, only with one.
+pub fn set_next_activation_token(token: String) {
+    if let Ok(mut t) = NEXT_TOKEN.lock() {
+        *t = Some(token);
+    }
+}
+
+pub(crate) static NEXT_TOKEN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 /// Additional methods on [`ActiveEventLoop`] that are specific to Wayland.
 pub trait ActiveEventLoopExtWayland {
     /// True if the [`ActiveEventLoop`] uses Wayland.

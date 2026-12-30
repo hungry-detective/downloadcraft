@@ -1,4 +1,69 @@
-# Download Craft 0.15.1
+# Download Craft 0.15.2
+
+A small release for Android and Linux (#76).
+
+## What's new
+
+- **Linux: an icon in the notification area.** A click brings the window up; a
+  right click shows the running downloads, Pause all, Resume all, Settings and
+  Exit. The icon has a white face, so it is clear on light, dark and coloured
+  panels.
+- **Linux: two switches in Settings → Appearance → Window.** "Minimize to
+  system tray instead of quitting" shows the icon and keeps downloads running
+  when the window is closed. "Start when you sign in" starts Download Craft
+  with your desktop. If you already use Download Craft on Linux, turn the first
+  one on yourself: it was saved as off.
+- **Android: pull the list down to try again.** Every failed download starts
+  again at once. Settings → Layout has a switch for it.
+
+## Fixes
+
+- **Android: files from SourceForge.** In the app's own browser an .iso was
+  saved with the ending .bin, and SourceForge could refuse the download. The
+  file keeps its real name now, and a refused download is asked for once more
+  the way SourceForge accepts. This helps with other sites too.
+
+## Good to know
+
+- The Linux icon is new and has not been tried on many desktops yet: please
+  tell us if it does not show up. GNOME needs its AppIndicator extension for
+  such icons (Ubuntu has it). On Wayland a program cannot hide its own window,
+  so it is minimized instead.
+
+## Install
+
+**Windows 10/11.** Run `DownloadCraft-0.15.2-windows-x64-setup.exe` (installs
+for your user, no administrator rights), or extract
+`DownloadCraft-0.15.2-windows-x64-portable.zip` and run `download_craft.exe`.
+Windows on ARM: `DownloadCraft-0.15.2-windows-arm64-setup.exe`; 32-bit
+Windows: `DownloadCraft-0.15.2-windows-x86-setup.exe`. Windows 7/8.1
+(64-bit): extract `DownloadCraft-0.15.2-windows-x64-win7.zip`. Already
+installed: About → Check again.
+
+**macOS 12+.** Unzip `DownloadCraft-0.15.2-macos-Universal.zip` and move
+`Download Craft.app` into Applications. This build is not notarized: right-click
+→ Open the first time.
+
+**Linux (glibc 2.28+).** x86-64: `downloadcraft_0.15.2_amd64.deb` (Ubuntu,
+Debian, Mint), `downloadcraft-0.15.2-1.x86_64.rpm` (Fedora, openSUSE),
+`downloadcraft-0.15.2-1-x86_64.pkg.tar.zst` (Arch) or
+`DownloadCraft-0.15.2-x86_64.AppImage`. ARM64:
+`downloadcraft_0.15.2_arm64.deb`, `downloadcraft-arm64-0.15.2-1.aarch64.rpm`
+or `DownloadCraft-arm64-0.15.2.AppImage`.
+
+**Android 8+ (preview).** Open `DownloadCraft-0.15.2-android.apk` on your
+phone and allow installing it.
+
+**Browser extensions.** Firefox: install
+[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
+or load `DownloadCraft-Firefox-0.11.59.xpi` from
+`about:debugging#/runtime/this-firefox`. Edge: install
+[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
+Chrome and Brave: extract `DownloadCraft-Chrome-0.11.59.zip` and load the
+extracted folder in `chrome://extensions`. With the app running, the
+extension updates itself.
+
+# Earlier: Download Craft 0.15.1
 
 A release with fixes, for the computer and for Android.
 
@@ -32,39 +97,6 @@ A release with fixes, for the computer and for Android.
 - **A window closed with an error when the graphics driver was reset (#75)**,
   with OpenGL. It opens again by itself now and downloads go on. If that
   happens twice within a minute, it draws with Direct3D instead.
-
-## Install
-
-**Windows 10/11.** Run `DownloadCraft-0.15.1-windows-x64-setup.exe` (installs
-for your user, no administrator rights), or extract
-`DownloadCraft-0.15.1-windows-x64-portable.zip` and run `download_craft.exe`.
-Windows on ARM: `DownloadCraft-0.15.1-windows-arm64-setup.exe`; 32-bit
-Windows: `DownloadCraft-0.15.1-windows-x86-setup.exe`. Windows 7/8.1
-(64-bit): extract `DownloadCraft-0.15.1-windows-x64-win7.zip`. Already
-installed: About → Check again.
-
-**macOS 12+.** Unzip `DownloadCraft-0.15.1-macos-Universal.zip` and move
-`Download Craft.app` into Applications. This build is not notarized: right-click
-→ Open the first time.
-
-**Linux (glibc 2.28+).** x86-64: `downloadcraft_0.15.1_amd64.deb` (Ubuntu,
-Debian, Mint), `downloadcraft-0.15.1-1.x86_64.rpm` (Fedora, openSUSE),
-`downloadcraft-0.15.1-1-x86_64.pkg.tar.zst` (Arch) or
-`DownloadCraft-0.15.1-x86_64.AppImage`. ARM64:
-`downloadcraft_0.15.1_arm64.deb`, `downloadcraft-arm64-0.15.1-1.aarch64.rpm`
-or `DownloadCraft-arm64-0.15.1.AppImage`.
-
-**Android 8+ (preview).** Open `DownloadCraft-0.15.1-android.apk` on your
-phone and allow installing it.
-
-**Browser extensions.** Firefox: install
-[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
-or load `DownloadCraft-Firefox-0.11.59.xpi` from
-`about:debugging#/runtime/this-firefox`. Edge: install
-[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
-Chrome and Brave: extract `DownloadCraft-Chrome-0.11.59.zip` and load the
-extracted folder in `chrome://extensions`. With the app running, the
-extension updates itself.
 
 # Earlier: Download Craft 0.15.0
 

@@ -237,6 +237,9 @@ pub(crate) struct Phone {
     /// page's list was, and whether the button is away.
     list_at: f32,
     fab_away: bool,
+    /// The list is being pulled down to try failed downloads again: how far
+    /// (None = this touch is not a pull).
+    pull: Option<f32>,
     /// The name of a new queue being typed.
     new_queue: String,
     /// The card a long press already picked (until the finger lifts).
@@ -831,6 +834,15 @@ fn page_to_land(at: usize, pos: f32, speed: f32, pages: usize) -> usize {
     let next = (moved > 0.3 && speed < 300.0) || (moved > 0.0 && speed < -400.0);
     let back = (moved < -0.3 && speed > -300.0) || (moved < 0.0 && speed > 400.0);
     if next { (at + 1).min(pages - 1) } else if back { at.saturating_sub(1) } else { at }
+}
+
+/// How far the list must be pulled for the failed downloads to start again.
+const PULL_ENOUGH: f32 = 64.0;
+
+/// How far the list looks pulled for a finger that moved by `d`: nothing for
+/// a tap or a sideways swipe, then half the finger's way, up to a limit.
+fn pull_of(d: egui::Vec2) -> f32 {
+    if d.y < 16.0 || d.x.abs() > d.y { 0.0 } else { ((d.y - 16.0) * 0.5).min(84.0) }
 }
 
 /// A size in three digits ("687 MB", "20.6 MB"), so a card's line has room
@@ -2029,6 +2041,7 @@ impl CraftApp {
                 ui.add_space(76.0);
             });
         if filter == self.phone.filter {
+            self.pull_to_retry(ui, list.inner_rect, list.state.offset.y);
             // Going down the list the Add button is out of the way; going up,
             // or at either end, it is back.
             let (at, end) = (list.state.offset.y, list.content_size.y - list.inner_rect.height());
@@ -2076,6 +2089,60 @@ impl CraftApp {
                 self.phone.sheet_since = ui.input(|i| i.time);
             }
         }
+    }
+
+    /// The list pulled down past its top: failed downloads start again when
+    /// the finger lifts. Nothing is drawn, and nothing happens, while none
+    /// failed or the switch in Settings is off.
+    fn pull_to_retry(&mut self, ui: &egui::Ui, list: Rect, offset: f32) {
+        let (pressed, released, down, origin, now) = ui.input(|i| {
+            (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.latest_pos())
+        });
+        if pressed {
+            let free = origin.is_some_and(|o| list.contains(o) && ui.ctx().layer_id_at(o) == Some(ui.layer_id()));
+            let can = free && offset < 1.0 && !self.phone.selecting && crate::model::ui_pref_bool("pull_to_retry", true);
+            self.phone.pull = can.then_some(0.0);
+        }
+        let Some(was) = self.phone.pull else { return };
+        let failed = self.downloads.iter().filter(|d| !d.prefetch && matches!(d.status, Status::Failed(_))).count();
+        // A sideways swipe, a held card, or a list that scrolled: not a pull.
+        if failed == 0 || self.phone.page_drag.is_some() || self.phone.held_fired.is_some() || offset > 1.0 {
+            self.phone.pull = None;
+            return;
+        }
+        if released || !down {
+            self.phone.pull = None;
+            if was >= PULL_ENOUGH {
+                self.retry_all_failed();
+                self.phone_note(&if failed == 1 { "Trying 1 failed download again".to_string() } else { format!("Trying {failed} failed downloads again") });
+            }
+            return;
+        }
+        let (Some(o), Some(n)) = (origin, now) else { return };
+        let pull = pull_of(n - o);
+        self.phone.pull = Some(pull);
+        if pull <= 0.0 {
+            return;
+        }
+        let ready = pull >= PULL_ENOUGH;
+        let what = crate::i18n::t(if ready { "Let go to try again" } else { "Pull down to try again" });
+        let text = format!("{what} ({failed})");
+        let font = egui::FontId::proportional(14.0);
+        let p = ui.painter().with_clip_rect(list);
+        let col = if ready { Color32::WHITE } else { pl().txt };
+        let w = p.layout_no_wrap(text.clone(), font.clone(), col).size().x + 56.0;
+        let pill = Rect::from_center_size(pos2(list.center().x, list.top() - 20.0 + pull), vec2(w.min(list.width() - 2.0 * PAD), 38.0));
+        p.rect(pill, 19.0, if ready { pl().primary } else { pl().surface_lt }, Stroke::new(1.0_f32, pl().card_bd), egui::StrokeKind::Inside);
+        // The arrow turns as the finger goes, all the way round when enough.
+        let c = pos2(pill.left() + 22.0, pill.center().y);
+        let turn = (pull / PULL_ENOUGH).min(1.0) * std::f32::consts::TAU;
+        let at = |a: f32, r: f32| c + vec2(a.cos(), a.sin()) * r;
+        let arc: Vec<egui::Pos2> = (0..=20).map(|i| at(turn + i as f32 / 20.0 * 5.0, 7.0)).collect();
+        p.add(egui::Shape::line(arc, Stroke::new(2.0_f32, col)));
+        let end = turn + 5.0;
+        p.add(egui::Shape::convex_polygon(vec![at(end - 0.1, 11.0), at(end - 0.1, 3.0), at(end + 0.65, 7.0)], col, Stroke::NONE));
+        crate::shaped::draw(&p, pos2(pill.left() + 40.0, pill.center().y), Align2::LEFT_CENTER, &text, font, col);
+        ui.ctx().request_repaint();
     }
 
     /// Where a finished download's file is (None when it is gone).
@@ -4394,6 +4461,17 @@ mod tests {
                 assert!(at + 1 == tabs || at + 1 < first + 4);
             }
         }
+    }
+
+    /// Pulling down counts; a tap, a swipe and scrolling do not.
+    #[test]
+    fn only_a_long_pull_down_tries_again() {
+        assert_eq!(pull_of(vec2(0.0, 10.0)), 0.0);
+        assert_eq!(pull_of(vec2(0.0, -300.0)), 0.0);
+        assert_eq!(pull_of(vec2(200.0, 150.0)), 0.0);
+        assert!(pull_of(vec2(5.0, 80.0)) < PULL_ENOUGH);
+        assert!(pull_of(vec2(5.0, 150.0)) >= PULL_ENOUGH);
+        assert!(pull_of(vec2(0.0, 900.0)) < 90.0);
     }
 
     /// A swipe goes one page on, back, or nowhere.

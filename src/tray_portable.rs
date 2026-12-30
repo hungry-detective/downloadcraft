@@ -7,6 +7,10 @@ static SHOW: AtomicBool = AtomicBool::new(false);
 static QUIT: AtomicBool = AtomicBool::new(false);
 static QUITTING: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicBool = AtomicBool::new(false);
+/// Linux with X11: the window is hidden and lives in the tray.
+static PARKED: AtomicBool = AtomicBool::new(false);
+/// Tray menu entries waiting for the frame loop.
+static ACTIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 fn show_file() -> Option<std::path::PathBuf> {
     crate::model::config_dir().map(|d| d.join("show.request"))
 }
@@ -44,7 +48,7 @@ pub fn hwnd() -> isize {
     0
 }
 pub fn is_parked() -> bool {
-    false
+    PARKED.load(Ordering::SeqCst)
 }
 pub fn quitting() -> bool {
     QUITTING.load(Ordering::SeqCst)
@@ -75,12 +79,29 @@ pub fn start_keepalive() {
         }
     });
 }
+/// Out of the way: into the tray where there is one, else minimized.
+/// Wayland lets no program hide its window, so it is minimized there (the
+/// tray icon still brings it back).
 pub fn park() {
+    #[cfg(target_os = "linux")]
+    if crate::tray_menu::online() && !wayland() {
+        if let Some(c) = context() {
+            PARKED.store(true, Ordering::SeqCst);
+            c.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        return;
+    }
     if let Some(c) = context() {
         c.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
     }
 }
+/// The window system winit picks: Wayland when the session has it.
+#[cfg(target_os = "linux")]
+fn wayland() -> bool {
+    ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+}
 pub fn show() {
+    PARKED.store(false, Ordering::SeqCst);
     if let Some(c) = context() {
         c.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         c.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -88,8 +109,30 @@ pub fn show() {
         c.request_repaint();
     }
 }
-// Portable windows are never parked off screen. Called every frame.
-pub fn restore() {}
+/// The tray is off or gone: a hidden window comes back. Called every frame.
+pub fn restore() {
+    if is_parked() {
+        show();
+    }
+}
+/// Do what a tray menu row says (`id`: "tray-show", "tray-exit", ...).
+#[cfg(target_os = "linux")]
+pub fn act(id: &str) {
+    if id == "tray-show" {
+        request_show();
+    } else if id == "tray-exit" {
+        request_quit();
+    } else {
+        if let Ok(mut q) = ACTIONS.lock() {
+            q.push(id.to_string());
+        }
+        nudge_paint();
+    }
+}
+/// The tray menu entries clicked since the last frame (their ids).
+pub fn take_actions() -> Vec<String> {
+    ACTIONS.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+}
 pub fn request_quit() {
     QUITTING.store(true, Ordering::SeqCst);
     QUIT.store(true, Ordering::SeqCst);

@@ -4,6 +4,8 @@
 //! with `--startup` at sign-in; it then opens straight into the tray. The
 //! value is rewritten on every launch, so a portable copy that was moved to
 //! another folder (or updated in place) keeps starting from where it is now.
+//! On Linux it is a file in `~/.config/autostart` (off by default), which
+//! every desktop reads at sign-in.
 //! No admin rights are needed, and Windows' own Startup apps switch (Task
 //! Manager / Settings) still wins: that lives in a separate key we never touch.
 
@@ -36,9 +38,46 @@ pub fn sync(enabled: bool) {
             let _ = reg(&["delete", RUN_KEY, "/v", VALUE, "/f"]);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let (Ok(exe), Some(dir)) = (crate::platform::launch_path(), dirs::config_dir()) else { return };
+        sync_entry(&dir.join("autostart"), enabled, &desktop_entry(&exe));
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = enabled;
+    }
+}
+
+/// The sign-in entry of a Linux desktop.
+#[cfg(any(target_os = "linux", test))]
+fn desktop_entry(exe: &std::path::Path) -> String {
+    // Quoted as the Desktop Entry rules ask: \ before " ` $ \ in the quotes,
+    // each \ doubled again as in any value, and % as %%.
+    let mut path = String::new();
+    for c in exe.display().to_string().chars() {
+        match c {
+            '\\' => path.push_str("\\\\\\\\"),
+            '"' | '`' | '$' => {
+                path.push_str("\\\\");
+                path.push(c);
+            }
+            '%' => path.push_str("%%"),
+            c => path.push(c),
+        }
+    }
+    format!("[Desktop Entry]\nType=Application\nName=Download Craft\nComment=Download manager with browser capture\nExec=\"{path}\" {STARTUP_ARG}\nIcon=com.downloadcraft.app\nTerminal=false\nStartupNotify=false\nX-GNOME-Autostart-enabled=true\n")
+}
+
+/// Our file in `dir` as `text` when `enabled`, gone otherwise.
+#[cfg(any(target_os = "linux", test))]
+fn sync_entry(dir: &std::path::Path, enabled: bool, text: &str) {
+    let file = dir.join("com.downloadcraft.app.desktop");
+    if !enabled {
+        let _ = std::fs::remove_file(file);
+    } else if std::fs::read_to_string(&file).ok().as_deref() != Some(text) {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(file, text);
     }
 }
 
@@ -130,6 +169,19 @@ mod tests {
         assert_eq!(c, r#""D:\Apps\Download Craft\download_craft.exe" --startup"#);
         assert!(is_startup_launch(&["x".into(), "--startup".into()]));
         assert!(!is_startup_launch(&["x".into()]));
+    }
+
+    #[test]
+    fn a_linux_sign_in_entry_comes_and_goes() {
+        let e = desktop_entry(std::path::Path::new("/opt/My $Apps/100%/download_craft"));
+        assert!(e.contains("\nExec=\"/opt/My \\\\$Apps/100%%/download_craft\" --startup\n"), "{e}");
+        let dir = std::env::temp_dir().join(format!("dc-autostart-{}", std::process::id())).join("autostart");
+        let file = dir.join("com.downloadcraft.app.desktop");
+        sync_entry(&dir, true, &e);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), e);
+        sync_entry(&dir, false, &e);
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]

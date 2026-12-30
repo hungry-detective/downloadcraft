@@ -783,6 +783,29 @@ impl CraftApp {
         self.startup_frames >= 2
     }
 
+    /// Started at sign-in on Linux: minimized at once, and into the tray when
+    /// the panel is up (it often starts after the programs). Given up when
+    /// the window was opened meanwhile, or after half a minute.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn start_hidden_on_linux(&mut self, ctx: &egui::Context) {
+        static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        if !self.start_hidden {
+            return;
+        }
+        let first = SINCE.get().is_none();
+        let since = SINCE.get_or_init(std::time::Instant::now);
+        if first {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        let opened = since.elapsed().as_secs() >= 2 && ctx.input(|i| i.viewport().focused) == Some(true);
+        if self.close_to_tray && self.tray.is_some() && !opened {
+            self.start_hidden = false;
+            crate::tray::park();
+        } else if !self.close_to_tray || opened || since.elapsed().as_secs() > 30 {
+            self.start_hidden = false;
+        }
+    }
+
     pub(crate) fn park_to_tray(&mut self) {
         crate::tray::park();
         // Say where the window went the first time, or a vanish reads as a

@@ -39,11 +39,12 @@ impl CraftApp {
 
     /// Tray menu: act on what was clicked, and keep its list of running
     /// downloads (and the tooltip's speed) current, checked twice a second.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn tray_tick(&mut self, ctx: &egui::Context) {
         // The tray menu follows the app's mode (dark, light, or Windows').
-        crate::tray::set_menu_mode(crate::skins::split(&self.theme).1);
+        #[cfg(windows)]
         {
+            crate::tray::set_menu_mode(crate::skins::split(&self.theme).1);
             // ...in the app's own colours (AMOLED's black included).
             let p = pl();
             let hex = |c: egui::Color32| ((c.r() as u32) << 16) | ((c.g() as u32) << 8) | c.b() as u32;

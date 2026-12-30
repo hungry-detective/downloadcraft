@@ -39,7 +39,9 @@ pub(crate) use phone::phone_mode;
 
 #[cfg(windows)]
 type PlatformTray = tray_icon::TrayIcon;
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+type PlatformTray = crate::tray_menu::Tray;
+#[cfg(not(any(windows, target_os = "linux")))]
 type PlatformTray = ();
 
 // ---------- Material Icons codepoints (font bundled under assets/fonts) ----------
@@ -915,7 +917,7 @@ impl CraftApp {
             category_folders: true,
             // Closing the window tucks the app into the tray (IDM-style); the
             // tray's Exit is how you quit. The Tasks menu switches it off.
-            close_to_tray: cfg!(windows),
+            close_to_tray: cfg!(any(windows, target_os = "linux")),
             os_caption: crate::platform::system_title_bar(),
             ui_scale: 1.0,
             ui_scale_auto: true,
@@ -2028,7 +2030,7 @@ fn resume_file_missing(d: &DownloadItem) -> bool {
 /// The tray's menu: the running downloads with their percentages (a click
 /// opens that download's progress window), then the everyday actions. Shown
 /// and drawn by `tray_menu` (each row only as wide as it needs).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn tray_entries(running: &[(u64, String)], autostart: bool) -> Vec<crate::tray_menu::Entry> {
     use crate::tray_menu::Entry;
     let t = |s: &str| crate::i18n::t(s).to_string();
@@ -2064,7 +2066,7 @@ fn tray_entries(running: &[(u64, String)], autostart: bool) -> Vec<crate::tray_m
     v.push(item("tray-settings", t("Settings"), true, MI_TUNE, NEUTRAL));
     v.push(item("tray-update", t("Check for updates"), true, MI_ARROW_DOWN, NEUTRAL));
     // A tick when on, nothing when off (as a check-box row reads).
-    let mut auto = item("tray-autostart", t("Start with Windows"), true, "\u{e5ca}", 0x2E9E44); // check
+    let mut auto = item("tray-autostart", t(if cfg!(windows) { "Start with Windows" } else { "Start when you sign in" }), true, "\u{e5ca}", 0x2E9E44); // check
     if !autostart {
         auto.icon = None;
     }
@@ -2076,7 +2078,7 @@ fn tray_entries(running: &[(u64, String)], autostart: bool) -> Vec<crate::tray_m
 
 /// A tray menu picture: one glyph of the app's icon font, centred in a
 /// square of `tray_menu::ICON_PX` in `rgb`, transparent around it (RGBA).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn tray_glyph_rgba(glyph: &str, rgb: u32) -> Option<Vec<u8>> {
     use ab_glyph::{Font, FontRef};
     const SIZE: u32 = crate::tray_menu::ICON_PX;
@@ -2132,10 +2134,13 @@ fn build_tray() -> Option<tray_icon::TrayIcon> {
         .ok()
 }
 
-// Portable first version uses the regular taskbar/Dock window. This avoids
-// depending on an AppIndicator service or a second GTK event loop.
-#[cfg(not(windows))]
+// macOS uses the regular Dock window. Linux: `tray_linux.rs`.
+#[cfg(not(any(windows, target_os = "linux")))]
 fn build_tray()->Option<PlatformTray>{None}
+#[cfg(target_os = "linux")]
+fn build_tray() -> Option<PlatformTray> {
+    crate::tray_menu::build()
+}
 
 fn clipboard_watch(tx: std::sync::mpsc::Sender<String>) {
     let mut last = String::new();
@@ -2241,7 +2246,9 @@ impl eframe::App for CraftApp {
         }
         // Started at sign-in: straight to the tray (minimized when the tray
         // is off, so it is never running with no way back to it).
-        if self.start_hidden && self.frame_count_for_startup() {
+        #[cfg(target_os = "linux")]
+        self.start_hidden_on_linux(ctx);
+        if self.start_hidden && cfg!(not(target_os = "linux")) && self.frame_count_for_startup() {
             self.start_hidden = false;
             if self.close_to_tray {
                 if self.tray.is_none() {
@@ -2410,7 +2417,16 @@ impl eframe::App for CraftApp {
         if self.close_to_tray && self.tray.is_none() {
             self.tray = build_tray();
         }
+        // The panel is gone (or restarting): the icon went with it, and a
+        // hidden window must not be left without a way back.
+        #[cfg(target_os = "linux")]
+        if self.close_to_tray && self.tray.is_some() && !crate::tray_menu::online() {
+            std::mem::forget(self.tray.take());
+            crate::tray::restore();
+        }
         if !self.close_to_tray {
+            #[cfg(target_os = "linux")]
+            crate::tray_menu::stop();
             self.tray = None;
             // Turning the tray off must not leave the window parked off-screen
             // (but a quit in flight is on its way out: don't flash it back).
@@ -2449,7 +2465,7 @@ impl eframe::App for CraftApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         self.tray_tick(ctx);
         self.remote_tick();
         // Another launch (Start menu, pinned shortcut) asked us to come
@@ -2494,7 +2510,8 @@ impl eframe::App for CraftApp {
             // stops WM_PAINT, which stops eframe frames, which froze transfers
             // and the browser inbox while "in the tray".
             self.park_to_tray();
-        } else if self.close_to_tray
+        } else if cfg!(windows)
+            && self.close_to_tray
             && self.tray.is_some()
             && ctx.input(|i| i.viewport().minimized) == Some(true)
             && !crate::tray::is_parked()

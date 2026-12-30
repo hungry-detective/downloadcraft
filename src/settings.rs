@@ -280,6 +280,17 @@ fn shared_links_card(ui: &mut Ui) {
     });
 }
 
+/// Phone: pulling the list down tries every failed download again.
+fn failed_downloads_card(ui: &mut Ui) {
+    let mut open = true;
+    card(ui, "Failed downloads", None, &mut open, |ui| {
+        let mut on = crate::model::ui_pref_bool("pull_to_retry", true);
+        if switch_row(ui, "pull_to_retry", &mut on, "Pull down to try again", "Pull the list down on the home page: every failed download starts again.") {
+            crate::model::ui_pref_set_bool("pull_to_retry", on);
+        }
+    });
+}
+
 /// The phone's download cards: each look shown with a pretend download.
 fn download_cards(ui: &mut Ui) {
     use crate::app::phone_flow as flow;
@@ -544,7 +555,7 @@ impl Default for Settings {
         Self {
             theme: "dark".to_string(),
             language: "en".to_string(),
-            close_to_tray: cfg!(windows),
+            close_to_tray: cfg!(any(windows, target_os = "linux")),
             watch_clipboard: true,
             system_title_bar: crate::platform::frame_unsupported(),
             ui_scale: 100,
@@ -651,7 +662,7 @@ fn load() -> Settings {
         s.watch_clipboard = b;
     }
     if let Some(b) = g("close_to_tray").and_then(|x| x.as_bool()) {
-        s.close_to_tray = cfg!(windows) && b;
+        s.close_to_tray = cfg!(any(windows, target_os = "linux")) && b;
     }
     load_proxy(&mut s, &v);
     str_in("ui_font", &mut s.ui_font);
@@ -671,7 +682,7 @@ fn load() -> Settings {
         s.system_title_bar = b;
     }
     if let Some(b) = g("start_with_windows").and_then(|x| x.as_bool()) {
-        s.start_with_windows = cfg!(windows) && b;
+        s.start_with_windows = cfg!(any(windows, target_os = "linux")) && b;
     }
     if let Some(b) = g("extract_auto").and_then(|x| x.as_bool()) {
         s.extract_auto = b;
@@ -1946,6 +1957,7 @@ impl SettingsApp {
                                 0 => skip_cards(REMOTE_CARDS, || self.pane_appearance(ui)),
                                 PANE_LAYOUT => {
                                     shared_links_card(ui);
+                                    failed_downloads_card(ui);
                                     download_cards(ui);
                                 }
                                 3 => self.pane_engine(ui),
@@ -2356,9 +2368,10 @@ impl SettingsApp {
         }
         let s = &mut self.s;
         c_group(ui, "Startup and clipboard", None, |ui| {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             c_check(ui, &mut s.start_with_windows, "Launch Download Craft on startup", true);
             c_check(ui, &mut s.watch_clipboard, "Automatically start downloading of URLs placed to clipboard", true);
+            #[cfg(any(windows, target_os = "linux"))]
             c_check(ui, &mut s.close_to_tray, "Minimize to system tray instead of quitting", true);
         });
         let mut link: Option<&'static str> = None;
@@ -6754,6 +6767,30 @@ impl SettingsApp {
             self.s.close_to_tray = tray;
             self.s.start_with_windows = startup;
             self.s.system_title_bar = os_caption;
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut open_window = self.open_window;
+            let s = &mut self.s;
+            card(ui, "Window", None, &mut open_window, |ui| {
+                switch_row(
+                    ui,
+                    "close_to_tray",
+                    &mut s.close_to_tray,
+                    "Minimize to system tray instead of quitting",
+                    "Shows an icon in the notification area; closing the window keeps downloads running. GNOME needs its AppIndicator extension for it: without a tray, closing quits.",
+                );
+                ui.add_space(6.0);
+                switch_row(
+                    ui,
+                    "start_with_windows",
+                    &mut s.start_with_windows,
+                    "Start when you sign in",
+                    "Opens in the tray, or minimized when there is none.",
+                );
+            });
+            self.open_window = open_window;
         }
 
         // ---- Portable (a USB stick) ----

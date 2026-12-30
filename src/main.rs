@@ -75,6 +75,9 @@ mod tray_menu;
 #[cfg(not(windows))]
 #[path="tray_portable.rs"]
 mod tray;
+#[cfg(target_os = "linux")]
+#[path = "tray_linux.rs"]
+mod tray_menu;
 mod platform;
 mod helpers;
 // The Android app's entry point (android/rust builds this file as a library).

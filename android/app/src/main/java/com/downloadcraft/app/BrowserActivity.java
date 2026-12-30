@@ -1486,7 +1486,7 @@ public class BrowserActivity extends Activity {
             }
         });
         w.setDownloadListener((url, agent, disposition, mime, length) -> {
-            String name = URLUtil.guessFileName(url, disposition, mime);
+            String name = fileName(url, disposition, mime);
             // A user script served as a file: offered to the script manager.
             if (url.toLowerCase(Locale.ROOT).split("[?#]")[0].endsWith(".user.js") || name.toLowerCase(Locale.ROOT).endsWith(".user.js")) {
                 offerScript(url);
@@ -1513,7 +1513,7 @@ public class BrowserActivity extends Activity {
                     .setTitle(link)
                     .setItems(items, (d, which) -> {
                         if (which == 0) newTab(link, false);
-                        else if (which == 1) handOver(link, URLUtil.guessFileName(link, null, null));
+                        else if (which == 1) handOver(link, fileName(link, null, null));
                         else if (which == 2) copy(link);
                         else if (which == 3) share(link);
                         else go(link);
@@ -3157,12 +3157,56 @@ public class BrowserActivity extends Activity {
         });
     }
 
+    /**
+     * The file's own name. Android's guess puts ".bin" in place of an ending
+     * it has no exact type for: an .iso sent as plain bytes (SourceForge)
+     * became a .bin. The server's name comes first, then the link's.
+     */
+    static String fileName(String url, String disposition, String mime) {
+        String guess = URLUtil.guessFileName(url, disposition, mime);
+        String said = dispositionName(disposition);
+        if (hasEnding(said)) return said;
+        if (!guess.toLowerCase(Locale.ROOT).endsWith(".bin")) return guess;
+        try {
+            // ".../systemrescue.iso/download": the name is one step back.
+            List<String> parts = Uri.parse(url).getPathSegments();
+            for (int i = parts.size() - 1; i >= 0 && i >= parts.size() - 2; i--) {
+                if (hasEnding(parts.get(i))) return parts.get(i).replaceAll("[\\\\/:*?\"<>|\\r\\n\\t]", "_");
+            }
+        } catch (Exception ignored) {
+        }
+        return guess;
+    }
+
+    private static boolean hasEnding(String name) {
+        return name != null && name.matches("(?s).*[^.\\s]\\.[A-Za-z][A-Za-z0-9]{0,9}|(?s).*[^.\\s]\\.7z")
+                && !name.toLowerCase(Locale.ROOT).matches("(?s).*\\.(php|aspx?|jsp|cgi|do)");
+    }
+
+    /** The name in a Content-Disposition header, or null. */
+    private static String dispositionName(String d) {
+        if (d == null) return null;
+        String name = null;
+        try {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?i)filename\\*\\s*=\\s*\"?([^'\";]*)'[^']*'([^\";]+)").matcher(d);
+            if (m.find()) name = java.net.URLDecoder.decode(m.group(2).trim().replace("+", "%2B"), m.group(1).trim().isEmpty() ? "UTF-8" : m.group(1).trim());
+            if (name == null) {
+                m = java.util.regex.Pattern.compile("(?i)filename\\s*=\\s*(?:\"([^\"]*)\"|([^;]+))").matcher(d);
+                if (m.find()) name = (m.group(1) != null ? m.group(1) : m.group(2)).trim();
+            }
+        } catch (Exception ignored) {
+        }
+        if (name == null) return null;
+        name = name.substring(name.lastIndexOf('/') + 1).replaceAll("[\\\\:*?\"<>|\\r\\n\\t]", "_").trim();
+        return name.isEmpty() ? null : name;
+    }
+
     /** A file name from the page's title ("Shang-Chi and the Legend of... .mp4"). */
     private String titledName(String url, String ext) {
         String t = pageTitle.replaceAll("(?i)\\s*[|\\-–—]\\s*(watch|stream|free|online|hd|full movie).*$", "")
                 .replaceAll("[\\\\/:*?\"<>|\\r\\n\\t]", " ").replaceAll("\\s+", " ").trim();
         if (t.length() > 120) t = t.substring(0, 120).trim();
-        if (t.isEmpty()) return URLUtil.guessFileName(url, null, null);
+        if (t.isEmpty()) return fileName(url, null, null);
         return t + "." + ext;
     }
 

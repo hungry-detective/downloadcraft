@@ -650,10 +650,10 @@ impl CraftApp {
                         self.extract_delete = b;
                     }
                     if let Some(b) = g("close_to_tray").and_then(|x| x.as_bool()) {
-                        self.close_to_tray = cfg!(windows) && b;
+                        self.close_to_tray = cfg!(any(windows, target_os = "linux")) && b;
                     }
                     if let Some(b) = g("start_with_windows").and_then(|x| x.as_bool()) {
-                        self.start_with_windows = cfg!(windows) && b;
+                        self.start_with_windows = cfg!(any(windows, target_os = "linux")) && b;
                     }
                     if let Some(s) = g("theme").and_then(|x| x.as_str()) {
                         self.theme = s.to_string();

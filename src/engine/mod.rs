@@ -2092,8 +2092,10 @@ async fn fallback_chain(
     // what some sites refuse (403): SourceForge's /download links,
     // Wikimedia's upload servers. Both serve a program that names itself
     // (Wikimedia asks for exactly that), so try once as Download Craft —
-    // only with a browser-like agent (the defaults are) and nothing
+    // only with a browser-like agent (the defaults are) and no headers
     // captured from a browser, where the browser's own identity matters.
+    // Cookies alone do not hold it back: the phone's browser always sends
+    // them, and SourceForge refused every download from it (#76).
     // Some servers (Hetzner's speed test files) drop the connection outright
     // instead of answering 403: the same retry when nothing arrived at all.
     let dropped = {
@@ -2105,7 +2107,6 @@ async fn fallback_chain(
         && (format!("{err:#}").contains("403") || dropped)
         && url.starts_with("http")
         && effective_user_agent(&opts.user_agent).starts_with("Mozilla/")
-        && opts.cookie.trim().is_empty()
         && opts.captured_headers.headers.is_empty()
     {
         job_log(&opts.log_key, if dropped { "the server dropped a browser's user agent: trying once as Download Craft" } else { "refused with a browser's user agent: trying once as Download Craft" });
@@ -6251,6 +6252,59 @@ fn the_players_site_goes_to_other_sites_only() {
     assert!(EngineOpts::default().headers_for("https://cdn.example/x").is_empty());
     assert_eq!(cross_origin("https://player.example/embed/1?a=b", "https://cdn.example/x").as_deref(), Some("https://player.example"));
     assert_eq!(cross_origin("", "https://cdn.example/x"), None);
+}
+
+/// SourceForge from the phone's browser (#76): a page and 403 for a browser's
+/// user agent, the file for a program that names itself. The browser's
+/// cookies must not hold the second try back.
+#[cfg(test)]
+#[tokio::test]
+async fn a_site_that_refuses_the_phones_browser_serves_the_app() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut raw, mut buf) = (Vec::new(), [0u8; 4096]);
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut buf).await {
+                        Ok(n) if n > 0 => raw.extend_from_slice(&buf[..n]),
+                        _ => return,
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+                let (code, kind, body) = if head.contains("user-agent: mozilla/") {
+                    ("403 Forbidden", "text/html", b"<!DOCTYPE html><html><body>Just a moment</body></html>".to_vec())
+                } else {
+                    ("200 OK", "application/octet-stream", vec![7u8; 5000])
+                };
+                let _ = s.write_all(format!("HTTP/1.1 {code}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await;
+                if !head.starts_with("head") {
+                    let _ = s.write_all(&body).await;
+                }
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    let dir = std::env::temp_dir().join(format!("dce-it-{}-sfagent", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("rescue.iso");
+    let url = format!("http://{addr}/files/rescue.iso");
+    let opts = EngineOpts {
+        user_agent: "Mozilla/5.0 (Linux; Android 16) AppleWebKit/537.36 Chrome/143.0 Mobile Safari/537.36".into(),
+        cookie: "visitor=1".into(),
+        referer: format!("http://{addr}/files/"),
+        max_retries: 1,
+        ..Default::default()
+    };
+    let shared = Arc::new(SharedState::new());
+    let first = download_inner(url.clone(), dest.clone(), 4, opts.clone(), shared.clone()).await.expect_err("refused as a browser");
+    assert!(!dest.exists(), "the page must not be kept as the file");
+    fallback_chain(first, &url, &dest, 4, &opts, &shared).await.expect("downloads as Download Craft");
+    let got = std::fs::read(&dest).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(got, vec![7u8; 5000]);
 }
 
 /// A stream host that answers only requests naming the player's site, its

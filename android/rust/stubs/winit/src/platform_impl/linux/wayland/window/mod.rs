@@ -626,7 +626,13 @@ impl Window {
     }
 
     #[inline]
-    pub fn focus_window(&self) {}
+    pub fn focus_window(&self) {
+        // Download Craft: with the token of a click on the tray icon.
+        let token = crate::platform::wayland::NEXT_TOKEN.lock().ok().and_then(|mut t| t.take());
+        if let (Some(xdg_activation), Some(token)) = (self.xdg_activation.as_ref(), token) {
+            xdg_activation.activate(token, self.surface());
+        }
+    }
 
     #[inline]
     pub fn surface(&self) -> &WlSurface {
