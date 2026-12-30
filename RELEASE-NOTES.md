@@ -1,4 +1,58 @@
-# Download Craft 0.15.2
+# Download Craft 0.15.3
+
+A small release for Windows: less processor and graphics card use (#77).
+
+## Fixes
+
+- **Windows: high CPU and GPU use with no downloads running (#77).** Every
+  movement of the mouse over the window made Download Craft draw the whole
+  window again, up to 60 times a second. On a slower PC that could take most of
+  the processor. Now it draws only when the mouse reaches a button, a row or
+  something else that changes. Measured on our PC while moving the mouse over
+  the window: 1-3% of one processor core instead of 14-20%, and 0.3% of the
+  graphics card instead of 8%. Nothing looks different.
+
+## Good to know
+
+- If Download Craft still uses a lot of processor or graphics card while you do
+  nothing, please tell us on GitHub. When its window keeps drawing by itself,
+  the reason is now written to `%APPDATA%\download_craft\logs\idle.log`: attach
+  that file if it is there.
+
+## Install
+
+**Windows 10/11.** Run `DownloadCraft-0.15.3-windows-x64-setup.exe` (installs
+for your user, no administrator rights), or extract
+`DownloadCraft-0.15.3-windows-x64-portable.zip` and run `download_craft.exe`.
+Windows on ARM: `DownloadCraft-0.15.3-windows-arm64-setup.exe`; 32-bit
+Windows: `DownloadCraft-0.15.3-windows-x86-setup.exe`. Windows 7/8.1
+(64-bit): extract `DownloadCraft-0.15.3-windows-x64-win7.zip`. Already
+installed: About → Check again.
+
+**macOS 12+.** Unzip `DownloadCraft-0.15.3-macos-Universal.zip` and move
+`Download Craft.app` into Applications. This build is not notarized: right-click
+→ Open the first time.
+
+**Linux (glibc 2.28+).** x86-64: `downloadcraft_0.15.3_amd64.deb` (Ubuntu,
+Debian, Mint), `downloadcraft-0.15.3-1.x86_64.rpm` (Fedora, openSUSE),
+`downloadcraft-0.15.3-1-x86_64.pkg.tar.zst` (Arch) or
+`DownloadCraft-0.15.3-x86_64.AppImage`. ARM64:
+`downloadcraft_0.15.3_arm64.deb`, `downloadcraft-arm64-0.15.3-1.aarch64.rpm`
+or `DownloadCraft-arm64-0.15.3.AppImage`.
+
+**Android 8+ (preview).** Open `DownloadCraft-0.15.3-android.apk` on your
+phone and allow installing it.
+
+**Browser extensions.** Firefox: install
+[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
+or load `DownloadCraft-Firefox-0.11.59.xpi` from
+`about:debugging#/runtime/this-firefox`. Edge: install
+[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
+Chrome and Brave: extract `DownloadCraft-Chrome-0.11.59.zip` and load the
+extracted folder in `chrome://extensions`. With the app running, the
+extension updates itself.
+
+# Earlier: Download Craft 0.15.2
 
 A small release for Android and Linux (#76).
 
@@ -29,39 +83,6 @@ A small release for Android and Linux (#76).
   tell us if it does not show up. GNOME needs its AppIndicator extension for
   such icons (Ubuntu has it). On Wayland a program cannot hide its own window,
   so it is minimized instead.
-
-## Install
-
-**Windows 10/11.** Run `DownloadCraft-0.15.2-windows-x64-setup.exe` (installs
-for your user, no administrator rights), or extract
-`DownloadCraft-0.15.2-windows-x64-portable.zip` and run `download_craft.exe`.
-Windows on ARM: `DownloadCraft-0.15.2-windows-arm64-setup.exe`; 32-bit
-Windows: `DownloadCraft-0.15.2-windows-x86-setup.exe`. Windows 7/8.1
-(64-bit): extract `DownloadCraft-0.15.2-windows-x64-win7.zip`. Already
-installed: About → Check again.
-
-**macOS 12+.** Unzip `DownloadCraft-0.15.2-macos-Universal.zip` and move
-`Download Craft.app` into Applications. This build is not notarized: right-click
-→ Open the first time.
-
-**Linux (glibc 2.28+).** x86-64: `downloadcraft_0.15.2_amd64.deb` (Ubuntu,
-Debian, Mint), `downloadcraft-0.15.2-1.x86_64.rpm` (Fedora, openSUSE),
-`downloadcraft-0.15.2-1-x86_64.pkg.tar.zst` (Arch) or
-`DownloadCraft-0.15.2-x86_64.AppImage`. ARM64:
-`downloadcraft_0.15.2_arm64.deb`, `downloadcraft-arm64-0.15.2-1.aarch64.rpm`
-or `DownloadCraft-arm64-0.15.2.AppImage`.
-
-**Android 8+ (preview).** Open `DownloadCraft-0.15.2-android.apk` on your
-phone and allow installing it.
-
-**Browser extensions.** Firefox: install
-[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
-or load `DownloadCraft-Firefox-0.11.59.xpi` from
-`about:debugging#/runtime/this-firefox`. Edge: install
-[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
-Chrome and Brave: extract `DownloadCraft-Chrome-0.11.59.zip` and load the
-extracted folder in `chrome://extensions`. With the app running, the
-extension updates itself.
 
 # Earlier: Download Craft 0.15.1
 

@@ -12,6 +12,16 @@ use crate::event_loop::EventLoopBuilder;
 use crate::monitor::MonitorHandle;
 use crate::window::{BadIcon, Icon, Window, WindowAttributes};
 
+/// Download Craft (#77): asked for every movement of the mouse without a
+/// button held, with the window, the place in it (pixels) and whether it is
+/// told whatever the answer. False keeps the movement back: the window hears
+/// of the place before the next button, wheel or key.
+pub fn set_move_filter(f: fn(HWND, f64, f64, bool) -> bool) {
+    let _ = MOVE_FILTER.set(f);
+}
+pub(crate) static MOVE_FILTER: std::sync::OnceLock<fn(HWND, f64, f64, bool) -> bool> =
+    std::sync::OnceLock::new();
+
 /// Window Handle type used by Win32 API
 pub type HWND = isize;
 /// Menu Handle type used by Win32 API

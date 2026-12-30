@@ -22,6 +22,8 @@ const DOUBLE_DIST: f32 = 24.0;
 #[derive(Default)]
 pub struct ManState {
     pos: Option<Pos2>,
+    /// Belongs to the main window (see `still`).
+    main: bool,
     down_l: bool,
     down_r: bool,
     rose_l: bool,
@@ -47,6 +49,10 @@ pub struct ManState {
 
 impl ManState {
     pub fn begin(&mut self, ctx: &egui::Context) {
+        self.main = ctx.viewport_id() == egui::ViewportId::ROOT;
+        if self.main {
+            crate::still::begin();
+        }
         self.consumed = false;
         self.rel_l = None;
         self.rel_r = None;
@@ -155,8 +161,16 @@ impl ManState {
         self.down_l || self.down_r
     }
 
+    /// The look depends on whether the mouse is in `r` (`hover` notes its own).
+    pub fn note(&self, r: &Rect) {
+        if self.main {
+            crate::still::note(*r);
+        }
+    }
+
     /// Hover with no buttons held.
     pub fn hover(&self, r: &Rect) -> bool {
+        self.note(r);
         matches!(self.pos, Some(p) if r.contains(p)) && !self.down_l && !self.down_r
     }
 

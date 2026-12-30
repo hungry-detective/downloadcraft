@@ -762,6 +762,9 @@ impl CraftApp {
             (over(egui::pos2(r.min.x, r.min.y + c), egui::pos2(r.min.x + z, r.max.y - c)), Dir::West, egui::CursorIcon::ResizeWest),
             (over(egui::pos2(r.max.x - z, r.min.y + c), egui::pos2(r.max.x, r.max.y - c)), Dir::East, egui::CursorIcon::ResizeEast),
         ];
+        for (rect, ..) in &zones {
+            self.man.note(rect);
+        }
         for (rect, dir, icon) in zones {
             if rect.contains(q) {
                 ctx.set_cursor_icon(icon);

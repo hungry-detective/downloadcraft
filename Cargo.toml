@@ -1,6 +1,6 @@
 [package]
 name = "download_craft"
-version = "0.15.2"
+version = "0.15.3"
 edition = "2021"
 description = "Download Craft — a lightweight, offline-first download manager (egui GUI + CLI)"
 license = "MIT"
@@ -30,8 +30,8 @@ exclude = ["crates/wgpu-hal", "android/rust"]
 # Direct3D waits without a limit froze windows: see its README.
 [patch.crates-io]
 wgpu-hal = { path = "crates/wgpu-hal" }
-# winit with three changes ("Download Craft" in it): a freeze when the taskbar
-# restarts (#62), no drawing for mouse movements elsewhere (#73), and Android making the screen again.
+# winit with four changes ("Download Craft" in it): a freeze when the taskbar
+# restarts (#62), no drawing for mouse movements elsewhere (#73) or that change nothing (#77), and Android making the screen again.
 winit = { path = "android/rust/stubs/winit" }
 
 [dependencies]

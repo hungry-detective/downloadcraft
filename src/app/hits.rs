@@ -747,6 +747,9 @@ impl CraftApp {
         let mut close_drop = false;
         // Snapshot hover for cursor icons (resize zones).
         let mut zone_cursor: Option<egui::CursorIcon> = None;
+        for (_, rect) in &self.hits {
+            self.man.note(rect);
+        }
         for (kind, rect) in self.hits.clone().into_iter().rev() {
             // When a modal dialog is open, main-list hits beneath it are
             // blocked — but the dialog's OWN controls must stay live.

@@ -246,12 +246,15 @@ pub fn frame_cap(ctx: &egui::Context) {
         ctx.request_repaint();
     }
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    const MIN: Duration = Duration::from_micros(16_600);
+    // Only the mouse moved, no button held: a button lights up as well at
+    // half the pace, for half the work (issue #77).
+    let only_moved = ctx.input(|i| !i.raw.events.is_empty() && i.raw.events.iter().all(|e| matches!(e, egui::Event::PointerMoved(_))) && !i.pointer.any_down());
+    let min = Duration::from_micros(if only_moved { 33_300 } else { 16_600 });
     let Ok(mut last) = LAST.lock() else { return };
     if let Some(t) = *last {
         let gone = t.elapsed();
-        if gone < MIN {
-            std::thread::sleep(MIN - gone);
+        if gone < min {
+            std::thread::sleep(min - gone);
         }
     }
     *last = Some(Instant::now());

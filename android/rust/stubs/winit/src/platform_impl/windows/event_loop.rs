@@ -1134,6 +1134,45 @@ unsafe fn public_window_callback_inner(
         .catch_unwind(mods_changed_callback)
         .unwrap_or_else(|| result = ProcResult::Value(-1));
 
+    // Download Craft (#77): a place kept back (see WM_MOUSEMOVE) goes first.
+    let held_back_callback = || {
+        if matches!(
+            msg,
+            WM_LBUTTONDOWN
+                | WM_LBUTTONUP
+                | WM_RBUTTONDOWN
+                | WM_RBUTTONUP
+                | WM_MBUTTONDOWN
+                | WM_MBUTTONUP
+                | WM_XBUTTONDOWN
+                | WM_XBUTTONUP
+                | WM_MOUSEWHEEL
+                | WM_MOUSEHWHEEL
+                | WM_KEYDOWN
+                | WM_SYSKEYDOWN
+        ) {
+            let held = userdata.window_state_lock().mouse.held_back.take();
+            if let Some(position) = held {
+                if let Some(f) = crate::platform::windows::MOVE_FILTER.get() {
+                    f(window as isize, position.x, position.y, true);
+                }
+                userdata.send_event(Event::WindowEvent {
+                    window_id: RootWindowId(WindowId(window)),
+                    event: crate::event::WindowEvent::CursorMoved {
+                        device_id: DEVICE_ID,
+                        position,
+                    },
+                });
+            }
+        } else if msg == WM_MOUSELEAVE {
+            userdata.window_state_lock().mouse.held_back = None;
+        }
+    };
+    userdata
+        .event_loop_runner
+        .catch_unwind(held_back_callback)
+        .unwrap_or_else(|| result = ProcResult::Value(-1));
+
     let keyboard_callback = || {
         use crate::event::WindowEvent::KeyboardInput;
         let events =
@@ -1647,6 +1686,7 @@ unsafe fn public_window_callback_inner(
             let position = PhysicalPosition::new(x as f64, y as f64);
 
             let cursor_moved;
+            let entered;
             {
                 let mut w = userdata.window_state_lock();
                 let mouse_was_inside_window =
@@ -1692,11 +1732,22 @@ unsafe fn public_window_callback_inner(
                 // see https://devblogs.microsoft.com/oldnewthing/20031001-00/?p=42343
                 // and http://debugandconquer.blogspot.com/2015/08/the-cause-of-spurious-mouse-move.html
                 let mut w = userdata.window_state_lock();
+                entered = !mouse_was_inside_window;
                 cursor_moved = w.mouse.last_position != Some(position);
                 w.mouse.last_position = Some(position);
             }
 
-            if cursor_moved {
+            // Download Craft (#77): a movement that changes nothing is kept.
+            const BUTTONS: usize = 0x01 | 0x02 | 0x10 | 0x20 | 0x40;
+            let forced = entered || wparam & BUTTONS != 0;
+            if cursor_moved
+                && !crate::platform::windows::MOVE_FILTER
+                    .get()
+                    .map_or(true, |f| f(window as isize, position.x, position.y, forced))
+            {
+                userdata.window_state_lock().mouse.held_back = Some(position);
+            } else if cursor_moved {
+                userdata.window_state_lock().mouse.held_back = None;
                 update_modifiers(window, userdata);
 
                 userdata.send_event(Event::WindowEvent {

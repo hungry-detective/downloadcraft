@@ -69,6 +69,8 @@ pub struct MouseProperties {
     pub capture_count: u32,
     cursor_flags: CursorFlags,
     pub last_position: Option<PhysicalPosition<f64>>,
+    /// Download Craft (#77): where the mouse is, the window not told yet.
+    pub held_back: Option<PhysicalPosition<f64>>,
 }
 
 bitflags! {
@@ -148,6 +150,7 @@ impl WindowState {
                 capture_count: 0,
                 cursor_flags: CursorFlags::empty(),
                 last_position: None,
+                held_back: None,
             },
 
             min_size: attributes.min_inner_size,

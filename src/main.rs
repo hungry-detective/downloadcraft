@@ -42,6 +42,7 @@ mod links;
 mod places;
 mod playlist;
 mod manual;
+mod still;
 mod model;
 mod native_host;
 mod progress;

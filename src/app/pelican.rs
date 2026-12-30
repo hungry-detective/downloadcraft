@@ -584,7 +584,7 @@ impl CraftApp {
         let (r, _) = ui.allocate_exact_size(egui::vec2(w, 28.0), egui::Sense::hover());
         let view = ui.clip_rect();
         let p = ui.painter();
-        let hov = self.man.hover(&r) && view.contains(self.man.pos().unwrap_or_default());
+        let hov = self.man.hover(&r) && self.man.hover(&view);
         if on || hov {
             p.rect_filled(r, 7.0, if on { sel() } else { hover() });
         }
@@ -1203,7 +1203,7 @@ impl CraftApp {
                     let (rr, _) = ui.allocate_exact_size(egui::vec2(w, ROW_H), egui::Sense::hover());
                     let Some(d) = self.downloads.iter().find(|d| d.id == id) else { continue };
                     let p = ui.painter();
-                    let hov = self.man.hover(&rr) && view.contains(self.man.pos().unwrap_or_default());
+                    let hov = self.man.hover(&rr) && self.man.hover(&view);
                     if d.selected || hov {
                         p.rect_filled(rr.shrink2(egui::vec2(3.0, 1.0)), 6.0, if d.selected { bubble() } else { hover() });
                     }

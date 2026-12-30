@@ -2235,6 +2235,7 @@ impl eframe::App for CraftApp {
             if let Ok(handle) = frame.window_handle() {
                 if let raw_window_handle::RawWindowHandle::Win32(w) = handle.as_raw() {
                     crate::tray::set_hwnd(w.hwnd.get());
+                    crate::still::watch(ctx, w.hwnd.get());
                     if !self.drop_ready {
                         self.drop_ready = crate::linkdrop::accept_on(ctx, w.hwnd.get());
                     }
