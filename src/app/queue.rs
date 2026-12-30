@@ -324,6 +324,28 @@ impl CraftApp {
             }
         }
 
+    /// Another download writes to this row's file right now: this one takes
+    /// the next free name ("film (1).mp4"). Two writing one file spoil it.
+    fn own_name(&mut self, idx: usize) {
+        let row = &self.downloads[idx];
+        if crate::torrent::is_torrent(&row.url) || row.filename.trim().is_empty() {
+            return;
+        }
+        let (id, dest) = (row.id, row.dest_path());
+        let key = crate::engine::path_key(&dest);
+        let busy = self.downloads.iter().any(|d| d.id != id && self.tasks.contains_key(&d.id) && crate::engine::path_key(&d.dest_path()) == key);
+        if !busy {
+            return;
+        }
+        let taken: Vec<std::path::PathBuf> = self.downloads.iter().map(|d| crate::engine::path_key(&d.dest_path())).collect();
+        let Some(name) = crate::model::next_free_name(&dest, |p| p.exists() || taken.contains(&crate::engine::path_key(p))) else { return };
+        self.push_log(format!("{} is being downloaded already: this one is saved as {name}.", self.downloads[idx].filename));
+        let row = &mut self.downloads[idx];
+        row.filename = name;
+        row.downloaded_bytes = 0;
+        self.save_queue();
+    }
+
     pub(crate) fn start(&mut self, id: u64) {
         let idx = match self.downloads.iter().position(|d| d.id == id) {
             Some(i) => i,
@@ -351,7 +373,9 @@ impl CraftApp {
         self.keep_near(idx);
         // The live limit is the task's only cap: make it current first.
         self.refresh_speed_limit();
+        self.own_name(idx);
         let item = self.downloads[idx].clone();
+        crate::engine::note_started(&item.dest_path());
         let shared = Arc::new(SharedState::new());
         if let Some(t) = item.total_bytes {
             shared.total.store(t, Ordering::SeqCst);
@@ -492,6 +516,13 @@ impl CraftApp {
         if let Some(dir) = dir.filter(|x| !x.trim().is_empty()) {
             moved.save_dir = dir;
         }
+        // Never onto the file another download writes right now.
+        let key = crate::engine::path_key(&moved.dest_path());
+        let taken = self.downloads.iter().any(|o| o.id != id && self.tasks.contains_key(&o.id) && crate::engine::path_key(&o.dest_path()) == key);
+        if taken {
+            moved.filename = self.downloads.iter().find(|d| d.id == id).map(|d| d.filename.clone()).unwrap_or(moved.filename);
+        }
+        let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) else { return };
         let new = moved.dest_path();
         let status = d.status.clone();
         let running = self.tasks.contains_key(&id);
@@ -589,7 +620,9 @@ impl CraftApp {
         if let Some(t) = self.tasks.remove(&id) {
             crate::engine::stop_for_handover(&t.shared, &t.handle, std::time::Duration::from_millis(1500));
         }
-        Self::discard_files(&item);
+        if !self.file_is_anothers(id) {
+            Self::discard_files(&item);
+        }
         self.downloads.retain(|d| d.id != id);
         self.phases.remove(&id);
         self.save_queue();

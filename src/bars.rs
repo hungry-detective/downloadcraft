@@ -9,6 +9,7 @@
 
 use crate::app::pl;
 use crate::dm::*;
+use crate::shaped::ShapeText as _;
 use egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke};
 
 /// The styles: (key saved in ui.json, name shown in Settings).
@@ -40,6 +41,7 @@ pub const STYLES: &[(&str, &str)] = &[
     ("belt", "Conveyor of boxes"),
     ("bike", "Cyclist"),
     ("bird", "Bird flying home"),
+    ("bignumber", "Big percent and speed"),
 ];
 
 /// How much room a style needs above the track (the character styles).
@@ -570,6 +572,21 @@ pub fn paint(p: &Painter, track: Rect, frac: f32, style: &str, c: &Ctx) {
                 p.rect_filled(Rect::from_min_size(pos2(ax - 5.0, ground - 4.0), vec2(19.0, 4.0)), 2.0, Color32::from_rgb(190, 242, 100));
                 line(p, pos2(ax + 11.0, ground - 4.0), pos2(ax + 13.0, ground - 10.0), 1.3, Color32::from_rgb(190, 242, 100));
                 line(p, pos2(ax + 14.0, ground - 4.0), pos2(ax + 16.0, ground - 9.0), 1.3, Color32::from_rgb(190, 242, 100));
+            }
+        }
+        "bignumber" => {
+            // The percent large and the speed at the other end, over a thin
+            // bar (asked for in issue #73).
+            let thin = Rect::from_min_max(pos2(x0, track.max.y - 6.0), track.max);
+            p.rect_filled(thin, 3.0, trough());
+            fill_bar(p, thin, frac);
+            let y = track.min.y - 9.0;
+            p.stext(pos2(x0, y), egui::Align2::LEFT_CENTER, format!("{:.1}%", frac * 100.0), semi(21.0), pl().dm_txt);
+            let now = c.hist.last().copied().unwrap_or(0.0);
+            if c.live && now > 0.0 {
+                // The Settings preview has no speed of its own to show.
+                let now = if now < 100.0 { now * 5.0e6 } else { now };
+                p.stext(pos2(track.max.x, y + 3.0), egui::Align2::RIGHT_CENTER, crate::model::format_speed(now), reg(12.0), pl().dm_dim);
             }
         }
         "belt" => {

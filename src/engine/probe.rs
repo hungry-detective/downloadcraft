@@ -46,7 +46,7 @@ pub(crate) async fn probe_inner(
     // A Drive / Docs link: probe the file it serves, not its web page.
     let drive_target;
     let url = if crate::gdrive::is_drive_url(url) {
-        match crate::gdrive::resolve(client, opts, url).await {
+        match crate::gdrive::resolve(client, opts, url, &mut None).await {
             Ok(u) => {
                 drive_target = u;
                 drive_target.as_str()

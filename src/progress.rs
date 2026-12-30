@@ -1035,6 +1035,7 @@ impl eframe::App for Host {
             }
             ctx.show_viewport_immediate(vid, vb, |wctx, _| {
                 crate::platform::fill_corners(wctx);
+                crate::platform::see_through();
                 // The interface size changed while it is open: the window
                 // is made for the size of that moment.
                 let zoom = wctx.zoom_factor();
@@ -2011,8 +2012,16 @@ impl ProgressApp {
             egui::pos2(o.x + 25.0, o.y + HEAD_Y + HEAD_H / 2.0),
             egui::Vec2::splat(12.0),
         );
-        let cb = ui
-            .interact(chev.expand(6.0), egui::Id::new("pg-chev"), egui::Sense::click());
+        // A torrent has no parts of its own: its header counts the swarm.
+        let head = match &swarm {
+            Some(t) => format!("Peers  ·  {} seeds  ·  {} peers  ·  {} connecting", t.seeds, t.peers, t.connecting),
+            None => "Part Info".to_string(),
+        };
+        // The words open and close the list too, not only the arrow (#73).
+        let words = crate::shaped::measure(&p, &head, &reg(12.0), None).x;
+        let mut press = chev.expand(6.0);
+        press.max.x = o.x + 37.0 + words + 6.0;
+        let cb = ui.interact(press, egui::Id::new("pg-chev"), egui::Sense::click());
         let cb = if has_parts {
             cb.on_hover_text(if self.parts_open {
                 "Hide the part list"
@@ -2036,11 +2045,6 @@ impl ProgressApp {
             if cb.hovered() { pl().dm_txt } else { pl().dm_dim },
             2.0,
         );
-        // A torrent has no parts of its own: its header counts the swarm.
-        let head = match &swarm {
-            Some(t) => format!("Peers  ·  {} seeds  ·  {} peers  ·  {} connecting", t.seeds, t.peers, t.connecting),
-            None => "Part Info".to_string(),
-        };
         p.stext(
             egui::pos2(o.x + 37.0, o.y + HEAD_Y + HEAD_H / 2.0),
             egui::Align2::LEFT_CENTER,

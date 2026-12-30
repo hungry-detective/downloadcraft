@@ -190,8 +190,66 @@ pub fn form_target(html: &str) -> Option<String> {
 
 /// Turn a Drive / Docs link into the address that serves the file itself.
 /// Anything that is not a Google link comes back unchanged.
-pub async fn resolve(client: &reqwest::Client, opts: &crate::engine::EngineOpts, url: &str) -> Result<String> {
-    resolve_at(client, opts, url, DOWNLOAD).await
+/// `name` gets the file's own name when Drive's page tells it.
+pub async fn resolve(client: &reqwest::Client, opts: &crate::engine::EngineOpts, url: &str, name: &mut Option<String>) -> Result<String> {
+    let target = resolve_at(client, opts, url, DOWNLOAD, name).await?;
+    // Past the virus-scan page Drive can still answer with a page (the
+    // file's download limit, issue #72), which was then read as a video's.
+    let behind = url::Url::parse(&target).is_ok_and(|u| host_of(&u) == "drive.usercontent.google.com" && query(&u, "confirm").is_some());
+    if behind {
+        look_behind(client, opts, &target).await?;
+    }
+    Ok(target)
+}
+
+/// Is what `target` serves a file? If it is a page, the error says what
+/// the page says.
+async fn look_behind(client: &reqwest::Client, opts: &crate::engine::EngineOpts, target: &str) -> Result<()> {
+    // A line that fails here fails again in the download, with its retries.
+    let Ok(resp) = opts.get(client, target).send().await else { return Ok(()) };
+    if !is_page(&resp) {
+        return Ok(());
+    }
+    Err(refusal(&read_page(resp).await?))
+}
+
+fn is_page(resp: &reqwest::Response) -> bool {
+    resp.headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|c| c.contains("text/html"))
+}
+
+/// Drive's pages are small; never more than 512 KB of one.
+async fn read_page(mut resp: reqwest::Response) -> Result<String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        body.extend_from_slice(&chunk);
+        if body.len() > 512 * 1024 {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Why Drive sent this page and not the file.
+fn refusal(page: &str) -> anyhow::Error {
+    let lower = page.to_ascii_lowercase();
+    if lower.contains("quota") || lower.contains("too many users") {
+        return anyhow!(
+            "Google Drive's download limit for this file is reached: too many people downloaded it lately. Try again later (Google says up to 24 hours), or open the link in a browser that is signed in to Google and download it from there"
+        );
+    }
+    anyhow!("Google Drive answered with a page instead of the file (it may need a sign-in)")
+}
+
+/// The file's name on Drive's virus-scan page.
+fn page_name(html: &str) -> Option<String> {
+    let rest = &html[html.find("uc-name-size")?..];
+    let rest = &rest[rest.find("<a")?..];
+    let rest = &rest[rest.find('>')? + 1..];
+    let name = html_unescape(rest[..rest.find("</a")?].trim());
+    (!name.is_empty() && !name.contains('<')).then_some(name)
 }
 
 /// `resolve` with the download endpoint injected: the page/file decision is
@@ -201,6 +259,7 @@ async fn resolve_at(
     opts: &crate::engine::EngineOpts,
     url: &str,
     download_base: &str,
+    name: &mut Option<String>,
 ) -> Result<String> {
     let link = match classify(url) {
         Some(l) => l,
@@ -234,33 +293,17 @@ async fn resolve_at(
     if status == reqwest::StatusCode::NOT_FOUND {
         return Err(anyhow!("Google Drive has no file with this link (deleted, or the link is wrong)"));
     }
-    let html = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|c| c.contains("text/html"));
-    if !html {
+    if !is_page(&resp) {
         // Small files: the first answer is already the file.
         return Ok(resp.url().to_string());
     }
     // The virus-scan page: read it (it is small) and follow its form.
-    let mut body = Vec::new();
-    let mut stream = resp;
-    while let Some(chunk) = stream.chunk().await? {
-        body.extend_from_slice(&chunk);
-        if body.len() > 512 * 1024 {
-            break;
-        }
+    let page = read_page(resp).await?;
+    *name = page_name(&page);
+    match form_target(&page) {
+        Some(target) => Ok(target),
+        None => Err(refusal(&page)),
     }
-    let page = String::from_utf8_lossy(&body);
-    if let Some(target) = form_target(&page) {
-        return Ok(target);
-    }
-    let lower = page.to_ascii_lowercase();
-    if lower.contains("quota") || lower.contains("too many users") {
-        return Err(anyhow!("Google Drive's download limit for this file is reached for now; try again in 24 hours"));
-    }
-    Err(anyhow!("Google Drive answered with a page instead of the file (it may need a sign-in)"))
 }
 
 #[cfg(test)]
@@ -410,20 +453,20 @@ mod tests {
         let base = format!("http://{addr}/download");
         let link = |id: &str| format!("https://drive.google.com/file/d/{id}/view");
         // A small file: the first answer is already the bytes.
-        let got = resolve_at(&client, &opts, &link("goodfile0001"), &base).await.unwrap();
+        let got = resolve_at(&client, &opts, &link("goodfile0001"), &base, &mut None).await.unwrap();
         assert!(got.contains("id=goodfile0001"), "{got}");
         // The virus-scan page: its form fields become the download address.
-        let got = resolve_at(&client, &opts, &link("scanfolder01"), &base).await.unwrap();
+        let got = resolve_at(&client, &opts, &link("scanfolder01"), &base, &mut None).await.unwrap();
         assert!(got.starts_with("https://drive.usercontent.google.com/download?"), "{got}");
         assert!(got.contains("id=scanfolder01") && got.contains("confirm=t") && got.contains("uuid=u-1"), "{got}");
         // Refusals say why, instead of downloading the page as the file.
-        let err = resolve_at(&client, &opts, &link("missingfile1"), &base).await.unwrap_err().to_string();
+        let err = resolve_at(&client, &opts, &link("missingfile1"), &base, &mut None).await.unwrap_err().to_string();
         assert!(err.contains("no file"), "{err}");
-        let err = resolve_at(&client, &opts, &link("forbidden001"), &base).await.unwrap_err().to_string();
+        let err = resolve_at(&client, &opts, &link("forbidden001"), &base, &mut None).await.unwrap_err().to_string();
         assert!(err.contains("not shared publicly"), "{err}");
-        let err = resolve_at(&client, &opts, &link("quotafile001"), &base).await.unwrap_err().to_string();
+        let err = resolve_at(&client, &opts, &link("quotafile001"), &base, &mut None).await.unwrap_err().to_string();
         assert!(err.contains("download limit"), "{err}");
-        let err = resolve_at(&client, &opts, &link("unknowfile01"), &base).await.unwrap_err().to_string();
+        let err = resolve_at(&client, &opts, &link("unknowfile01"), &base, &mut None).await.unwrap_err().to_string();
         assert!(err.contains("page instead of the file"), "{err}");
     }
 }

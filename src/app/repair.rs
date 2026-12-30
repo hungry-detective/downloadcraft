@@ -42,6 +42,9 @@ pub(crate) fn fixes_for(reason: &str, has_page: bool) -> Vec<Fix> {
         vec![Folder, Again]
     } else if has(&["checksum", "sha-256", "mismatch", "archive is damaged"]) {
         vec![Fresh, NewLink]
+    } else if has(&["download limit for this file"]) {
+        // Google Drive's own limit: only time helps, or the user's account.
+        vec![Again, Cookies]
     } else if has(&["only small pictures"]) {
         vec![NewLink]
     } else if login_dlg::needs_login(reason) {
@@ -491,6 +494,7 @@ mod tests {
         assert_eq!(first("the server refused it (HTTP 403 Forbidden)"), Some(Fix::NewLink));
         assert_eq!(first("this link expired; press Resume with a fresh link"), Some(Fix::NewLink));
         assert_eq!(first("HTTP 404 Not Found"), Some(Fix::NewLink));
+        assert_eq!(first("Google Drive's download limit for this file is reached: too many people downloaded it lately. Try again later"), Some(Fix::Again));
         assert_eq!(first("not enough space on D: (needs 4 GB)"), Some(Fix::Folder));
         assert_eq!(first("checksum mismatch: expected a, got b"), Some(Fix::Fresh));
         assert_eq!(first("yt-dlp: ERROR: Unable to extract uploader id"), Some(Fix::Helper));

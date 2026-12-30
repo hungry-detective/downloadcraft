@@ -1849,6 +1849,14 @@ pub fn conflict_free_dest(dest: &std::path::Path) -> std::path::PathBuf {
     dest.to_path_buf()
 }
 
+/// `film.mp4` → `film (1).mp4`, `film (2).mp4`…: the first name that is not
+/// `taken`.
+pub fn next_free_name(dest: &std::path::Path, taken: impl Fn(&std::path::Path) -> bool) -> Option<String> {
+    let stem = dest.file_stem()?.to_string_lossy().to_string();
+    let ext = dest.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    (1..10000).map(|i| format!("{stem} ({i}){ext}")).find(|n| !taken(&dest.with_file_name(n)))
+}
+
 /// Atomically write `data` to `path` (temp file + rename) so a crash or
 /// power loss never leaves a half-written queue/settings file.
 /// Read a small JSON file that must not get lost (pairings). One that cannot

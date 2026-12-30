@@ -16,6 +16,23 @@ impl CraftApp {
     }
 
     pub(crate) fn redownload(&mut self, id: u64) {
+        // Its file belongs to another row too: a new copy beside it, so
+        // nothing of the other one is deleted.
+        if self.file_is_anothers(id) {
+            self.cancel_task(id);
+            let taken: Vec<std::path::PathBuf> = self.downloads.iter().map(|d| crate::engine::path_key(&d.dest_path())).collect();
+            if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
+                if let Some(n) = crate::model::next_free_name(&d.dest_path(), |p| p.exists() || taken.contains(&crate::engine::path_key(p))) {
+                    d.filename = n;
+                }
+                d.downloaded_bytes = 0;
+                d.total_bytes = None;
+                d.status = Status::Queued;
+            }
+            self.save_queue();
+            self.start(id);
+            return;
+        }
         self.cancel_task(id);
         let Some(dest) = self.downloads.iter().find(|d| d.id == id).map(|d| d.dest_path()) else { return };
         let parts = Self::part_files(&dest);

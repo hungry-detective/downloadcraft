@@ -205,10 +205,9 @@ impl<T: 'static> EventLoop<T> {
 
         let (user_event_sender, user_event_receiver) = mpsc::channel();
         insert_event_target_window_data(thread_msg_target, runner_shared.clone());
-        raw_input::register_all_mice_and_keyboards_for_raw_input(
-            thread_msg_target,
-            Default::default(),
-        );
+        // Download Craft (#73): raw mouse and keyboard input is not asked for.
+        // The app has no use for it, and every movement of the mouse, also
+        // far outside the window, made the focused window draw again.
 
         Ok(EventLoop {
             user_event_sender,

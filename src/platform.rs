@@ -201,6 +201,14 @@ pub fn test_mouse(ctx: &egui::Context, raw: &mut egui::RawInput) {
 /// allows. It also shows a window opened by [`native_options_drawn_first`]
 /// on its third frame.
 pub fn frame_cap(ctx: &egui::Context) {
+    let _ = DRAWING_SINCE.get_or_init(std::time::Instant::now);
+    #[cfg(windows)]
+    {
+        if CORNER_CTX.set(ctx.clone()).is_ok() && corners_file().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|v| v.trim() == crate::model::APP_VERSION) {
+            OPAQUE.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        lose_opengl_for_test();
+    }
     // A window without its graphics device stays a still picture for ever.
     // (The main window looks for itself first: it saves the queue.)
     if gpu_lost() {
@@ -262,6 +270,11 @@ pub fn fill_corners(ctx: &egui::Context) {
     #[cfg(windows)]
     {
         if !OPAQUE.load(std::sync::atomic::Ordering::Relaxed) {
+            // To check the case below on any PC: black where see-through is.
+            static BLACK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("DOWNLOAD_CRAFT_BLACK_CORNERS").is_some());
+            if *BLACK {
+                ctx.layer_painter(egui::LayerId::background()).rect_filled(ctx.screen_rect(), 0.0, egui::Color32::BLACK);
+            }
             return;
         }
         ctx.layer_painter(egui::LayerId::background()).rect_filled(ctx.screen_rect(), 0.0, crate::app::pl().dm_card);
@@ -271,6 +284,171 @@ pub fn fill_corners(ctx: &egui::Context) {
     }
     #[cfg(not(windows))]
     let _ = ctx;
+}
+
+/// Makes this thread's windows see-through where they paint nothing. winit
+/// asks Windows for that as it makes a window, but the progress windows came
+/// out without it: black corners outside their rounded shape (issue #74).
+/// Asked again here for each window, and once more when it is shown.
+pub fn see_through() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{HWND, LPARAM};
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW, IsWindowVisible, GWL_STYLE, WS_SYSMENU};
+        #[repr(C)]
+        struct BlurBehind {
+            flags: u32,
+            enable: i32,
+            region: *mut core::ffi::c_void,
+            on_maximized: i32,
+        }
+        #[link(name = "dwmapi")]
+        extern "system" {
+            fn DwmEnableBlurBehindWindow(hwnd: HWND, bb: *const BlurBehind) -> i32;
+        }
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> *mut core::ffi::c_void;
+            fn DeleteObject(o: *mut core::ffi::c_void) -> i32;
+        }
+        if OPAQUE.load(std::sync::atomic::Ordering::Relaxed) || system_title_bar() {
+            return;
+        }
+        unsafe extern "system" fn each(hwnd: HWND, list: LPARAM) -> i32 {
+            // SAFETY: `list` is the Vec below, alive for the whole call.
+            if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_SYSMENU != 0 {
+                (*(list as *mut Vec<(usize, bool)>)).push((hwnd as usize, IsWindowVisible(hwnd) != 0));
+            }
+            1
+        }
+        static DONE: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
+        let mut now: Vec<(usize, bool)> = Vec::new();
+        // SAFETY: plain calls on this thread's own windows; the region is
+        // copied by Windows and freed here.
+        unsafe {
+            EnumThreadWindows(GetCurrentThreadId(), Some(each), &mut now as *mut Vec<(usize, bool)> as LPARAM);
+            let Ok(mut done) = DONE.lock() else { return };
+            for w in now.iter().filter(|w| !done.contains(w)) {
+                // An empty region: nothing blurred, only see-through.
+                let region = CreateRectRgn(0, 0, -1, -1);
+                let bb = BlurBehind { flags: 1 | 2, enable: 1, region, on_maximized: 0 };
+                DwmEnableBlurBehindWindow(w.0 as HWND, &bb);
+                DeleteObject(region);
+            }
+            *done = now;
+        }
+    }
+}
+
+/// OpenGL windows are see-through at their corners, except where the
+/// graphics driver puts OpenGL on a Direct3D swap chain: there the corners
+/// come out black. Seen on the screen: all four corners of a
+/// window pure black, just outside it not, and its own edge not either.
+#[cfg(windows)]
+unsafe fn black_corners(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
+        return false;
+    }
+    let mut r: RECT = std::mem::zeroed();
+    if GetWindowRect(hwnd, &mut r) == 0 || r.right - r.left < 150 || r.bottom - r.top < 100 || r.left < -10000 {
+        return false;
+    }
+    // One pixel in: outside even the smallest rounding (8 points).
+    let d = 1;
+    let corners = [(r.left, r.top, 1, 1), (r.right - 1, r.top, -1, 1), (r.left, r.bottom - 1, 1, -1), (r.right - 1, r.bottom - 1, -1, -1)];
+    // In front at every point that is read.
+    let ours = corners.iter().all(|&(x, y, sx, sy)| {
+        let top = WindowFromPoint(POINT { x: x + sx * d, y: y + sy * d });
+        !top.is_null() && GetAncestor(top, GA_ROOT) == hwnd
+    });
+    if !ours {
+        return false;
+    }
+    let dc = GetDC(std::ptr::null_mut());
+    if dc.is_null() {
+        return false;
+    }
+    let read = |x: i32, y: i32| GetPixel(dc, x, y);
+    let black = |c: u32| c != u32::MAX && (c & 0xff) + (c >> 8 & 0xff) + (c >> 16 & 0xff) <= 6;
+    let lit = |c: u32| c != u32::MAX && (c & 0xff) + (c >> 8 & 0xff) + (c >> 16 & 0xff) > 24;
+    let hit = corners.iter().all(|&(x, y, sx, sy)| black(read(x + sx * d, y + sy * d)) && lit(read(x - sx * 3, y - sy * 3)))
+        && lit(read(r.left + 4, (r.top + r.bottom) / 2))
+        && lit(read(r.right - 5, (r.top + r.bottom) / 2));
+    ReleaseDC(std::ptr::null_mut(), dc);
+    hit
+}
+
+/// Remembers, for this version, that OpenGL windows are not see-through
+/// here; the next version looks again (the driver may be better by then).
+#[cfg(windows)]
+fn corners_file() -> Option<PathBuf> {
+    crate::model::config_dir().map(|d| d.join("corners.txt"))
+}
+
+/// Looks at the windows' corners (at most every 2 s, in the watcher's
+/// thread); two sightings in a row fill them from then on.
+#[cfg(windows)]
+unsafe fn watch_corners(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use std::sync::atomic::Ordering::SeqCst;
+    static SEEN: std::sync::Mutex<Vec<(usize, std::time::Instant, u32)>> = std::sync::Mutex::new(Vec::new());
+    if OPAQUE.load(SeqCst) {
+        return;
+    }
+    let Ok(mut seen) = SEEN.lock() else { return };
+    let i = match seen.iter().position(|(h, ..)| *h == hwnd as usize) {
+        Some(i) => i,
+        None => {
+            seen.push((hwnd as usize, std::time::Instant::now(), 0));
+            return;
+        }
+    };
+    let e = &mut seen[i];
+    let wait = if e.2 == 0 { 2000 } else { 400 };
+    // Drawn normally for a minute: the corners are as they should be.
+    if e.2 > 100 || e.1.elapsed() < std::time::Duration::from_millis(wait) {
+        return;
+    }
+    e.1 = std::time::Instant::now();
+    if !black_corners(hwnd) {
+        e.2 = 0;
+        return;
+    }
+    e.2 += 1;
+    if e.2 >= 2 {
+        OPAQUE.store(true, SeqCst);
+        if let Some(p) = corners_file() {
+            let _ = std::fs::write(p, crate::model::APP_VERSION);
+        }
+        if let Some(ctx) = CORNER_CTX.get() {
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// The window to draw again once its corners are known to be black.
+#[cfg(windows)]
+static CORNER_CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+
+/// The main window has nothing to show that moves (`busy` false: no
+/// download, no dialog) and nobody touched it for 15 s: whatever still asks
+/// for frames then gets ten a second at most, not sixty (issue #73).
+pub fn rest_when_idle(ctx: &egui::Context, busy: bool) {
+    use std::time::{Duration, Instant};
+    static STATE: std::sync::Mutex<Option<(Instant, Instant)>> = std::sync::Mutex::new(None);
+    let touched = busy || ctx.input(|i| !i.raw.events.is_empty() || i.pointer.any_down());
+    let Ok(mut g) = STATE.lock() else { return };
+    let now = Instant::now();
+    let (touch, last) = g.unwrap_or((now, now));
+    let touch = if touched { now } else { touch };
+    const REST: Duration = Duration::from_millis(100);
+    if !touched && touch.elapsed() > Duration::from_secs(15) && last.elapsed() < REST {
+        std::thread::sleep(REST - last.elapsed());
+    }
+    *g = Some((touch, Instant::now()));
 }
 
 /// The shape a window paints for itself, with corners of `round`. Where
@@ -389,6 +567,7 @@ pub fn use_direct3d(options: &mut eframe::NativeOptions) {
     use eframe::wgpu;
     options.renderer = eframe::Renderer::Wgpu;
     OPAQUE.store(true, std::sync::atomic::Ordering::Relaxed);
+    DIRECT3D.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut setup = WgpuSetupCreateNew::default();
     setup.instance_descriptor.backends = wgpu::Backends::DX12;
     // Small blocks of graphics memory: by default wgpu sets 320 MB aside in
@@ -491,14 +670,36 @@ const GPU_RESTARTS: &str = "DOWNLOAD_CRAFT_GPU_RESTARTS";
 /// When this process started drawing (for [`gpu_restart_plan`]).
 static DRAWING_SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
+/// This process draws with Direct3D (else OpenGL).
+static DIRECT3D: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `DOWNLOAD_CRAFT_GPU_LOST=<file>` holding "gl": the OpenGL context is
+/// really taken away, as a graphics driver does it (issue #75).
+#[cfg(windows)]
+fn lose_opengl_for_test() {
+    static FILE: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| std::env::var_os("DOWNLOAD_CRAFT_GPU_LOST").map(PathBuf::from));
+    let Some(f) = FILE.as_ref().filter(|_| !DIRECT3D.load(std::sync::atomic::Ordering::Relaxed)) else { return };
+    if std::fs::read_to_string(f).is_ok_and(|s| s.trim() == "gl") {
+        let _ = std::fs::remove_file(f);
+        #[link(name = "opengl32")]
+        extern "system" {
+            fn wglGetCurrentContext() -> *mut core::ffi::c_void;
+            fn wglDeleteContext(c: *mut core::ffi::c_void) -> i32;
+        }
+        // SAFETY: this thread's own context; a test of losing it.
+        unsafe { wglDeleteContext(wglGetCurrentContext()) };
+    }
+}
+
 /// What to do after the graphics device was lost: `None` = give up (it keeps
-/// happening), else the restart's number and whether to draw with OpenGL.
+/// happening), else the restart's number and whether to draw with the other
+/// renderer (OpenGL after Direct3D, Direct3D after OpenGL).
 /// A window that worked for a minute starts counting afresh.
 fn gpu_restart_plan(before: u32, worked_for: std::time::Duration) -> Option<(u32, bool)> {
     let before = if worked_for >= std::time::Duration::from_secs(60) { 0 } else { before };
     match before {
         0 => Some((1, false)),
-        // Direct3D was lost twice within a minute: OpenGL instead.
+        // Lost twice within a minute: the other way of drawing instead.
         1 | 2 => Some((before + 1, true)),
         _ => None,
     }
@@ -509,6 +710,11 @@ fn gpu_restart_plan(before: u32, worked_for: std::time::Duration) -> Option<(u32
 /// then panics for want of a buffer (issue #65), and wgpu itself when the
 /// frame is shown.
 pub fn is_gpu_loss(file: &str, message: &str, lost: bool) -> bool {
+    // OpenGL: eframe unwraps "make this context current", which fails once
+    // the driver took the context away (issue #75).
+    if file.contains("glow_integration") && message.contains("raw_os_message") {
+        return true;
+    }
     file.contains("wgpu") && (lost || message.contains("Failed to create staging buffer") || message.contains("device is lost"))
 }
 
@@ -541,7 +747,7 @@ fn running_downloads() -> String {
 pub fn restart_window() {
     let before = std::env::var(GPU_RESTARTS).ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let worked_for = DRAWING_SINCE.get().map(|t| t.elapsed()).unwrap_or_default();
-    let Some((count, opengl)) = gpu_restart_plan(before, worked_for) else { return };
+    let Some((count, other)) = gpu_restart_plan(before, worked_for) else { return };
     let Ok(exe) = launch_path() else { return };
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut go_on = String::new();
@@ -562,8 +768,13 @@ pub fn restart_window() {
     if !go_on.is_empty() {
         cmd.env(GO_ON, go_on);
     }
-    if opengl {
-        cmd.env("DOWNLOAD_CRAFT_RENDERER", "gl");
+    if other {
+        let now_d3d = DIRECT3D.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(windows)]
+        let to = if now_d3d || before_windows_10() { "gl" } else { "d3d" };
+        #[cfg(not(windows))]
+        let to = if now_d3d { "gl" } else { "" };
+        cmd.env("DOWNLOAD_CRAFT_RENDERER", to);
     }
     // The new copy waits for this one to be gone, whatever that takes.
     cmd.env(crate::RELAUNCHED, std::process::id().to_string());
@@ -1217,6 +1428,9 @@ mod gpu_tests {
         assert!(is_gpu_loss(egui, "Failed to create staging buffer for index data. Index count: 13944.", false));
         assert!(is_gpu_loss(egui, "Error in Surface::present: Validation Error Parent device is lost", false));
         assert!(is_gpu_loss(egui, "anything", true));
+        let gl = r"C:\cargo\eframe-0.32.3\src\native\glow_integration.rs";
+        assert!(is_gpu_loss(gl, "called `Result::unwrap()` on an `Err` value: Error { raw_code: Some(0), raw_os_message: Some(\"The operation completed successfully.\"), kind: Misc }", false));
+        assert!(!is_gpu_loss(gl, "called `Option::unwrap()` on a `None` value", false));
         // A real fault is still reported, also one of ours after a loss.
         assert!(!is_gpu_loss(egui, "Tried to update a texture that has not been allocated yet.", false));
         assert!(!is_gpu_loss(r"src\app\mod.rs", "index out of bounds", true));
@@ -1663,6 +1877,9 @@ pub fn guard_borderless() {
             return 1;
         }
         let framed = FRAMED_PROCESS.load(Ordering::SeqCst);
+        if !framed {
+            watch_corners(hwnd);
+        }
         if framed && style & WS_CAPTION != WS_CAPTION {
             return 1;
         }

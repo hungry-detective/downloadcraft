@@ -360,6 +360,11 @@ impl Run {
     }
 
     fn set_fatal(&self, e: Error) {
+        // A connection could not open the unfinished file: it is gone.
+        let e = match e {
+            Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => data_gone(),
+            e => e,
+        };
         let mut g = lock(&self.fatal);
         if g.is_none() {
             *g = Some(e);
@@ -664,6 +669,12 @@ impl Run {
     }
 
     async fn save_journal(self: &Arc<Self>) {
+        // Deleted or moved by something else meanwhile (Windows lets that
+        // happen to an open file): say so now, not after the last byte.
+        if !self.data.exists() {
+            self.set_fatal(data_gone());
+            return;
+        }
         if !self.ranges_ok.load(Ordering::SeqCst) || self.single.load(Ordering::SeqCst) {
             return;
         }
@@ -1146,8 +1157,18 @@ fn measure(run: &Run, cfg: &crate::Config, last: &mut Vec<u64>, dt: Duration, ju
     }
 }
 
+fn data_gone() -> Error {
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "the unfinished file was deleted or moved while it was downloading; press Resume to download it again",
+    ))
+}
+
 async fn finish(run: &Arc<Run>) -> Result<Outcome, Error> {
     run.keep_host_cap();
+    if !run.data.exists() {
+        return Err(data_gone());
+    }
     let (size, total_known) = {
         let m = lock(&run.map);
         (m.total().unwrap_or_else(|| m.written()), m.total().is_some())

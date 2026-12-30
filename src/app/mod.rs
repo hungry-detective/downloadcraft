@@ -2206,6 +2206,7 @@ impl eframe::App for CraftApp {
             crate::platform::restart_window();
         }
         crate::platform::frame_cap(ctx);
+        crate::platform::rest_when_idle(ctx, !self.tasks.is_empty() || self.show_add);
         if let Ok(notes) = self.startup_maintenance_rx.try_recv() {
             for note in notes {
                 self.push_log(note);

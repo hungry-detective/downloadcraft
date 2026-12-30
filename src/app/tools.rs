@@ -265,7 +265,28 @@ impl CraftApp {
         }
     }
 
+    /// Whether another row uses the same file as `id`: what is on the disk
+    /// under that name is then not (only) this row's.
+    pub(crate) fn file_is_anothers(&self, id: u64) -> bool {
+        let Some(me) = self.downloads.iter().find(|d| d.id == id) else { return false };
+        let key = crate::engine::path_key(&me.dest_path());
+        let done = matches!(me.status, Status::Completed);
+        self.downloads.iter().any(|d| {
+            d.id != id
+                && !(done && matches!(d.status, Status::Completed))
+                && crate::engine::path_key(&d.dest_path()) == key
+        })
+    }
+
     pub(crate) fn remove_file(&mut self, id: u64) {
+        // An older download of the same name (failed, say) goes from the
+        // list; the file and the unfinished data stay for the other one.
+        if self.file_is_anothers(id) {
+            self.push_log("Another download in the list saves to the same file: only the row was removed.");
+            crate::torrent::stop_sharing(&id.to_string());
+            self.remove(id);
+            return;
+        }
         let mut folder: Option<std::path::PathBuf> = None;
         if let Some(d) = self.downloads.iter().find(|d| d.id == id) {
             let dest = d.dest_path();
@@ -288,9 +309,13 @@ impl CraftApp {
                     let name = d.filename.clone();
                     self.push_log(format!("Could not remove {name} yet ({e}); trying again for 10 s. Close any program using it."));
                     let p = dest.clone();
+                    let since = std::time::Instant::now();
                     crate::threads::go(move || {
                         for _ in 0..40 {
                             std::thread::sleep(std::time::Duration::from_millis(250));
+                            if crate::engine::started_after(&p, since) {
+                                return;
+                            }
                             if crate::model::delete_user_file(&p).is_ok() || !p.exists() {
                                 return;
                             }
@@ -321,8 +346,13 @@ impl CraftApp {
         // legs ("<name>.dcwork") and a stream's segments ("<name>.parts").
         // The stopped transfer lets go of them a moment later.
         if let Some(dest) = dest {
+            let since = std::time::Instant::now();
             crate::threads::go(move || {
                 for _ in 0..40 {
+                    // The same name was started again meanwhile.
+                    if crate::engine::started_after(&dest, since) {
+                        return;
+                    }
                     crate::engine::remove_partial(&dest);
                     crate::engine::remove_ytdlp_partials(&dest);
                     if !crate::engine::has_work_dirs(&dest) && !crate::engine::has_ytdlp_partials(&dest) {

@@ -177,6 +177,8 @@ impl CraftApp {
                 "cancel" => self.cancel_task(id),
                 // The phone remote's Remove (the file stays).
                 "remove" => self.remove(id),
+                // With its file, as the row menu does (used by the tests).
+                "remove_file" => self.remove_file(id),
                 "preview" => {
                     self.save_queue();
                     if let Err(e) = crate::preview::open(id) {

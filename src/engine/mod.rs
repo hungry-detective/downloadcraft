@@ -865,6 +865,33 @@ pub fn player_at(key: &str) -> Option<u64> {
     map.get(&id).map(|(p, _)| *p)
 }
 
+/// When each file's download was last started, by its path. Clean-up of an
+/// older download with the same name goes on for seconds after it was
+/// removed, and must not take the new one's data (a 1.75 GB download then
+/// failed at 100%: its unfinished file was gone).
+static STARTED: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, std::time::Instant>>> = std::sync::Mutex::new(None);
+
+/// The path as Windows compares it (no difference between A and a).
+pub fn path_key(dest: &std::path::Path) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(dest.to_string_lossy().to_lowercase().replace('/', "\\"))
+    } else {
+        dest.to_path_buf()
+    }
+}
+
+/// A download to `dest` starts now.
+pub fn note_started(dest: &std::path::Path) {
+    let mut g = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(Default::default).insert(path_key(dest), std::time::Instant::now());
+}
+
+/// Whether a download to `dest` started after `t`: its data is a new one's.
+pub fn started_after(dest: &std::path::Path, t: std::time::Instant) -> bool {
+    let g = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().and_then(|m| m.get(&path_key(dest))).is_some_and(|s| *s > t)
+}
+
 pub fn remove_partial(dest: &std::path::Path) {
     downloadcraft_engine::remove_partial(dest);
     remove_hls_parts(dest);
@@ -2355,7 +2382,17 @@ async fn download_inner(
     // Google Drive / Docs: the share link is a page; download what it serves.
     if crate::gdrive::is_drive_url(&url) {
         let client = opts.build_client()?;
-        url = crate::gdrive::resolve(&client, &opts, &url).await?;
+        let mut name = None;
+        let got = crate::gdrive::resolve(&client, &opts, &url, &mut name).await;
+        // "view" is the link's last word, not the file's name: the real one
+        // shows even when Drive then refuses the file.
+        let no_name = dest.file_name().and_then(|n| n.to_str()).is_none_or(|n| matches!(n, "view" | "edit" | "open" | "uc" | "download") || crate::model::is_fallback_filename(n));
+        if let Some(n) = name.filter(|_| no_name && opts.allow_rename) {
+            let n = sanitize_filename(&n);
+            dest.set_file_name(&n);
+            mutex_guard(&shared.resolved_name).replace(n);
+        }
+        url = got?;
     }
     // A post on X, TikTok or Facebook: read by the app itself
     // (src/social.rs) and downloaded on its own engine; yt-dlp below when
@@ -3362,6 +3399,21 @@ mod tests {
         assert_eq!(cross_origin_referer("https://vidsrc.su/", "https://cdn.example/x.m3u8"), None);
         assert!(refused_status(&anyhow!("playlist HTTP: HTTP status client error (400 Bad Request) for url (x)")));
         assert!(!refused_status(&anyhow!("playlist HTTP: HTTP status client error (404 Not Found) for url (x)")));
+    }
+
+    #[test]
+    fn cleaning_stops_when_the_same_name_starts_again() {
+        let dest = std::env::temp_dir().join("dc-claims").join("Film.mp4");
+        let removed = std::time::Instant::now();
+        assert!(!started_after(&dest, removed));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        note_started(&dest);
+        assert!(started_after(&dest, removed));
+        assert!(!started_after(&dest, std::time::Instant::now()));
+        #[cfg(windows)]
+        assert_eq!(path_key(std::path::Path::new("C:/A/Film.MP4")), path_key(std::path::Path::new(r"c:\a\film.mp4")));
+        let taken = [dest.with_file_name("Film (1).mp4")];
+        assert_eq!(crate::model::next_free_name(&dest, |p| taken.contains(&p.to_path_buf())).as_deref(), Some("Film (2).mp4"));
     }
 
     #[test]

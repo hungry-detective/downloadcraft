@@ -159,10 +159,21 @@ impl CraftApp {
                             // border. Painted under the glyph.
                             let glow = (*id == ToolId::AddUrl && self.clipboard_url.is_some()).then(|| ui.painter().add(egui::Shape::Noop));
                             let r = tool_button(ui, &self.man, icon, label, *enabled, tip);
+                            if *id == ToolId::AddUrl && glow.is_none() {
+                                ui.ctx().data_mut(|d| d.remove::<f64>(egui::Id::new("petal_hot_since")));
+                            }
                             if let Some(slot) = glow {
+                                // Four breaths, then a still tint: breathing on
+                                // for as long as the link stayed on the clipboard
+                                // drew the window 30 times a second (#73).
                                 let now = ui.input(|i| i.time);
-                                let pulse = breath(now);
-                                ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+                                let since = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(egui::Id::new("petal_hot_since"), || now));
+                                let pulse = if now - since < 9.6 {
+                                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+                                    breath(now - since)
+                                } else {
+                                    0.35
+                                };
                                 ui.painter().set(slot, egui::Shape::rect_filled(r, 10.0, wash(pl().acc, (26.0 + 46.0 * pulse) as u8)));
                             }
                             used += r.width() + 2.0;

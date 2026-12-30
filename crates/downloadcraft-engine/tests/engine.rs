@@ -591,6 +591,29 @@ async fn stopped_downloads_resume_where_they_were() {
 }
 
 #[tokio::test]
+async fn an_unfinished_file_deleted_midway_is_noticed_early() {
+    // 24 MB at 1 MB/s a connection: seconds of downloading. It used to go
+    // on to 100% and only then fail with \"cannot find the file\".
+    let srv = Server::start(Behaviour { size: 24 * MIB, rate: 1024 * 1024, ..Default::default() }).await;
+    let dest = tmp("gone");
+    let dl = Downloader::new(reqwest::Client::new()).config(quick());
+    let progress = Arc::new(Progress::default());
+    let (pr, data) = (progress.clone(), downloadcraft_engine::data_path(&dest));
+    tokio::spawn(async move {
+        while pr.downloaded() < 512 * 1024 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = std::fs::remove_file(&data);
+    });
+    let job = Job::new(srv.url("/f"), &dest).size_hint(Some(24 * MIB as u64), true);
+    let err = dl.download(job.clone(), progress.clone(), Arc::new(Control::default())).await.unwrap_err();
+    assert!(err.to_string().contains("deleted or moved"), "{err}");
+    // And again gets it whole.
+    get(&dl, job).await.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), body(24 * MIB, 1));
+}
+
+#[tokio::test]
 async fn a_partial_moved_to_a_new_name_resumes_there() {
     // The capture dialog starts a download under a temporary name and hands
     // its data over to the name the user picks: the journal is keyed by the
