@@ -86,6 +86,11 @@ pub fn t(english: &str) -> &str {
     if let Some(s) = l.map.get(english) {
         return s;
     }
+    if let Some(s) = with_other_dots(&l.map, english) {
+        let s: &'static str = Box::leak(s.into_boxed_str());
+        l.map.insert(english.to_string(), s);
+        return s;
+    }
     if !l.missing.contains_key(english) && l.missing.len() < 5000 {
         l.missing.insert(english.to_string(), String::new());
         if let Some(dir) = crate::model::config_dir().map(|c| c.join("lang")) {
@@ -96,6 +101,21 @@ pub fn t(english: &str) -> &str {
         }
     }
     english
+}
+
+/// A translation whose English differs only in the dots at its end: the
+/// menus say "Get ready…" with one character, translators type three dots or
+/// none (pull request #79). The text keeps the dots it has in the app.
+fn with_other_dots(map: &HashMap<String, &'static str>, english: &str) -> Option<String> {
+    fn bare(s: &str) -> &str {
+        s.strip_suffix('…').or_else(|| s.strip_suffix("...")).unwrap_or(s).trim_end()
+    }
+    let base = bare(english);
+    if base.is_empty() {
+        return None;
+    }
+    let found = [format!("{base}…"), format!("{base}..."), base.to_string()].iter().find_map(|k| map.get(k.as_str()).copied())?;
+    Some(format!("{}{}", bare(found), &english[base.len()..]))
 }
 
 /// Set once the current language's text has been handed out for its fonts.
@@ -197,5 +217,19 @@ mod tests {
         }
         assert!(available().iter().any(|(c, n)| c == "pl" && n == "Polski"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dots_at_the_end_do_not_matter() {
+        let map: HashMap<String, &'static str> =
+            [("Get ready", "Przygotuj"), ("Open with...", "Otwórz za pomocą..."), ("Reading…", "Czytam…")].map(|(k, v)| (k.to_string(), v)).into();
+        let t = |s: &str| with_other_dots(&map, s);
+        assert_eq!(t("Get ready…").as_deref(), Some("Przygotuj…"));
+        assert_eq!(t("Get ready...").as_deref(), Some("Przygotuj..."));
+        assert_eq!(t("Open with").as_deref(), Some("Otwórz za pomocą"));
+        assert_eq!(t("Open with…").as_deref(), Some("Otwórz za pomocą…"));
+        assert_eq!(t("Reading").as_deref(), Some("Czytam"));
+        assert_eq!(t("Something else…"), None);
+        assert_eq!(t("…"), None);
     }
 }

@@ -285,7 +285,7 @@ fn failed_downloads_card(ui: &mut Ui) {
     let mut open = true;
     card(ui, "Failed downloads", None, &mut open, |ui| {
         let mut on = crate::model::ui_pref_bool("pull_to_retry", true);
-        if switch_row(ui, "pull_to_retry", &mut on, "Pull down to try again", "Pull the list down on the home page: every failed download starts again.") {
+        if switch_row(ui, "pull_to_retry", &mut on, "Pull down to try again", "Pull the list down on the home page: every failed download starts again. Paused ones stay paused.") {
             crate::model::ui_pref_set_bool("pull_to_retry", on);
         }
     });
@@ -6779,7 +6779,7 @@ impl SettingsApp {
                     "close_to_tray",
                     &mut s.close_to_tray,
                     "Minimize to system tray instead of quitting",
-                    "Shows an icon in the notification area; closing the window keeps downloads running. GNOME needs its AppIndicator extension for it: without a tray, closing quits.",
+                    "Shows an icon in the notification area; closing the window keeps downloads running. GNOME needs its AppIndicator extension for it: without a tray, closing quits. On Wayland, restart Download Craft once after turning this on.",
                 );
                 ui.add_space(6.0);
                 switch_row(

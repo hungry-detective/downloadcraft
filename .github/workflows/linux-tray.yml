@@ -1,0 +1,27 @@
+name: Linux tray
+# Closing the window sends it to the tray and a click brings it back, on X11
+# and on Wayland (issue #76). Only when something it depends on changed.
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - src/tray*.rs
+      - src/main.rs
+      - android/rust/stubs/winit/**
+      - scripts/check_linux_tray.py
+      - .github/workflows/linux-tray.yml
+jobs:
+  tray:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libx11-dev libxi-dev libxcursor-dev libxrandr-dev libgl1-mesa-dev libdbus-1-dev libxkbcommon-dev \
+            xvfb weston xwayland dbus python3-dbus python3-gi python3-xlib libxkbcommon-x11-0 libx11-xcb1 libegl1 libgl1-mesa-dri
+      - run: cargo build --locked
+      - run: dbus-run-session -- /usr/bin/python3 scripts/check_linux_tray.py target/debug/download_craft x11
+      - if: always()
+        run: dbus-run-session -- /usr/bin/python3 scripts/check_linux_tray.py target/debug/download_craft wayland

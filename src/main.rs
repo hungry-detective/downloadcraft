@@ -379,7 +379,11 @@ fn main() -> eframe::Result<()> {
             }),
         )
     };
-    let result = run(crate::platform::native_options_own_size(viewport));
+    #[allow(unused_mut)]
+    let mut options = crate::platform::native_options_own_size(viewport);
+    #[cfg(target_os = "linux")]
+    crate::tray::hideable(&mut options);
+    let result = run(options);
     // The slot must be free for the copy a renderer fallback starts.
     drop(_instance);
     crate::model::stop_heartbeat();

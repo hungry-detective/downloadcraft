@@ -68,7 +68,7 @@ Priority: optional
 Architecture: {debarch}
 Maintainer: Download Craft contributors <noreply@downloadcraft.local>
 Homepage: https://github.com/hungry-detective/downloadcraft
-Depends: libc6 (>= 2.28), libgcc-s1, libx11-6, libxcb1, libxkbcommon0, libgl1, libwayland-client0, xdg-utils
+Depends: libc6 (>= 2.28), libgcc-s1, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libgl1, libwayland-client0, xdg-utils
 Recommends: libglib2.0-bin
 Description: Download Craft desktop download manager
  Download manager with Chrome, Brave and Firefox integration, media download

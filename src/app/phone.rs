@@ -240,6 +240,11 @@ pub(crate) struct Phone {
     /// The list is being pulled down to try failed downloads again: how far
     /// (None = this touch is not a pull).
     pull: Option<f32>,
+    /// Where the finger was when the list stood at its top: the pull is
+    /// counted from there (None = the list is still scrolled down).
+    pull_from: Option<egui::Pos2>,
+    /// How far the list stands down: the finger's way, then back up.
+    pull_gap: f32,
     /// The name of a new queue being typed.
     new_queue: String,
     /// The card a long press already picked (until the finger lifts).
@@ -1905,6 +1910,9 @@ impl CraftApp {
             let g = wrapped(ui, &body, 14.0, pl().dim, rect.width() - 2.0 * PAD, 3);
             let gw = g.size().x;
             put(ui.painter(), pos2(c.x - gw / 2.0, c.y + 84.0), g, pl().dim);
+            if filter == self.phone.filter {
+                self.pull_to_retry(ui, rect, 0.0);
+            }
             return;
         }
 
@@ -1917,10 +1925,14 @@ impl CraftApp {
         if !ui.input(|i| i.pointer.any_down()) && !ui.input(|i| i.pointer.any_released()) {
             self.phone.held_fired = None;
         }
+        let gap = if filter == self.phone.filter { self.phone.pull_gap } else { 0.0 };
         let list = egui::ScrollArea::vertical()
             .id_salt("phone_list")
             .auto_shrink([false, false])
+            // Pulled down it stays at its top: the finger moves the gap.
+            .scroll_source(if gap > 0.0 { egui::scroll_area::ScrollSource::NONE } else { egui::scroll_area::ScrollSource::ALL })
             .show(ui, |ui| {
+                ui.add_space(gap);
                 ui.spacing_mut().item_spacing.y = 10.0;
                 let width = ui.available_width();
                 for d in &rows {
@@ -2091,47 +2103,76 @@ impl CraftApp {
         }
     }
 
-    /// The list pulled down past its top: failed downloads start again when
-    /// the finger lifts. Nothing is drawn, and nothing happens, while none
-    /// failed or the switch in Settings is off.
+    /// The list pulled down past its top: it follows the finger, and failed
+    /// downloads start again when the finger lifts. With none failed it says
+    /// so: a list that did not move looked broken (issue #76). Off with the
+    /// switch in Settings.
     fn pull_to_retry(&mut self, ui: &egui::Ui, list: Rect, offset: f32) {
         let (pressed, released, down, origin, now) = ui.input(|i| {
             (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.latest_pos())
         });
         if pressed {
             let free = origin.is_some_and(|o| list.contains(o) && ui.ctx().layer_id_at(o) == Some(ui.layer_id()));
-            let can = free && offset < 1.0 && !self.phone.selecting && crate::model::ui_pref_bool("pull_to_retry", true);
+            let can = free && !self.phone.selecting && crate::model::ui_pref_bool("pull_to_retry", true);
             self.phone.pull = can.then_some(0.0);
+            self.phone.pull_from = None;
         }
-        let Some(was) = self.phone.pull else { return };
+        let Some(was) = self.phone.pull else {
+            // Let go: the list goes back up.
+            if self.phone.pull_gap > 0.0 {
+                let dt = ui.input(|i| i.stable_dt).min(0.05);
+                self.phone.pull_gap *= (-dt * 16.0).exp();
+                if self.phone.pull_gap < 0.5 {
+                    self.phone.pull_gap = 0.0;
+                }
+                ui.ctx().request_repaint();
+            }
+            return;
+        };
         let failed = self.downloads.iter().filter(|d| !d.prefetch && matches!(d.status, Status::Failed(_))).count();
-        // A sideways swipe, a held card, or a list that scrolled: not a pull.
-        if failed == 0 || self.phone.page_drag.is_some() || self.phone.held_fired.is_some() || offset > 1.0 {
+        // A sideways swipe or a held card: not a pull.
+        if self.phone.page_drag.is_some() || self.phone.held_fired.is_some() {
             self.phone.pull = None;
+            ui.ctx().request_repaint();
             return;
         }
         if released || !down {
             self.phone.pull = None;
-            if was >= PULL_ENOUGH {
+            ui.ctx().request_repaint();
+            if was >= PULL_ENOUGH && failed == 0 {
+                self.phone_note("Nothing to try again: no download has failed");
+            } else if was >= PULL_ENOUGH {
                 self.retry_all_failed();
                 self.phone_note(&if failed == 1 { "Trying 1 failed download again".to_string() } else { format!("Trying {failed} failed downloads again") });
             }
             return;
         }
-        let (Some(o), Some(n)) = (origin, now) else { return };
-        let pull = pull_of(n - o);
+        let Some(n) = now else { return };
+        // Scrolled down still: the pull begins where the list reaches its top.
+        if offset > 1.0 {
+            self.phone.pull_from = None;
+            self.phone.pull = Some(0.0);
+            self.phone.pull_gap = 0.0;
+            return;
+        }
+        let pull = pull_of(n - *self.phone.pull_from.get_or_insert(n));
         self.phone.pull = Some(pull);
+        self.phone.pull_gap = pull;
         if pull <= 0.0 {
             return;
         }
-        let ready = pull >= PULL_ENOUGH;
-        let what = crate::i18n::t(if ready { "Let go to try again" } else { "Pull down to try again" });
-        let text = format!("{what} ({failed})");
+        ui.ctx().request_repaint();
+        let ready = pull >= PULL_ENOUGH && failed > 0;
+        let text = if failed == 0 {
+            crate::i18n::t("No failed downloads").to_string()
+        } else {
+            format!("{} ({failed})", crate::i18n::t(if ready { "Let go to try again" } else { "Pull down to try again" }))
+        };
         let font = egui::FontId::proportional(14.0);
         let p = ui.painter().with_clip_rect(list);
         let col = if ready { Color32::WHITE } else { pl().txt };
         let w = p.layout_no_wrap(text.clone(), font.clone(), col).size().x + 56.0;
-        let pill = Rect::from_center_size(pos2(list.center().x, list.top() - 20.0 + pull), vec2(w.min(list.width() - 2.0 * PAD), 38.0));
+        let pill = Rect::from_center_size(pos2(list.center().x, list.top() - 22.0 + pull), vec2(w.min(list.width() - 2.0 * PAD), 38.0));
         p.rect(pill, 19.0, if ready { pl().primary } else { pl().surface_lt }, Stroke::new(1.0_f32, pl().card_bd), egui::StrokeKind::Inside);
         // The arrow turns as the finger goes, all the way round when enough.
         let c = pos2(pill.left() + 22.0, pill.center().y);

@@ -80,8 +80,9 @@ pub fn start_keepalive() {
     });
 }
 /// Out of the way: into the tray where there is one, else minimized.
-/// Wayland lets no program hide its window, so it is minimized there (the
-/// tray icon still brings it back).
+/// Wayland lets no program hide its window, so with the tray on the main
+/// window is an X11 one there too (`hideable`). Only where that cannot be is
+/// it minimized (the tray icon still brings it back).
 pub fn park() {
     #[cfg(target_os = "linux")]
     if crate::tray_menu::online() && !wayland() {
@@ -95,9 +96,48 @@ pub fn park() {
         c.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
     }
 }
+/// The main window was made through X11 although the session is Wayland.
+#[cfg(target_os = "linux")]
+static ON_X11: AtomicBool = AtomicBool::new(false);
+/// Makes the main window one that can be hidden: on Wayland, closing it "to
+/// the tray" could only minimize it, and it stayed in the taskbar (issue
+/// #76). Every desktop runs X11 programs beside its own (XWayland), and those
+/// may hide. Only with the tray switched on, and only when X11 answers: the
+/// window system can be chosen once per run.
+#[cfg(target_os = "linux")]
+pub fn hideable(options: &mut eframe::NativeOptions) {
+    if !wayland() || !crate::model::ui_pref_bool("close_to_tray", true) || !x11_works() {
+        return;
+    }
+    ON_X11.store(true, Ordering::SeqCst);
+    options.event_loop_builder = Some(Box::new(|b| {
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        b.with_x11();
+    }));
+}
+/// The libraries winit loads for X11 are there, and the display answers.
+#[cfg(target_os = "linux")]
+fn x11_works() -> bool {
+    let libs = [c"libX11.so.6", c"libX11-xcb.so.1", c"libXcursor.so.1", c"libXi.so.6", c"libxkbcommon-x11.so.0"];
+    // SAFETY: plain system libraries, opened by name and kept open.
+    if !libs.iter().all(|l| unsafe { !libc::dlopen(l.as_ptr(), libc::RTLD_LAZY).is_null() }) {
+        return false;
+    }
+    let display = std::env::var("DISPLAY").unwrap_or_default();
+    x11_socket(&display).is_some_and(|s| std::os::unix::net::UnixStream::connect(s).is_ok())
+}
+/// ":0" or ":1.0" -> the socket of that display.
+#[cfg(any(target_os = "linux", test))]
+fn x11_socket(display: &str) -> Option<String> {
+    let n = display.strip_prefix("unix").unwrap_or(display).strip_prefix(':')?.split('.').next()?;
+    (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| format!("/tmp/.X11-unix/X{n}"))
+}
 /// The window system winit picks: Wayland when the session has it.
 #[cfg(target_os = "linux")]
 fn wayland() -> bool {
+    if ON_X11.load(Ordering::SeqCst) {
+        return false;
+    }
     ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
 }
 pub fn show() {
@@ -146,3 +186,16 @@ pub fn set_titlebar_dark(_: bool) {}
 pub fn set_titlebar_color(_: (u8, u8, u8)) {}
 pub fn theme_caption(_: bool) {}
 pub fn refresh_titlebar() {}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_display_has_a_socket() {
+        let s = super::x11_socket;
+        assert_eq!(s(":0").as_deref(), Some("/tmp/.X11-unix/X0"));
+        assert_eq!(s(":1.0").as_deref(), Some("/tmp/.X11-unix/X1"));
+        assert_eq!(s("unix:2").as_deref(), Some("/tmp/.X11-unix/X2"));
+        assert_eq!(s("far:0"), None);
+        assert_eq!(s(""), None);
+    }
+}
