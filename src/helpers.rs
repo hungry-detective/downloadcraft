@@ -76,6 +76,25 @@ impl Drop for Stage {
     }
 }
 
+/// Waits for `work` on a thread and a runtime of its own. A download asks for
+/// FFmpeg from inside the app's runtime, where waiting like this is a panic,
+/// and so is letting go of a second runtime: both happen on that thread.
+fn wait_apart<T: Send>(work: impl std::future::Future<Output = T> + Send) -> Result<T> {
+    std::thread::scope(|s| {
+        let run = move || Ok::<T, anyhow::Error>(tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(work));
+        std::thread::Builder::new().spawn_scoped(s, run).map(|t| t.join())
+    })?
+    .map_err(|_| anyhow!("The FFmpeg install stopped unexpectedly"))?
+}
+
+#[test]
+fn waiting_works_inside_a_runtime() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let word = String::from("ready");
+    let got = rt.block_on(async { wait_apart(async { tokio::time::sleep(std::time::Duration::from_millis(5)).await; word.len() }) });
+    assert_eq!(got.unwrap(), 5);
+}
+
 pub fn install_ffmpeg() -> Result<PathBuf> {
     if !install_supported() {
         return Err(anyhow!("Use the system FFmpeg installer on this platform"));
@@ -89,9 +108,6 @@ pub fn install_ffmpeg() -> Result<PathBuf> {
     if !dest.exists() && backup.is_dir() { std::fs::rename(&backup,&dest)?; }
     let stage = Stage(dest.with_extension(format!("{}.part", std::process::id())));
     std::fs::create_dir_all(&stage.0)?;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     let fetch = async {
         let client = reqwest::Client::builder()
             .user_agent(format!("DownloadCraft/{}",crate::model::APP_VERSION))
@@ -123,10 +139,7 @@ pub fn install_ffmpeg() -> Result<PathBuf> {
         }
         Ok::<(), anyhow::Error>(())
     };
-    // On a thread of its own: a download asks for FFmpeg from inside the
-    // app's own runtime, where waiting like this is a panic.
-    std::thread::scope(|s| std::thread::Builder::new().spawn_scoped(s, || rt.block_on(fetch)).map(|t| t.join()))?
-        .map_err(|_| anyhow!("The FFmpeg install stopped unexpectedly"))??;
+    wait_apart(fetch)??;
     // Replace the pair together. Restore the prior pair if the swap fails.
     let backup = dest.with_extension("previous");
     if backup.exists() {
