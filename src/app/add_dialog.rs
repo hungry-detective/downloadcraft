@@ -139,7 +139,7 @@ impl CraftApp {
                 let [open_q, open_s] = &mut self.add_choice_open;
                 let shown = crate::dm::Chip { icon, text: &text, many: choices.len() > 1, busy: pbusy && !known, known };
                 let chip = crate::dm::choice_chip(ui, "add_quality", egui::pos2(o.x + DM_X + DM_W_IN, o.y + DM_ROW2), DM_BOX_H, DM_SIZE_W, &shown, open_q);
-                let (pick, at_q) = crate::dm::choice_list(ui, "add_quality", chip, &choices, ["Video", "Sound only"], now, open_q, bounds);
+                let (pick, at_q) = crate::dm::choice_list(ui, "add_quality", chip, &choices, [quality_head(&url), "Sound only"], now, open_q, bounds);
                 let path_box = egui::Rect::from_min_max(egui::pos2(o.x + DM_X, chip.min.y), egui::pos2(chip.min.x - 8.0, chip.max.y));
                 let caret_btn = egui::Rect::from_min_size(
                     egui::pos2(path_box.max.x - 33.0, path_box.min.y + 5.0),

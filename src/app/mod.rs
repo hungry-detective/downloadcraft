@@ -1936,14 +1936,20 @@ pub(crate) fn quality_size(url: &str, key: &str) -> String {
     side.and_then(|s| crate::youtube::known_size(url, s)).map(format_bytes).unwrap_or_default()
 }
 
+/// What stands over the qualities in their list.
+pub(crate) fn quality_head(url: &str) -> &'static str {
+    if crate::social::known_photo_post(url).is_some() { "Photo" } else { "Video" }
+}
+
 /// The rows of the quality list: the video's sizes, and the sound alone.
 pub(crate) fn quality_rows(url: &str, offered: &[(String, String)]) -> Vec<crate::dm::Choice> {
+    let photo = crate::social::known_photo_post(url).is_some();
     offered
         .iter()
         .map(|(k, l)| {
             let sound = matches!(k.as_str(), "mp3" | "m4a" | "aac");
             crate::dm::Choice {
-                icon: if sound { IC_MUSIC } else { IC_HD },
+                icon: if sound { IC_MUSIC } else if photo { file_icon("Image") } else { IC_HD },
                 name: if sound { k.to_uppercase() } else { l.clone() },
                 small: quality_size(url, k),
                 col: sound as usize,
@@ -1980,6 +1986,10 @@ pub(crate) fn qualities_of(url: &str, sides: &[u64]) -> Vec<(String, String)> {
     let own = |k: &str, l: &str| (k.to_string(), l.to_string());
     if is_youtube_video_link(url) {
         return YT_QUALITIES.iter().filter(|(k, _)| yt_quality_offered(k, sides)).map(|(k, l)| own(k, l)).collect();
+    }
+    // A post of pictures: the pictures, or the song that plays with them.
+    if let Some((song, _)) = crate::social::known_photo_post(url) {
+        return if song { vec![own("", "Photo + song"), own("m4a", "Audio (M4A)"), own("mp3", "Audio (MP3)")] } else { vec![own("", "Photo")] };
     }
     let mut v = vec![own("", "Best")];
     v.extend(sides.iter().filter(|s| **s >= 144).map(|s| (format!("{s}p"), format!("{s}p"))));

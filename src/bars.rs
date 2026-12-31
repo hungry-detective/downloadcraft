@@ -74,6 +74,26 @@ pub fn set(style: &str) {
     SEEN.with(|s| *s.borrow_mut() = Some((std::time::Instant::now(), style.to_string())));
 }
 
+/// The progress windows have square corners (Settings, Progress bar; asked
+/// for in issue #77). Rounded unless chosen. Read at most once a second.
+pub fn square_corners() -> bool {
+    if let Some(v) = SQUARE.with(|s| s.get().filter(|(t, _)| t.elapsed().as_millis() < 700).map(|x| x.1)) {
+        return v;
+    }
+    let v = crate::model::ui_pref_bool("progress_square", false);
+    SQUARE.with(|s| s.set(Some((std::time::Instant::now(), v))));
+    v
+}
+
+pub fn set_square_corners(on: bool) {
+    crate::model::ui_pref_set_bool("progress_square", on);
+    SQUARE.with(|s| s.set(Some((std::time::Instant::now(), on))));
+}
+
+thread_local! {
+    static SQUARE: std::cell::Cell<Option<(std::time::Instant, bool)>> = const { std::cell::Cell::new(None) };
+}
+
 /// What a style may use besides the progress.
 pub struct Ctx<'a> {
     /// Seconds, for the motion.

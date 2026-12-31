@@ -21,6 +21,9 @@ const DOUBLE_DIST: f32 = 24.0;
 
 #[derive(Default)]
 pub struct ManState {
+    /// Where the finger came down, and in the frame it lifts: where from, where to.
+    finger: Option<Pos2>,
+    lifted: Option<(Pos2, Pos2)>,
     pos: Option<Pos2>,
     /// Belongs to the main window (see `still`).
     main: bool,
@@ -61,7 +64,18 @@ impl ManState {
         self.rose_l = false;
         self.rose_r = false;
         self.double_pending = false;
+        self.lifted = None;
         ctx.input(|i| {
+            // A very quick swipe has no movement in between, and its release
+            // is told at the place of the press: only the touch knows better.
+            for e in &i.events {
+                match e {
+                    egui::Event::Touch { phase: egui::TouchPhase::Start, pos, .. } => self.finger = Some(*pos),
+                    egui::Event::Touch { phase: egui::TouchPhase::End, pos, .. } => self.lifted = self.finger.take().map(|from| (from, *pos)),
+                    egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => self.finger = None,
+                    _ => {}
+                }
+            }
             self.pos = i.pointer.hover_pos();
             // Presses and releases come from the input events, in order, with
             // their own positions: a click whose press and release land
@@ -216,6 +230,17 @@ impl ManState {
         let d = self.double_pending;
         self.double_pending = false;
         d
+    }
+
+    /// Let go in this frame, away from where it was pressed: a quick swipe.
+    /// All of one can come between two frames, and egui calls that a click.
+    pub fn slid(&self) -> bool {
+        self.lifted.or(self.rel_org_l.zip(self.rel_l)).is_some_and(|(a, b)| a.distance(b) > 12.0)
+    }
+
+    /// Where the finger that lifted in this frame came down, and where it left.
+    pub fn lifted(&self) -> Option<(Pos2, Pos2)> {
+        self.lifted
     }
 
     /// Right-click.

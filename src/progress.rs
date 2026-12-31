@@ -1036,6 +1036,7 @@ impl eframe::App for Host {
             ctx.show_viewport_immediate(vid, vb, |wctx, _| {
                 crate::platform::fill_corners(wctx);
                 crate::platform::see_through();
+                crate::platform::square_windows(crate::bars::square_corners());
                 // The interface size changed while it is open: the window
                 // is made for the size of that moment.
                 let zoom = wctx.zoom_factor();
@@ -1219,7 +1220,7 @@ impl ProgressApp {
         let p = ui.painter().clone();
         p.rect(
             ui.max_rect(),
-            8.0,
+            if crate::bars::square_corners() { 0.0 } else { 8.0 },
             pl().dm_card,
             egui::Stroke::new(1.0_f32, pl().dm_line),
             egui::StrokeKind::Inside,

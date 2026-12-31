@@ -56,6 +56,44 @@ pub struct Found {
     pub cookie: String,
     /// The post's picture (its og:image), for the list; may be empty.
     pub thumb: String,
+    /// A post without a video: its pictures' addresses (`video` is empty).
+    pub photos: Vec<String>,
+    /// The song that plays with those pictures.
+    pub song: Option<String>,
+}
+
+/// The photo posts read so far, and whether a song plays with each: the
+/// quality lists offer a picture there, not 1080p.
+static PHOTO_POSTS: std::sync::Mutex<Vec<(String, bool, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn note_photo_post(url: &str, song: bool, thumb: &str) {
+    let mut l = PHOTO_POSTS.lock().unwrap_or_else(|e| e.into_inner());
+    l.retain(|p| p.0 != url.trim());
+    if l.len() >= 200 {
+        l.remove(0);
+    }
+    l.push((url.trim().to_string(), song, thumb.to_string()));
+}
+
+/// Some for a post known to be pictures: whether a song plays with them, and
+/// the picture to show.
+pub fn known_photo_post(url: &str) -> Option<(bool, String)> {
+    let l = PHOTO_POSTS.lock().unwrap_or_else(|e| e.into_inner());
+    l.iter().find(|p| p.0 == url.trim()).map(|p| (p.1, p.2.clone()))
+}
+
+/// A Facebook post that may be pictures with a song: its share link
+/// (/share/p/<code>) or its own page (/<name>/posts/<id>).
+pub fn is_facebook_post(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url.trim()) else { return false };
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    if !matches!(u.scheme(), "http" | "https") || !matches!(host.as_str(), "facebook.com" | "www.facebook.com" | "m.facebook.com" | "web.facebook.com") {
+        return false;
+    }
+    let parts: Vec<&str> = u.path().split('/').filter(|p| !p.is_empty()).collect();
+    (parts.len() >= 3 && parts[0] == "share" && parts[1] == "p")
+        || (parts.len() >= 3 && parts[1..].windows(2).any(|w| w[0] == "posts"))
+        || (matches!(parts.first(), Some(&"permalink.php" | &"story.php")) && u.query_pairs().any(|(k, _)| k == "story_fbid"))
 }
 
 /// The site whose post `url` is, when the app reads that site itself.
@@ -79,7 +117,8 @@ pub fn site_of(url: &str) -> Option<Site> {
                 || (parts.first() == Some(&"video.php") && u.query_pairs().any(|(k, v)| k == "v" && digits(&v)))
                 // Share links (the app's Share / Copy link): /share/r/<code>
                 // for a reel, /share/v/<code> for a video; they redirect.
-                || (parts.len() >= 3 && parts[0] == "share" && matches!(parts[1], "r" | "v"));
+                || (parts.len() >= 3 && parts[0] == "share" && matches!(parts[1], "r" | "v"))
+                || is_facebook_post(url);
             one.then_some(Site::Facebook)
         }
         "fb.watch" => (!parts.is_empty()).then_some(Site::Facebook),
@@ -135,7 +174,13 @@ pub async fn read(url: &str, quality_pref: &str, cookie: &str) -> Result<Found> 
     match site {
         Site::X => read_x(url, want).await,
         Site::TikTok => read_tiktok(url, want).await,
-        Site::Facebook => read_facebook(url, want, cookie).await,
+        Site::Facebook => {
+            let f = read_facebook(url, want, cookie).await?;
+            if !f.photos.is_empty() {
+                note_photo_post(url, f.song.is_some(), &f.thumb);
+            }
+            Ok(f)
+        }
     }
 }
 
@@ -217,6 +262,8 @@ async fn read_x(url: &str, want: u32) -> Result<Found> {
         cookie: String::new(),
         // The video's poster.
         thumb: video.get("media_url_https").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+        photos: Vec::new(),
+        song: None,
     })
 }
 
@@ -405,7 +452,7 @@ async fn read_tiktok(url: &str, want: u32) -> Result<Found> {
     } else {
         jar.iter().filter(|(k, _)| !k.starts_with("_waf")).map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
     };
-    Ok(Found { title: post_title(desc, user, "TikTok video"), video: link, audio: None, height, heights: all, size: (size > 0).then_some(size), referer: "https://www.tiktok.com/".into(), cookie, thumb })
+    Ok(Found { title: post_title(desc, user, "TikTok video"), video: link, audio: None, height, heights: all, size: (size > 0).then_some(size), referer: "https://www.tiktok.com/".into(), cookie, thumb, photos: Vec::new(), song: None })
 }
 
 // --------------------------------------------------------- Facebook ----
@@ -518,7 +565,100 @@ fn meta_content(html: &str, name: &str) -> String {
     v.replace("&amp;", "&")
 }
 
+/// The post's own page, from the sign-in page a share link was sent to: that
+/// one names the post, and a public post's own page opens for everybody.
+fn post_behind_login(landed: &str) -> Option<String> {
+    let u = url::Url::parse(landed).ok()?;
+    let next = u.query_pairs().find(|(k, _)| k == "next")?.1.into_owned();
+    let next = url::Url::parse(&next).ok()?;
+    let get = |key: &str| next.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned()).filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric()));
+    Some(format!("https://www.facebook.com/{}/posts/{}", get("id")?, get("story_fbid")?))
+}
+
+/// The post a Facebook page is about (never one of the others it lists).
+fn facebook_story(html: &str) -> Option<Value> {
+    fn find(v: &mut Value) -> Option<Value> {
+        match v {
+            Value::Object(o) => {
+                if let Some(n) = o.get_mut("node_v2").filter(|n| n.get("post_id").is_some()) {
+                    return Some(n.take());
+                }
+                o.values_mut().find_map(find)
+            }
+            Value::Array(a) => a.iter_mut().find_map(find),
+            _ => None,
+        }
+    }
+    html.split("<script type=\"application/json\"").skip(1).find_map(|s| {
+        let s = &s[s.find('>')? + 1..];
+        let s = &s[..s.find("</script>")?];
+        if !s.contains("\"node_v2\"") {
+            return None;
+        }
+        find(&mut serde_json::from_str(s).ok()?)
+    })
+}
+
+/// A post's pictures (each once, in order), and the song played with them.
+fn photos_and_song(story: &Value) -> (Vec<String>, Option<String>) {
+    fn song(v: &Value) -> Option<String> {
+        match v {
+            Value::Object(o) => o
+                .get("story_media_metadata")
+                .and_then(|m| m.get("audio_url")?.as_str())
+                .filter(|u| u.starts_with("https://"))
+                .map(str::to_string)
+                .or_else(|| o.values().find_map(song)),
+            Value::Array(a) => a.iter().find_map(song),
+            _ => None,
+        }
+    }
+    let mut photos: Vec<String> = Vec::new();
+    for a in story.get("attachments").and_then(Value::as_array).into_iter().flatten() {
+        let Some(a) = a.pointer("/styles/attachment") else { continue };
+        let more = a.pointer("/all_subattachments/nodes").and_then(Value::as_array).into_iter().flatten().filter_map(|n| n.get("media"));
+        for m in a.get("media").into_iter().chain(more) {
+            if m.get("__typename").and_then(Value::as_str).is_some_and(|t| t != "Photo") {
+                continue;
+            }
+            let link = ["viewer_image", "photo_image", "image"].iter().find_map(|k| m.get(*k)?.get("uri")?.as_str()).filter(|u| u.starts_with("https://"));
+            if let Some(l) = link.filter(|l| !photos.iter().any(|p| p == l)) {
+                photos.push(l.to_string());
+            }
+        }
+    }
+    (photos, song(story))
+}
+
+/// "984500808_122123848161543301_139515232897353291_n.jpg": one picture has
+/// this name at every size.
+fn picture_name(link: &str) -> &str {
+    link.split('?').next().unwrap_or("").rsplit('/').next().unwrap_or("")
+}
+
 async fn read_facebook(url: &str, want: u32, cookie: &str) -> Result<Found> {
+    match read_facebook_page(url, want, cookie).await {
+        Err(e) => match e.downcast_ref::<SignIn>().and_then(|s| post_behind_login(&s.0)).filter(|p| p != url && is_facebook_post(url)) {
+            Some(page) => read_facebook_page(&page, want, cookie).await,
+            None => Err(e),
+        },
+        ok => ok,
+    }
+}
+
+/// Facebook sent us to its sign-in page (its address).
+#[derive(Debug)]
+struct SignIn(String);
+
+impl std::fmt::Display for SignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Facebook wants a sign-in for this post")
+    }
+}
+
+impl std::error::Error for SignIn {}
+
+async fn read_facebook_page(url: &str, want: u32, cookie: &str) -> Result<Found> {
     let c = client()?;
     let mut req = c
         .get(url)
@@ -532,7 +672,7 @@ async fn read_facebook(url: &str, want: u32, cookie: &str) -> Result<Found> {
     let r = req.send().await?;
     let landed = r.url().to_string();
     if landed.contains("/login") || landed.contains("checkpoint") {
-        return Err(anyhow!("Facebook wants a sign-in for this video"));
+        return Err(SignIn(landed).into());
     }
     let html = r.text().await?;
     let thumb = meta_content(&html, "og:image");
@@ -578,6 +718,26 @@ async fn read_facebook(url: &str, want: u32, cookie: &str) -> Result<Found> {
         })
         .unwrap_or_else(|| "Facebook video".to_string());
     let title: String = title.chars().take(120).collect();
+    // A post: only what is its own counts, the page lists others under it.
+    if is_facebook_post(&landed) || is_facebook_post(url) {
+        let story = facebook_story(&html).ok_or_else(|| anyhow!("this Facebook post does not show what is in it"))?;
+        let (mut photos, song) = photos_and_song(&story);
+        if !photos.is_empty() {
+            // The picture named for link previews is often the bigger one.
+            let shown = html_unescape(&thumb);
+            if photos.len() == 1 && picture_name(&photos[0]) == picture_name(&shown) && story.pointer("/attachments/0/styles/attachment/media/viewer_image/uri").is_none() {
+                photos[0] = shown;
+            }
+            let title = if title == "Facebook video" { "Facebook photo".to_string() } else { title };
+            let thumb = photos[0].clone();
+            return Ok(Found { title, video: String::new(), audio: None, height: 0, heights: Vec::new(), size: None, referer: "https://www.facebook.com/".into(), cookie: String::new(), thumb, photos, song });
+        }
+        let video = story.pointer("/attachments/0/styles/attachment/media").filter(|m| m.get("__typename").and_then(Value::as_str) == Some("Video"));
+        let id = video.and_then(|m| m.get("id")?.as_str()).ok_or_else(|| anyhow!("this Facebook post has no picture or video of its own"))?;
+        // Its video has a page of its own, read as any other.
+        let page = format!("https://www.facebook.com/watch/?v={id}");
+        return Box::pin(read_facebook_page(&page, want, cookie)).await;
+    }
     // The DASH list: the picture at the wanted height and the best sound.
     if let Some(xml) = json_str(scope, "dash_manifest_xml_string").or_else(|| json_str(&html, "dash_manifest_xml_string")) {
         let reps = dash_reps(&xml);
@@ -595,7 +755,7 @@ async fn read_facebook(url: &str, want: u32, cookie: &str) -> Result<Found> {
             // H.264 plays everywhere (Windows' own player needs an add-on
             // for VP9): it wins at the same height.
             let v = videos.iter().filter(|r| r.1 == h).max_by_key(|r| (r.4, r.2)).unwrap_or(&videos[i]);
-            return Ok(Found { title, video: v.0.clone(), audio: Some(a.0.clone()), height: h, heights: ladder(&heights), size: None, referer: "https://www.facebook.com/".into(), cookie: String::new(), thumb: thumb.clone() });
+            return Ok(Found { title, video: v.0.clone(), audio: Some(a.0.clone()), height: h, heights: ladder(&heights), size: None, referer: "https://www.facebook.com/".into(), cookie: String::new(), thumb: thumb.clone(), photos: Vec::new(), song: None });
         }
     }
     // The file with sound: HD, else SD.
@@ -611,12 +771,29 @@ async fn read_facebook(url: &str, want: u32, cookie: &str) -> Result<Found> {
         (None, Some(s)) => (s, 360),
         (None, None) => return Err(anyhow!("Facebook did not show this video (private, or for signed-in viewers)")),
     };
-    Ok(Found { title, video: link, audio: None, height, heights: all, size: None, referer: "https://www.facebook.com/".into(), cookie: String::new(), thumb: thumb.clone() })
+    Ok(Found { title, video: link, audio: None, height, heights: all, size: None, referer: "https://www.facebook.com/".into(), cookie: String::new(), thumb: thumb.clone(), photos: Vec::new(), song: None })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_photo_posts_pictures_and_song_are_its_own() {
+        let html = r#"<script type="application/json" data-x>{"a":[{"recent":{"post_id":"9","attachments":[]}},{"node_v2":{"post_id":"1",
+            "attachments":[{"styles":{"attachment":{"media":{"__typename":"Photo","viewer_image":{"height":9},"photo_image":{"uri":"https://a/1_n.jpg?s=5"}},
+            "all_subattachments":{"nodes":[{"media":{"__typename":"Photo","viewer_image":{"uri":"https://a/2_n.jpg"}}},{"media":{"__typename":"Video","image":{"uri":"https://a/v.jpg"}}}]}}}}],
+            "deep":[{"story":{"story_media_metadata":{"song_title":"x"}}},{"story":{"story_media_metadata":{"audio_url":"https://a/song"}}}]}}]}</script>"#;
+        let s = facebook_story(html).unwrap();
+        assert_eq!(photos_and_song(&s), (vec!["https://a/1_n.jpg?s=5".to_string(), "https://a/2_n.jpg".to_string()], Some("https://a/song".to_string())));
+        assert_eq!(picture_name("https://a/b/1_n.jpg?s=5"), "1_n.jpg");
+        assert!(facebook_story("<script type=\"application/json\">{\"a\":1}</script>").is_none());
+        let login = "https://www.facebook.com/login/?next=https%3A%2F%2Fwww.facebook.com%2Fstory.php%3Fstory_fbid%3D12%26id%3D34%26rdid%3Dx";
+        assert_eq!(post_behind_login(login).as_deref(), Some("https://www.facebook.com/34/posts/12"));
+        assert_eq!(post_behind_login("https://www.facebook.com/login/"), None);
+        note_photo_post("https://f/p", true, "t");
+        assert_eq!((known_photo_post("https://f/p"), known_photo_post("https://f/q")), (Some((true, "t".to_string())), None));
+    }
 
     #[test]
     fn posts_of_the_sites_read_here() {
@@ -633,7 +810,10 @@ mod tests {
         assert_eq!(site_of("https://www.facebook.com/reel/123456"), Some(Site::Facebook));
         assert_eq!(site_of("https://www.facebook.com/share/r/1AHjURHKNH/"), Some(Site::Facebook));
         assert_eq!(site_of("https://www.facebook.com/share/v/1AbCdEf/"), Some(Site::Facebook));
-        assert_eq!(site_of("https://www.facebook.com/share/p/1AbCdEf/"), None);
+        assert_eq!(site_of("https://www.facebook.com/share/p/1AbCdEf/"), Some(Site::Facebook));
+        assert_eq!(site_of("https://www.facebook.com/61557569443676/posts/122293731818252314"), Some(Site::Facebook));
+        assert_eq!(site_of("https://www.facebook.com/cnn/posts/"), None);
+        assert_eq!(site_of("https://www.facebook.com/posts/"), None);
         assert_eq!(site_of("https://www.instagram.com/reel/CDUMkliABpa/"), None);
         assert_eq!(site_of("https://x.com/home"), None);
         assert_eq!(site_of("https://www.facebook.com/cnn"), None);

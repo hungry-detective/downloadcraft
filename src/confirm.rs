@@ -1026,7 +1026,7 @@ impl ConfirmApp {
         let shown = crate::dm::Chip { icon, text: &text, many: rows.len() > 1, busy: self.probing, known };
         let open = &mut self.sound_open[0];
         let chip = crate::dm::choice_chip(ui, "popup_quality", corner, h, DM_SIZE_W, &shown, open);
-        let (pick, _) = crate::dm::choice_list(ui, "popup_quality", chip, &rows, ["Video", "Sound only"], now, open, bounds);
+        let (pick, _) = crate::dm::choice_list(ui, "popup_quality", chip, &rows, [crate::app::quality_head(&url), "Sound only"], now, open, bounds);
         if let Some(i) = pick.filter(|i| *i != now) {
             let key = &offered[i].0;
             self.filename = name_for_quality(&self.filename, key);
@@ -1039,8 +1039,13 @@ impl ConfirmApp {
     /// here (it is fetched once).
     fn paint_picture(&mut self, ctx: &egui::Context, p: &egui::Painter, tile: egui::Rect) -> bool {
         let page = if engine::youtube_id(&self.url).is_some() { &self.url } else { &self.page_url };
-        let Some(id) = engine::youtube_id(page) else { return false };
-        let url = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
+        let url = match engine::youtube_id(page) {
+            Some(id) => format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"),
+            None => match crate::social::known_photo_post(&self.url) {
+                Some((_, thumb)) if thumb.starts_with("http") => thumb,
+                _ => return false,
+            },
+        };
         if self.picture.as_ref().is_none_or(|x| x.0 != url) {
             let Some(rt) = self.rt.clone() else { return false };
             let (tx, rx) = std::sync::mpsc::channel();
@@ -2304,7 +2309,7 @@ impl eframe::App for ConfirmApp {
             let taken = self.name_taken_as();
             let name_r = file_box.max.x - if taken.is_some() { 41.0 } else { 13.0 };
             crate::dm::dm_field_after(ui, "popup_file", file_box, tile.max.x - file_box.min.x + 9.0, name_r, &mut self.filename, "Filename", false);
-            if !(video && self.paint_picture(&ctx, &p, tile)) {
+            if !((video || crate::social::known_photo_post(&self.url).is_some()) && self.paint_picture(&ctx, &p, tile)) {
                 crate::app::name_icon(&p, tile, crate::model::category_of(self.filename.trim()));
             }
             // A file of this name is already in the folder: say so (it is

@@ -496,6 +496,65 @@ fn round_windows() {
     *done = now;
 }
 
+/// Tells Windows 11 not to round this thread's windows, or to round them as
+/// usual again (the progress windows: Settings, Progress bar). Told once per
+/// window and change; Windows 10 rounds nothing by itself.
+pub fn square_windows(square: bool) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{HWND, LPARAM};
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW, GWL_STYLE, WS_SYSMENU};
+        #[link(name = "dwmapi")]
+        extern "system" {
+            fn DwmSetWindowAttribute(hwnd: HWND, attr: u32, value: *const core::ffi::c_void, size: u32) -> i32;
+            fn DwmGetWindowAttribute(hwnd: HWND, attr: u32, value: *mut core::ffi::c_void, size: u32) -> i32;
+        }
+        unsafe extern "system" fn each(hwnd: HWND, list: LPARAM) -> i32 {
+            // SAFETY: `list` is the Vec below, alive for the whole call.
+            if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_SYSMENU != 0 {
+                (*(list as *mut Vec<usize>)).push(hwnd as usize);
+            }
+            1
+        }
+        // The windows that are square now, and how each was before.
+        static SQUARE: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
+        let Ok(mut done) = SQUARE.lock() else { return };
+        if (!square && done.is_empty()) || windows_build() < 22000 || system_title_bar() {
+            return;
+        }
+        let mut now: Vec<usize> = Vec::new();
+        // SAFETY: plain calls on this thread's own windows.
+        unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), &mut now as *mut Vec<usize> as LPARAM) };
+        // DWMWA_WINDOW_CORNER_PREFERENCE (33): DWMWCP_DONOTROUND is 1.
+        let tell = |w: usize, corner: u32| {
+            // SAFETY: a value of the size told.
+            unsafe { DwmSetWindowAttribute(w as HWND, 33, &corner as *const u32 as *const _, 4) };
+        };
+        // Closed windows are forgotten: Windows gives their number out again.
+        done.retain(|d| now.contains(&d.0));
+        if square {
+            for w in now {
+                if !done.iter().any(|d| d.0 == w) {
+                    let mut was = 0u32;
+                    // SAFETY: room of the size told.
+                    if unsafe { DwmGetWindowAttribute(w as HWND, 33, &mut was as *mut u32 as *mut _, 4) } != 0 {
+                        was = 0;
+                    }
+                    tell(w, 1);
+                    done.push((w, was));
+                }
+            }
+        } else {
+            for (w, was) in done.drain(..) {
+                tell(w, was);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = square;
+}
+
 /// The processes whose window keeps Windows' own title bar and frame.
 #[cfg(windows)]
 pub const FRAMED_ARGS: [&str; 1] = ["--links"];

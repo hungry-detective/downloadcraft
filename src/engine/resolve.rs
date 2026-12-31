@@ -32,15 +32,28 @@ pub(crate) async fn own_social(
     shared: &Arc<SharedState>,
 ) -> Result<bool> {
     shared.set_phase("Reading the post");
+    let sound = wants_audio_only(&opts.quality_pref);
     let found = match crate::social::read(url, &opts.quality_pref, &opts.cookie).await {
         Ok(f) => f,
         Err(e) => {
             shared.set_phase("");
             job_log(&opts.log_key, format!("the app's {} reader could not read the post ({e:#}): yt-dlp takes over", site.name()));
-            crate::crash::reader_failed(site.name(), &format!("{e:#}"));
+            // A post may as well be text alone: no news about the reader.
+            if !crate::social::is_facebook_post(url) {
+                crate::crash::reader_failed(site.name(), &format!("{e:#}"));
+            }
             return Ok(false);
         }
     };
+    if !found.photos.is_empty() {
+        own_photos(found, dest, opts, shared).await?;
+        return Ok(true);
+    }
+    // A video's sound alone is yt-dlp's work.
+    if sound {
+        shared.set_phase("");
+        return Ok(false);
+    }
     job_log(
         &opts.log_key,
         format!(
@@ -87,6 +100,138 @@ pub(crate) async fn own_social(
             Ok(false)
         }
     }
+}
+
+/// "Holiday" of "Holiday.mp4"; "Version 1.2" stays whole.
+fn without_media_ext(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && ["mp4", "mkv", "webm", "jpg", "jpeg", "png", "webp", "mp3", "m4a", "aac", "bin", "html", "htm"].contains(&e.to_ascii_lowercase().as_str()) => s,
+        _ => name,
+    }
+}
+
+/// Save a post of pictures: each picture, and its song beside them as an
+/// M4A. With a sound quality chosen: the song alone.
+async fn own_photos(found: crate::social::Found, dest: &mut PathBuf, opts: &EngineOpts, shared: &Arc<SharedState>) -> Result<()> {
+    let sound = wants_audio_only(&opts.quality_pref);
+    if sound && found.song.is_none() {
+        return Err(anyhow!("no song plays with this post: choose its picture"));
+    }
+    job_log(&opts.log_key, format!("a post of {} picture(s){}", found.photos.len(), if found.song.is_some() { " with a song" } else { "" }));
+    mutex_guard(&shared.thumb).replace(found.thumb.clone());
+    let client = opts.build_client()?;
+    let get = async |link: &str, kind: &str| -> Result<(Vec<u8>, String)> {
+        if shared.cancelled.load(Ordering::SeqCst) {
+            return Err(anyhow!("cancelled"));
+        }
+        let mut o = opts.clone();
+        o.referer = found.referer.clone();
+        o.cookie = String::new();
+        let r = o.get(&client, link).timeout(std::time::Duration::from_secs(120)).send().await?.error_for_status()?;
+        let mime = r.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+        if mime.starts_with("text/") {
+            return Err(anyhow!("the site sent a page in place of the {kind}"));
+        }
+        let b = r.bytes().await?.to_vec();
+        if b.is_empty() {
+            return Err(anyhow!("the site sent an empty {kind}"));
+        }
+        if shared.cancelled.load(Ordering::SeqCst) {
+            return Err(anyhow!("cancelled"));
+        }
+        shared.downloaded.fetch_add(b.len() as u64, Ordering::SeqCst);
+        Ok((b, mime))
+    };
+    if let Some(dir) = dest.parent() {
+        tokio::fs::create_dir_all(dir).await?;
+    }
+    let now = dest.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+    let stem = if opts.allow_rename || weak_capture_name(&now) { sanitize_filename(&found.title) } else { now };
+    let stem = without_media_ext(&stem).to_string();
+    let folder = dest.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let place = |ext: &str, overwrite: bool| {
+        let p = folder.join(format!("{stem}.{ext}"));
+        if p.exists() && !overwrite { crate::model::conflict_free_dest(&p) } else { p }
+    };
+    // Written under a working name first: a stop leaves no half file.
+    let save = async |to: &std::path::Path, bytes: &[u8]| -> Result<()> {
+        let work = to.with_file_name(format!("{}.dcpart", to.file_name().unwrap_or_default().to_string_lossy()));
+        tokio::fs::write(&work, bytes).await?;
+        if let Err(e) = tokio::fs::rename(&work, to).await {
+            let _ = tokio::fs::remove_file(&work).await;
+            return Err(anyhow!("could not name the file: {e}"));
+        }
+        #[cfg(target_os = "android")]
+        let _ = crate::android::call("scan", &[&to.to_string_lossy()]);
+        Ok(())
+    };
+    shared.downloaded.store(0, Ordering::SeqCst);
+    let done = if sound {
+        shared.set_phase("Getting the song");
+        let (bytes, _) = get(found.song.as_deref().unwrap_or(""), "song").await?;
+        let (ext, label) = if wants_m4a(&opts.quality_pref) { ("m4a", "") } else if wants_aac(&opts.quality_pref) { ("aac", "AAC") } else { ("mp3", "MP3") };
+        let to = place(ext, opts.overwrite_existing);
+        if label.is_empty() {
+            save(&to, &bytes).await?;
+        } else {
+            if ffmpeg_path().is_none() && !cfg!(target_os = "android") {
+                shared.set_phase("Fetching ffmpeg");
+                ensure_ffmpeg(&client).await.map_err(|e| anyhow!("{label} needs FFmpeg, and {e:#}; pick M4A to save the sound as it is"))?;
+            }
+            shared.set_phase(format!("Converting to {label}"));
+            let work = unique_work_dir(&to);
+            tokio::fs::create_dir_all(&work).await?;
+            hide_dir(&work);
+            let (from, made) = (work.join("sound.m4a"), work.join(format!("converting.{ext}")));
+            let made_it = async {
+                tokio::fs::write(&from, &bytes).await?;
+                if ext == "aac" { ffmpeg_to_aac(&from, &made, Some(shared)).await? } else { ffmpeg_to_mp3(&from, &made, Some(shared)).await? }
+                tokio::fs::rename(&made, &to).await?;
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            let _ = tokio::fs::remove_dir_all(&work).await;
+            made_it?;
+        }
+        to
+    } else {
+        shared.set_phase("Getting the picture");
+        let mut first = None;
+        for link in &found.photos {
+            let (bytes, mime) = get(link, "picture").await?;
+            let ext = if mime.contains("png") { "png" } else if mime.contains("webp") { "webp" } else { "jpg" };
+            // Only the first may take an old file's place: the others are
+            // numbered after it.
+            let to = place(ext, opts.overwrite_existing && first.is_none());
+            save(&to, &bytes).await?;
+            first.get_or_insert(to);
+        }
+        if let Some(link) = &found.song {
+            shared.set_phase("Getting the song");
+            let song = async { save(&place("m4a", false), &get(link, "song").await?.0).await };
+            // The pictures are here: a song that fails does not undo them.
+            if let Err(e) = song.await {
+                if shared.cancelled.load(Ordering::SeqCst) {
+                    return Err(e);
+                }
+                job_log(&opts.log_key, format!("the song could not be saved: {e:#}"));
+                shared.set_note("the post's song could not be saved".to_string());
+            }
+        }
+        first.ok_or_else(|| anyhow!("this post has no picture"))?
+    };
+    if let Some(n) = done.file_name() {
+        mutex_guard(&shared.resolved_name).replace(n.to_string_lossy().into_owned());
+    }
+    // The row is about this file; what came in may be several.
+    let len = tokio::fs::metadata(&done).await.map(|m| m.len()).unwrap_or(0);
+    shared.merged.store(true, Ordering::SeqCst);
+    shared.total.store(len, Ordering::SeqCst);
+    shared.has_total.store(true, Ordering::SeqCst);
+    shared.downloaded.store(len, Ordering::SeqCst);
+    shared.set_phase("");
+    *dest = done;
+    Ok(())
 }
 
 /// Try to extract a direct media URL + title from an HTML video page.

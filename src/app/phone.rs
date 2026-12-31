@@ -2054,6 +2054,9 @@ impl CraftApp {
             });
         if filter == self.phone.filter {
             self.pull_to_retry(ui, list.inner_rect, list.state.offset.y);
+            if self.man.slid() {
+                (tapped, act) = (None, None);
+            }
             // Going down the list the Add button is out of the way; going up,
             // or at either end, it is back.
             let (at, end) = (list.state.offset.y, list.content_size.y - list.inner_rect.height());
@@ -2109,13 +2112,20 @@ impl CraftApp {
     /// switch in Settings.
     fn pull_to_retry(&mut self, ui: &egui::Ui, list: Rect, offset: f32) {
         let (pressed, released, down, origin, now) = ui.input(|i| {
-            (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.latest_pos())
+            // Touched and let go within one frame: egui has forgotten where.
+            let touched = i.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton { pos, pressed: true, .. } => Some(*pos),
+                _ => None,
+            });
+            let origin = i.pointer.press_origin().or(touched);
+            (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.primary_down(), origin, i.pointer.interact_pos())
         });
         if pressed {
             let free = origin.is_some_and(|o| list.contains(o) && ui.ctx().layer_id_at(o) == Some(ui.layer_id()));
             let can = free && !self.phone.selecting && crate::model::ui_pref_bool("pull_to_retry", true);
             self.phone.pull = can.then_some(0.0);
-            self.phone.pull_from = None;
+            // From the touch itself: a quick pull is over in a few frames.
+            self.phone.pull_from = origin.filter(|_| offset <= 1.0);
         }
         let Some(was) = self.phone.pull else {
             // Let go: the list goes back up.
@@ -2137,6 +2147,12 @@ impl CraftApp {
             return;
         }
         if released || !down {
+            // The finger's last way came with its lifting, after the last
+            // frame: a quick pull did nothing without it.
+            let was = match (self.phone.pull_from, now) {
+                (Some(from), Some(n)) if released => pull_of(self.man.lifted().map_or(n, |l| l.1) - from),
+                _ => was,
+            };
             self.phone.pull = None;
             ui.ctx().request_repaint();
             if was >= PULL_ENOUGH && failed == 0 {
@@ -4356,6 +4372,25 @@ async fn page_video_facts(opts: crate::engine::EngineOpts, url: &str, page: &str
         tokio::time::timeout(wait, crate::social::read(url, "480p", &opts.cookie)),
     );
     let Ok(Ok(best)) = best else { return none };
+    if !best.photos.is_empty() {
+        let mut o = opts.clone();
+        o.referer = best.referer.clone();
+        o.cookie = String::new();
+        let weigh = async |links: Vec<&String>| {
+            let mut sum = 0;
+            for l in links {
+                sum += tokio::time::timeout(wait, crate::engine::probe(&client, &o, l)).await.ok()?.0?;
+            }
+            Some(crate::model::format_bytes(sum))
+        };
+        let all = weigh(best.photos.iter().chain(&best.song).collect()).await.unwrap_or_default();
+        let mut q = vec![serde_json::json!({ "key": "", "label": if best.song.is_some() { "Photo + song" } else { "Photo" }, "size": all })];
+        if let Some(song) = &best.song {
+            q.push(serde_json::json!({ "key": "m4a", "label": "Song (M4A)", "size": weigh(vec![song]).await.unwrap_or_default() }));
+            q.push(serde_json::json!({ "key": "mp3", "label": "Song (MP3)", "size": "" }));
+        }
+        return serde_json::json!({ "title": best.title, "thumb": best.thumb, "about": if best.song.is_some() { "A photo with a song" } else { "A photo" }, "photo": true, "q": q });
+    }
     let mut q = Vec::new();
     let small = small.ok().and_then(|r| r.ok()).filter(|s| s.height > 0 && s.height < best.height);
     for (key, found) in [("", Some(&best)), ("480p", small.as_ref())] {
@@ -4461,6 +4496,27 @@ mod tests {
         assert!(!same_thing("Show - Ep 1.mp4", "https://player/", "Show - Ep 2.mp4", "https://player/"));
         assert!(same_thing("Film.mp4", "https://a/1", "", "https://a/1"));
         assert!(!same_thing("Film.mp4", "", "", ""));
+    }
+
+    /// A quick swipe comes whole between two frames: no tap on the card.
+    #[test]
+    fn a_swipe_within_one_frame_is_no_tap() {
+        let go = |to: egui::Pos2| {
+            let ctx = egui::Context::default();
+            let mut man = ManState::default();
+            let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            let raw = egui::RawInput { events: vec![button(pos2(50.0, 50.0), true), button(to, false)], ..Default::default() };
+            let _ = ctx.run(raw, |c| man.begin(c));
+            man.slid()
+        };
+        assert!(go(pos2(50.0, 200.0)) && !go(pos2(53.0, 52.0)));
+        // As Android tells the quickest one: let go "where it was pressed".
+        let touch = |phase, y| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos: pos2(50.0, y), force: None };
+        let ctx = egui::Context::default();
+        let mut man = ManState::default();
+        let raw = egui::RawInput { events: vec![touch(egui::TouchPhase::Start, 50.0), touch(egui::TouchPhase::End, 200.0)], ..Default::default() };
+        let _ = ctx.run(raw, |c| man.begin(c));
+        assert!(man.slid() && man.lifted() == Some((pos2(50.0, 50.0), pos2(50.0, 200.0))));
     }
 
     /// After a drag out of the window the lost release frees the pointer,

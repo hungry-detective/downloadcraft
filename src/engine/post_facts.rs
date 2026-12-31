@@ -17,6 +17,8 @@ pub struct PostFacts {
     pub size: Option<u64>,
     /// Its picture's address ("" when none is named).
     pub thumb: String,
+    /// Pictures (and maybe a song), no video.
+    pub photo: bool,
 }
 
 impl PostFacts {
@@ -29,6 +31,7 @@ impl PostFacts {
             "mp3" | "audio" => "mp3",
             "m4a" | "audio-m4a" => "m4a",
             "aac" | "audio-aac" => "aac",
+            _ if self.photo => "jpg",
             _ => "mp4",
         };
         let name = title_filename(&self.title, None);
@@ -45,14 +48,14 @@ pub async fn post_facts(client: &reqwest::Client, opts: &EngineOpts, url: &str, 
     if own {
         let pref = if sound { "" } else { &opts.quality_pref };
         if let Ok(Ok(found)) = tokio::time::timeout(wait, crate::social::read(url, pref, &opts.cookie)).await {
-            let mut f = PostFacts { title: found.title.clone(), sides: found.heights.iter().map(|h| *h as u64).collect(), size: found.size.filter(|_| !sound), thumb: found.thumb.clone() };
+            let mut f = PostFacts { title: found.title.clone(), sides: found.heights.iter().map(|h| *h as u64).collect(), size: found.size.filter(|_| !sound), thumb: found.thumb.clone(), photo: !found.photos.is_empty() };
             early(&f);
             // The sound alone is made from the video: no size to name yet.
             if !sound && f.size.is_none() {
                 let mut o = opts.clone();
                 o.referer = found.referer.clone();
                 o.cookie = found.cookie.clone();
-                let links: Vec<&str> = [Some(&found.video), found.audio.as_ref()].into_iter().flatten().map(String::as_str).collect();
+                let links: Vec<&str> = [Some(&found.video), found.audio.as_ref(), found.song.as_ref()].into_iter().flatten().chain(&found.photos).filter(|l| !l.is_empty()).map(String::as_str).collect();
                 f.size = whole_size(client, &o, &links).await;
             }
             return Some(f);
@@ -136,7 +139,7 @@ pub(crate) fn facts_of(info: &serde_json::Value) -> (PostFacts, Vec<String>) {
         .collect();
     let links = if links.len() == picked.len() { links } else { Vec::new() };
     let thumb = Some(word("thumbnail")).filter(|t| t.starts_with("http")).unwrap_or_default();
-    (PostFacts { title, sides, size, thumb }, links)
+    (PostFacts { title, sides, size, thumb, photo: false }, links)
 }
 
 #[cfg(test)]
@@ -159,10 +162,12 @@ mod tests {
             ]
         });
         let (f, links) = facts_of(&v);
-        assert_eq!(f, PostFacts { title: "A walk in the rain".into(), sides: vec![1080, 720], size: Some(1050), thumb: "https://a/p.jpg".into() });
+        assert_eq!(f, PostFacts { title: "A walk in the rain".into(), sides: vec![1080, 720], size: Some(1050), thumb: "https://a/p.jpg".into(), photo: false });
         assert_eq!(links.len(), 2);
         assert_eq!(f.file_name(""), "A walk in the rain.mp4");
         assert_eq!(f.file_name("mp3"), "A walk in the rain.mp3");
+        let photo = PostFacts { title: "A cat".into(), photo: true, ..Default::default() };
+        assert_eq!((photo.file_name("").as_str(), photo.file_name("m4a").as_str()), ("A cat.jpg", "A cat.m4a"));
         assert_eq!(PostFacts::default().file_name(""), "");
         let long = PostFacts { title: format!("{} games begin. Let the story commence and go on for long", "word ".repeat(16).trim()), ..Default::default() };
         assert!(long.file_name("").contains("games begin. Let the") && long.file_name("").ends_with(".mp4"), "{}", long.file_name(""));

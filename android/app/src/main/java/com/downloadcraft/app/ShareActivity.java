@@ -209,7 +209,7 @@ public class ShareActivity extends Activity {
                 row.addView(p.quality(one.optString("label"), one.optString("size"), i == 0, v -> {
                     String file = name;
                     if (video) {
-                        String ext = key.equals("mp3") || key.equals("m4a") || key.equals("aac") ? key : "mp4";
+                        String ext = key.equals("mp3") || key.equals("m4a") || key.equals("aac") ? key : o.optBoolean("photo") ? "jpg" : "mp4";
                         String base = !link.name.isEmpty() ? link.name.replaceAll("\\.[A-Za-z0-9]{2,4}$", "") : SharedLink.fileName(!said.isEmpty() ? said : link.title);
                         if (base.length() > 120) base = base.substring(0, 120).trim();
                         file = base.isEmpty() ? "" : base + "." + ext;
@@ -225,7 +225,7 @@ public class ShareActivity extends Activity {
                 half.setMargins(p.dp(4), 0, p.dp(4), 0);
                 row.addView(new View(this), half);
             }
-            under(o.optBoolean("subs"), video);
+            under(o.optBoolean("subs"), video && !o.optBoolean("photo"));
         } catch (Exception e) {
             state.setText("The link could not be read.");
         }

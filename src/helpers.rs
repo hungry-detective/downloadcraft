@@ -92,7 +92,7 @@ pub fn install_ffmpeg() -> Result<PathBuf> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    rt.block_on(async {
+    let fetch = async {
         let client = reqwest::Client::builder()
             .user_agent(format!("DownloadCraft/{}",crate::model::APP_VERSION))
             .timeout(std::time::Duration::from_secs(300))
@@ -122,7 +122,11 @@ pub fn install_ffmpeg() -> Result<PathBuf> {
             }
         }
         Ok::<(), anyhow::Error>(())
-    })?;
+    };
+    // On a thread of its own: a download asks for FFmpeg from inside the
+    // app's own runtime, where waiting like this is a panic.
+    std::thread::scope(|s| std::thread::Builder::new().spawn_scoped(s, || rt.block_on(fetch)).map(|t| t.join()))?
+        .map_err(|_| anyhow!("The FFmpeg install stopped unexpectedly"))??;
     // Replace the pair together. Restore the prior pair if the swap fails.
     let backup = dest.with_extension("previous");
     if backup.exists() {

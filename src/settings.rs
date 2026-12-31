@@ -6317,6 +6317,16 @@ impl SettingsApp {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
         });
         ui.add_space(10.0);
+        let mut open_corners = true;
+        card(ui, "Progress window corners", None, &mut open_corners, |ui| {
+            let mut pick = if crate::bars::square_corners() { "Square" } else { "Rounded" }.to_string();
+            if segmented(ui, "progress_corners", &["Rounded", "Square"], &mut pick) {
+                crate::bars::set_square_corners(pick == "Square");
+            }
+            ui.add_space(4.0);
+            hint(ui, "The shape of the window that shows a running download. It changes at once.");
+        });
+        ui.add_space(10.0);
 
     }
 

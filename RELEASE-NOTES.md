@@ -1,4 +1,66 @@
-# Download Craft 0.15.3
+# Download Craft 0.15.4
+
+Facebook posts of a picture with a song, a tray on Linux that works on every
+desktop, and a full Polish translation.
+
+## What's new
+
+- **Facebook: posts of a picture with a song.** A link such as
+  `facebook.com/share/p/...` was saved as a web page, or failed. Now you get the
+  picture and its whole song (M4A) beside it, or the song alone as M4A or MP3.
+  The post's picture, name and size show before you download, in Add download
+  and in the phone's share sheet. Facebook gives the largest picture only to
+  people who are signed in; without that it is 600 pixels wide.
+- **Square corners for the progress window (#77).** Settings → Progress bar →
+  Progress window corners. Rounded stays the default. It changes at once.
+- **Polish translation,** complete now. Thank you, @dawid9707 (#78, #79)!
+
+## Fixes
+
+- **Linux: closing the window did nothing with the tray icon on (#76).** On
+  Wayland, the way most new desktops draw windows, a program may not hide its
+  own window. With the tray on, Download Craft now runs in a way that can.
+  After you turn the tray on, restart Download Craft once.
+- **Linux: FFmpeg was not installed by itself** when it was missing.
+- **Android: pulling the list down (#76).** The list did not move unless a
+  download had failed, and a quick pull was missed or opened a download. It now
+  always follows your finger, quick pulls count, and it says so when there is
+  nothing to try again.
+
+## Install
+
+**Windows 10/11.** Run `DownloadCraft-0.15.4-windows-x64-setup.exe` (installs
+for your user, no administrator rights), or extract
+`DownloadCraft-0.15.4-windows-x64-portable.zip` and run `download_craft.exe`.
+Windows on ARM: `DownloadCraft-0.15.4-windows-arm64-setup.exe`; 32-bit
+Windows: `DownloadCraft-0.15.4-windows-x86-setup.exe`. Windows 7/8.1
+(64-bit): extract `DownloadCraft-0.15.4-windows-x64-win7.zip`. Already
+installed: About → Check again.
+
+**macOS 12+.** Unzip `DownloadCraft-0.15.4-macos-Universal.zip` and move
+`Download Craft.app` into Applications. This build is not notarized: right-click
+→ Open the first time.
+
+**Linux (glibc 2.28+).** x86-64: `downloadcraft_0.15.4_amd64.deb` (Ubuntu,
+Debian, Mint), `downloadcraft-0.15.4-1.x86_64.rpm` (Fedora, openSUSE),
+`downloadcraft-0.15.4-1-x86_64.pkg.tar.zst` (Arch) or
+`DownloadCraft-0.15.4-x86_64.AppImage`. ARM64:
+`downloadcraft_0.15.4_arm64.deb`, `downloadcraft-arm64-0.15.4-1.aarch64.rpm`
+or `DownloadCraft-arm64-0.15.4.AppImage`.
+
+**Android 8+ (preview).** Open `DownloadCraft-0.15.4-android.apk` on your
+phone and allow installing it.
+
+**Browser extensions.** Firefox: install
+[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
+or load `DownloadCraft-Firefox-0.11.59.xpi` from
+`about:debugging#/runtime/this-firefox`. Edge: install
+[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
+Chrome and Brave: extract `DownloadCraft-Chrome-0.11.59.zip` and load the
+extracted folder in `chrome://extensions`. With the app running, the
+extension updates itself.
+
+# Earlier: Download Craft 0.15.3
 
 A small release for Windows: less processor and graphics card use (#77).
 
@@ -18,39 +80,6 @@ A small release for Windows: less processor and graphics card use (#77).
   nothing, please tell us on GitHub. When its window keeps drawing by itself,
   the reason is now written to `%APPDATA%\download_craft\logs\idle.log`: attach
   that file if it is there.
-
-## Install
-
-**Windows 10/11.** Run `DownloadCraft-0.15.3-windows-x64-setup.exe` (installs
-for your user, no administrator rights), or extract
-`DownloadCraft-0.15.3-windows-x64-portable.zip` and run `download_craft.exe`.
-Windows on ARM: `DownloadCraft-0.15.3-windows-arm64-setup.exe`; 32-bit
-Windows: `DownloadCraft-0.15.3-windows-x86-setup.exe`. Windows 7/8.1
-(64-bit): extract `DownloadCraft-0.15.3-windows-x64-win7.zip`. Already
-installed: About → Check again.
-
-**macOS 12+.** Unzip `DownloadCraft-0.15.3-macos-Universal.zip` and move
-`Download Craft.app` into Applications. This build is not notarized: right-click
-→ Open the first time.
-
-**Linux (glibc 2.28+).** x86-64: `downloadcraft_0.15.3_amd64.deb` (Ubuntu,
-Debian, Mint), `downloadcraft-0.15.3-1.x86_64.rpm` (Fedora, openSUSE),
-`downloadcraft-0.15.3-1-x86_64.pkg.tar.zst` (Arch) or
-`DownloadCraft-0.15.3-x86_64.AppImage`. ARM64:
-`downloadcraft_0.15.3_arm64.deb`, `downloadcraft-arm64-0.15.3-1.aarch64.rpm`
-or `DownloadCraft-arm64-0.15.3.AppImage`.
-
-**Android 8+ (preview).** Open `DownloadCraft-0.15.3-android.apk` on your
-phone and allow installing it.
-
-**Browser extensions.** Firefox: install
-[Download Craft from addons.mozilla.org](https://addons.mozilla.org/firefox/addon/download-craft/),
-or load `DownloadCraft-Firefox-0.11.59.xpi` from
-`about:debugging#/runtime/this-firefox`. Edge: install
-[Download Craft from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/download-craft/bmjjepniglflidaclilkibodbkdogoio).
-Chrome and Brave: extract `DownloadCraft-Chrome-0.11.59.zip` and load the
-extracted folder in `chrome://extensions`. With the app running, the
-extension updates itself.
 
 # Earlier: Download Craft 0.15.2
 
