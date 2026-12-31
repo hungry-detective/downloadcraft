@@ -976,7 +976,7 @@ mod tests {
         assert_eq!(story_card("https://www.facebook.com/stories/"), None);
         assert!(story_behind_login("https://www.facebook.com/login.php?next=https%3A%2F%2Fwww.facebook.com%2Fstories%2F12%2FQUJD%2F"));
         assert!(!story_behind_login("https://www.facebook.com/login.php?next=https%3A%2F%2Fwww.facebook.com%2Fx"));
-        for l in [link, "https://www.facebook.com/share/1LEfwwFvyj/"] {
+        for l in [link, "https://www.facebook.com/share/1AbCdEfGhi/"] {
             assert_eq!(site_of(l), Some(Site::Facebook));
         }
         assert_eq!(site_of("https://www.facebook.com/share/"), None);
