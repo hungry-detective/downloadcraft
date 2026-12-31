@@ -1,7 +1,7 @@
 # Download Craft 0.15.4
 
-Facebook posts of a picture with a song, a tray on Linux that works on every
-desktop, and a full Polish translation.
+Facebook posts of a picture with a song, a tray on Linux that works on
+Wayland too, and a full Polish translation.
 
 ## What's new
 
