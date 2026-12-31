@@ -29,6 +29,7 @@ public class MainActivity extends GameActivity {
         // super.onCreate, which turns that on.)
         WindowCompat.setDecorFitsSystemWindows(getWindow(), true);
         Platform.channels(this);
+        UpdateJob.plan(this);
         Platform.take(this, getIntent());
     }
 

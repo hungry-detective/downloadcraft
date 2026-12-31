@@ -6,6 +6,8 @@
 mod aes128;
 mod threads;
 mod pulse;
+#[cfg(windows)]
+mod registry;
 mod archive;
 mod preview;
 mod sendto;
@@ -383,7 +385,9 @@ fn main() -> eframe::Result<()> {
     let mut options = crate::platform::native_options_own_size(viewport);
     #[cfg(target_os = "linux")]
     crate::tray::hideable(&mut options);
+    crate::platform::start_programs_apart();
     let result = run(options);
+    crate::app::wait_for_opening();
     // The slot must be free for the copy a renderer fallback starts.
     drop(_instance);
     crate::model::stop_heartbeat();

@@ -557,9 +557,9 @@ impl CraftApp {
         crate::platform::play_event("complete");
         if !self.antivirus_cmd.trim().is_empty() {
             match crate::platform::antivirus_command(&self.antivirus_cmd,path) {
-                Ok(mut cmd) => {
+                Ok(cmd) => {
                     self.push_log(format!("Antivirus scan: {}",path.display()));
-                    if let Err(e)=cmd.spawn() {self.push_log(format!("Antivirus launch failed: {e}"));}
+                    crate::platform::start_program(cmd, "the antivirus scan");
                 }
                 Err(e) => self.push_log(e),
             }
@@ -759,20 +759,20 @@ impl CraftApp {
                 let mut c = std::process::Command::new("shutdown");
                 c.args(["/s", "/t", "15", "/c", "Download Craft: downloads finished"]);
                 quiet(&mut c);
-                let _ = c.spawn();
+                crate::platform::start_program(c, "the shutdown");
             }
             "sleep" => {
                 self.push_log("Queue done — sleeping.");
-                let _ = std::process::Command::new("rundll32.exe")
-                    .args(["powrprof.dll,SetSuspendState", "0,1,0"])
-                    .spawn();
+                let mut c = std::process::Command::new("rundll32.exe");
+                c.args(["powrprof.dll,SetSuspendState", "0,1,0"]);
+                crate::platform::start_program(c, "sleep");
             }
             "hibernate" => {
                 self.push_log("Queue done — hibernating.");
                 let mut c = std::process::Command::new("shutdown");
                 c.args(["/h"]);
                 quiet(&mut c);
-                let _ = c.spawn();
+                crate::platform::start_program(c, "the shutdown");
             }
             _ => {
                 self.push_log("Queue finished.");
@@ -849,6 +849,9 @@ impl CraftApp {
     /// Returns true when the window should be brought to the front.
     /// Leftover items stay in the inbox for later polls.
     pub(crate) fn poll_inbox(&mut self) -> bool {
+        for line in crate::platform::failed_starts() {
+            self.push_log(line);
+        }
         const MAX_INBOX: usize = 200;
         const CONFIRM_GRACE_SECS: i64 = 10;
         let opened_at = app_opened_at();

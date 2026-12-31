@@ -30,7 +30,7 @@ pub fn spawn(url: &str) {
     if !url.trim().is_empty() {
         cmd.arg(url.trim());
     }
-    let _ = cmd.spawn();
+    crate::platform::start_program(cmd, "the Site Grabber");
 }
 
 enum Thumb {

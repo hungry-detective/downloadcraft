@@ -96,6 +96,31 @@ pub fn is_facebook_post(url: &str) -> bool {
         || (matches!(parts.first(), Some(&"permalink.php" | &"story.php")) && u.query_pairs().any(|(k, _)| k == "story_fbid"))
 }
 
+/// A Facebook story (/stories/<whose>/<card>), its card's id; or
+/// None. `/share/<code>` may also lead to one: seen only where it lands.
+fn story_card(url: &str) -> Option<String> {
+    let u = url::Url::parse(url.trim()).ok()?;
+    let host = u.host_str()?.to_ascii_lowercase();
+    if host != "facebook.com" && !host.ends_with(".facebook.com") {
+        return None;
+    }
+    let parts: Vec<&str> = u.path_segments()?.filter(|p| !p.is_empty()).collect();
+    (parts.first() == Some(&"stories") && parts.len() >= 3).then(|| crate::engine::percent_decode_owned(parts[2]))
+}
+
+/// A Facebook link yt-dlp makes nothing of: a post of pictures, a story, or
+/// a share link that does not say what it is (/share/<code>).
+pub fn facebook_only_here(url: &str) -> bool {
+    let shared = || {
+        let u = url::Url::parse(url.trim()).ok()?;
+        let host = u.host_str()?.to_ascii_lowercase();
+        let parts: Vec<&str> = u.path_segments()?.filter(|p| !p.is_empty()).collect();
+        let code = |c: &str| c.len() >= 6 && c.bytes().all(|b| b.is_ascii_alphanumeric());
+        Some((host == "facebook.com" || host.ends_with(".facebook.com")) && parts.len() == 2 && parts[0] == "share" && code(parts[1]))
+    };
+    is_facebook_post(url) || story_card(url).is_some() || shared().unwrap_or(false)
+}
+
 /// The site whose post `url` is, when the app reads that site itself.
 pub fn site_of(url: &str) -> Option<Site> {
     let u = url::Url::parse(url.trim()).ok()?;
@@ -118,7 +143,7 @@ pub fn site_of(url: &str) -> Option<Site> {
                 // Share links (the app's Share / Copy link): /share/r/<code>
                 // for a reel, /share/v/<code> for a video; they redirect.
                 || (parts.len() >= 3 && parts[0] == "share" && matches!(parts[1], "r" | "v"))
-                || is_facebook_post(url);
+                || facebook_only_here(url);
             one.then_some(Site::Facebook)
         }
         "fb.watch" => (!parts.is_empty()).then_some(Site::Facebook),
@@ -637,13 +662,179 @@ fn picture_name(link: &str) -> &str {
 }
 
 async fn read_facebook(url: &str, want: u32, cookie: &str) -> Result<Found> {
-    match read_facebook_page(url, want, cookie).await {
-        Err(e) => match e.downcast_ref::<SignIn>().and_then(|s| post_behind_login(&s.0)).filter(|p| p != url && is_facebook_post(url)) {
-            Some(page) => read_facebook_page(&page, want, cookie).await,
+    let first = match read_facebook_page(url, want, cookie, "").await {
+        Err(e) => match e.downcast_ref::<SignIn>().and_then(|s| post_behind_login(&s.0)).filter(|p| p != url) {
+            Some(page) => read_facebook_page(&page, want, cookie, "").await.map_err(|_| e),
             None => Err(e),
         },
         ok => ok,
+    };
+    let Err(e) = first else { return first };
+    let story = e.downcast_ref::<SignIn>().map(|s| story_behind_login(&s.0) || story_card(url).is_some());
+    // Only for signed-in people: read as the owner of this browser, who is
+    // one. (`cookie` was already one of theirs? Then it is no use again.)
+    let Some(story) = story.filter(|_| !signed_in(cookie)) else { return Err(e) };
+    match browser_session().await {
+        Some((cookie, ua)) => read_facebook_page(url, want, &cookie, &ua).await,
+        None if story => Err(OnlySignedIn(if cfg!(target_os = "android") {
+            "Facebook shows stories only to people who are signed in. Open Browser in this app, sign in to facebook.com once, then try again."
+        } else {
+            "Facebook shows stories only to people who are signed in. Sign in to facebook.com in your browser (with the Download Craft extension in it), leave it open, then try again."
+        })
+        .into()),
+        None => Err(e),
     }
+}
+
+/// These cookies are of somebody signed in to Facebook.
+fn signed_in(cookie: &str) -> bool {
+    cookie.split(';').any(|c| c.trim().strip_prefix("c_user=").is_some_and(|v| !v.is_empty()))
+}
+
+/// The user's own sign-in to Facebook: the app's Browser on a phone, the
+/// browser with the extension on a computer. Used for facebook.com only and
+/// kept nowhere.
+async fn browser_session() -> Option<(String, String)> {
+    const HOME: &str = "https://www.facebook.com/";
+    #[cfg(target_os = "android")]
+    let found = Some((crate::android::cookies_for(HOME), String::new()));
+    #[cfg(not(target_os = "android"))]
+    let found = crate::grabber::browser_cookies(HOME).await;
+    found.filter(|f| signed_in(&f.0))
+}
+
+/// A story nobody signed in can be found for (or one that is over): no other
+/// way to get it, so this is what the row says.
+#[derive(Debug)]
+pub struct OnlySignedIn(&'static str);
+
+impl std::fmt::Display for OnlySignedIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for OnlySignedIn {}
+
+/// The sign-in page came in place of a story.
+fn story_behind_login(landed: &str) -> bool {
+    url::Url::parse(landed).ok().and_then(|u| u.query_pairs().find(|(k, _)| k == "next").map(|(_, v)| v.into_owned())).is_some_and(|n| story_card(&n).is_some())
+}
+
+/// What a story's page holds of the card `card`: its video (Facebook makes
+/// one of a photo with music), or its photo.
+fn story_media(html: &str, card: &str, want: u32) -> Option<Found> {
+    fn node<'a>(v: &'a Value, card: &str) -> Option<&'a Value> {
+        match v {
+            Value::Object(o) => {
+                if o.get("id").and_then(Value::as_str) == Some(card) && v.pointer("/attachments/0/media").is_some_and(|m| m.as_object().is_some_and(|m| m.len() > 4)) {
+                    return Some(v);
+                }
+                o.values().find_map(|v| node(v, card))
+            }
+            Value::Array(a) => a.iter().find_map(|v| node(v, card)),
+            _ => None,
+        }
+    }
+    fn name_of(v: &Value, id: &str) -> Option<String> {
+        match v {
+            Value::Object(o) => {
+                if o.get("id").and_then(Value::as_str) == Some(id) {
+                    if let Some(n) = o.get("name").and_then(Value::as_str).filter(|n| !n.trim().is_empty()) {
+                        return Some(n.trim().to_string());
+                    }
+                }
+                o.values().find_map(|v| name_of(v, id))
+            }
+            Value::Array(a) => a.iter().find_map(|v| name_of(v, id)),
+            _ => None,
+        }
+    }
+    fn texts<'a>(v: &'a Value, key: &str, out: &mut Vec<&'a str>) {
+        match v {
+            Value::Object(o) => {
+                for (k, x) in o {
+                    match x.as_str() {
+                        Some(t) if k == key => out.push(t),
+                        _ => texts(x, key, out),
+                    }
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| texts(x, key, out)),
+            _ => {}
+        }
+    }
+    let blocks: Vec<Value> = html
+        .split("<script type=\"application/json\"")
+        .skip(1)
+        .filter_map(|s| {
+            let s = &s[s.find('>')? + 1..];
+            let s = &s[..s.find("</script>")?];
+            s.contains(card).then(|| serde_json::from_str(s).ok())?
+        })
+        .collect();
+    let story = blocks.iter().find_map(|b| node(b, card))?;
+    let media = story.pointer("/attachments/0/media")?;
+    let who = story.pointer("/actors/0/id").and_then(Value::as_str).and_then(|id| blocks.iter().find_map(|b| name_of(b, id)));
+    let title = who.map(|w| format!("{w}'s story")).unwrap_or_else(|| "Facebook story".to_string());
+    let link = |at: &str| media.pointer(at).and_then(Value::as_str).filter(|u| u.starts_with("https://")).map(str::to_string);
+    let thumb = link("/image/uri").or_else(|| link("/previewImage/uri")).or_else(|| link("/preferred_thumbnail/image/uri")).unwrap_or_default();
+    let mut found = Found { title, video: String::new(), audio: None, height: 0, heights: Vec::new(), size: None, referer: "https://www.facebook.com/".into(), cookie: String::new(), thumb: thumb.clone(), photos: Vec::new(), song: None };
+    if media.get("__typename").and_then(Value::as_str) == Some("Video") {
+        let mut lists = Vec::new();
+        texts(media, "manifest_xml", &mut lists);
+        texts(media, "dash_manifest_xml_string", &mut lists);
+        if let Some((video, audio, height, heights)) = lists.iter().find_map(|x| best_of_dash(x, want)) {
+            return Some(Found { video, audio: Some(audio), height, heights, ..found });
+        }
+        // Whole files with their sound: the best one named.
+        let mut hd = None;
+        let mut sd = None;
+        for f in media.pointer("/videoDeliveryResponseFragment/videoDeliveryResponseResult/progressive_urls").and_then(Value::as_array).into_iter().flatten() {
+            let Some(u) = f.get("progressive_url").and_then(Value::as_str) else { continue };
+            *(if f.pointer("/metadata/quality").and_then(Value::as_str) == Some("HD") { &mut hd } else { &mut sd }) = Some(u.to_string());
+        }
+        let sd = sd.or_else(|| link("/browser_native_sd_url")).or_else(|| link("/playable_url"));
+        let hd = hd.or_else(|| link("/browser_native_hd_url")).or_else(|| link("/playable_url_quality_hd"));
+        found.heights = [hd.as_ref().map(|_| 720), sd.as_ref().map(|_| 360)].into_iter().flatten().collect();
+        (found.video, found.height) = match (hd, sd) {
+            (Some(_), Some(s)) if want > 0 && want < 720 => (s, 360),
+            (Some(h), _) => (h, 720),
+            (None, s) => (s?, 360),
+        };
+        return Some(found);
+    }
+    if thumb.is_empty() {
+        return None;
+    }
+    found.photos.push(thumb);
+    let mut songs = Vec::new();
+    for key in ["audio_url", "progressive_download_url", "audio_playable_url"] {
+        texts(story, key, &mut songs);
+    }
+    found.song = songs.into_iter().find(|u| u.starts_with("https://")).map(str::to_string);
+    Some(found)
+}
+
+/// The picture at the wanted height and the best sound of a DASH list:
+/// (picture, sound, height, all heights).
+fn best_of_dash(xml: &str, want: u32) -> Option<(String, String, u32, Vec<u32>)> {
+    let reps = dash_reps(xml);
+    let mut videos: Vec<&(String, u32, u64, bool, bool)> = reps.iter().filter(|r| !r.3 && r.1 > 0).collect();
+    // A phone joins with Android's own MediaMuxer, which takes no AV1
+    // in MP4 before Android 14 (Facebook's reels are often AV1 only):
+    // H.264 only there, else the file with sound below.
+    if cfg!(target_os = "android") || std::env::var("DC_H264_ONLY").is_ok() {
+        videos.retain(|r| r.4);
+    }
+    let audio = reps.iter().filter(|r| r.3).max_by_key(|r| r.2)?;
+    let heights: Vec<u32> = videos.iter().map(|r| r.1).collect();
+    let i = pick_height(&heights, want)?;
+    let h = videos[i].1;
+    // H.264 plays everywhere (Windows' own player needs an add-on
+    // for VP9): it wins at the same height.
+    let v = videos.iter().filter(|r| r.1 == h).max_by_key(|r| (r.4, r.2)).unwrap_or(&videos[i]);
+    Some((v.0.clone(), audio.0.clone(), h, ladder(&heights)))
 }
 
 /// Facebook sent us to its sign-in page (its address).
@@ -658,7 +849,7 @@ impl std::fmt::Display for SignIn {
 
 impl std::error::Error for SignIn {}
 
-async fn read_facebook_page(url: &str, want: u32, cookie: &str) -> Result<Found> {
+async fn read_facebook_page(url: &str, want: u32, cookie: &str, ua: &str) -> Result<Found> {
     let c = client()?;
     let mut req = c
         .get(url)
@@ -669,12 +860,25 @@ async fn read_facebook_page(url: &str, want: u32, cookie: &str) -> Result<Found>
     if !cookie.trim().is_empty() {
         req = req.header(reqwest::header::COOKIE, cookie.trim());
     }
+    // A sign-in belongs to the browser it was made in.
+    if !ua.is_empty() {
+        req = req.header(reqwest::header::USER_AGENT, ua);
+    }
     let r = req.send().await?;
     let landed = r.url().to_string();
     if landed.contains("/login") || landed.contains("checkpoint") {
         return Err(SignIn(landed).into());
     }
     let html = r.text().await?;
+    if let Some(card) = story_card(&landed) {
+        return story_media(&html, &card, want).ok_or_else(|| {
+            if signed_in(cookie) {
+                OnlySignedIn("this story is over (they last a day), or it is not shown to your account").into()
+            } else {
+                SignIn(landed.clone()).into()
+            }
+        });
+    }
     let thumb = meta_content(&html, "og:image");
     // A share link names the video only where it lands.
     let id = url::Url::parse(&landed).ok().and_then(|u| {
@@ -719,7 +923,7 @@ async fn read_facebook_page(url: &str, want: u32, cookie: &str) -> Result<Found>
         .unwrap_or_else(|| "Facebook video".to_string());
     let title: String = title.chars().take(120).collect();
     // A post: only what is its own counts, the page lists others under it.
-    if is_facebook_post(&landed) || is_facebook_post(url) {
+    if is_facebook_post(&landed) || (id.is_none() && facebook_only_here(url)) {
         let story = facebook_story(&html).ok_or_else(|| anyhow!("this Facebook post does not show what is in it"))?;
         let (mut photos, song) = photos_and_song(&story);
         if !photos.is_empty() {
@@ -736,26 +940,12 @@ async fn read_facebook_page(url: &str, want: u32, cookie: &str) -> Result<Found>
         let id = video.and_then(|m| m.get("id")?.as_str()).ok_or_else(|| anyhow!("this Facebook post has no picture or video of its own"))?;
         // Its video has a page of its own, read as any other.
         let page = format!("https://www.facebook.com/watch/?v={id}");
-        return Box::pin(read_facebook_page(&page, want, cookie)).await;
+        return Box::pin(read_facebook_page(&page, want, cookie, ua)).await;
     }
     // The DASH list: the picture at the wanted height and the best sound.
     if let Some(xml) = json_str(scope, "dash_manifest_xml_string").or_else(|| json_str(&html, "dash_manifest_xml_string")) {
-        let reps = dash_reps(&xml);
-        let mut videos: Vec<&(String, u32, u64, bool, bool)> = reps.iter().filter(|r| !r.3 && r.1 > 0).collect();
-        // A phone joins with Android's own MediaMuxer, which takes no AV1
-        // in MP4 before Android 14 (Facebook's reels are often AV1 only):
-        // H.264 only there, else the file with sound below.
-        if cfg!(target_os = "android") || std::env::var("DC_H264_ONLY").is_ok() {
-            videos.retain(|r| r.4);
-        }
-        let audio = reps.iter().filter(|r| r.3).max_by_key(|r| r.2);
-        let heights: Vec<u32> = videos.iter().map(|r| r.1).collect();
-        if let (Some(i), Some(a)) = (pick_height(&heights, want), audio) {
-            let h = videos[i].1;
-            // H.264 plays everywhere (Windows' own player needs an add-on
-            // for VP9): it wins at the same height.
-            let v = videos.iter().filter(|r| r.1 == h).max_by_key(|r| (r.4, r.2)).unwrap_or(&videos[i]);
-            return Ok(Found { title, video: v.0.clone(), audio: Some(a.0.clone()), height: h, heights: ladder(&heights), size: None, referer: "https://www.facebook.com/".into(), cookie: String::new(), thumb: thumb.clone(), photos: Vec::new(), song: None });
+        if let Some((video, audio, height, heights)) = best_of_dash(&xml, want) {
+            return Ok(Found { title, video, audio: Some(audio), height, heights, size: None, referer: "https://www.facebook.com/".into(), cookie: String::new(), thumb: thumb.clone(), photos: Vec::new(), song: None });
         }
     }
     // The file with sound: HD, else SD.
@@ -777,6 +967,32 @@ async fn read_facebook_page(url: &str, want: u32, cookie: &str) -> Result<Found>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_storys_video_or_photo_is_found_by_its_card() {
+        let link = "https://www.facebook.com/stories/12/QUJD/?view_single=1";
+        assert_eq!(story_card(link).as_deref(), Some("QUJD"));
+        assert_eq!(story_card("https://www.facebook.com/stories/12/QUI%3D/").as_deref(), Some("QUI="));
+        assert_eq!(story_card("https://www.facebook.com/stories/"), None);
+        assert!(story_behind_login("https://www.facebook.com/login.php?next=https%3A%2F%2Fwww.facebook.com%2Fstories%2F12%2FQUJD%2F"));
+        assert!(!story_behind_login("https://www.facebook.com/login.php?next=https%3A%2F%2Fwww.facebook.com%2Fx"));
+        for l in [link, "https://www.facebook.com/share/1LEfwwFvyj/"] {
+            assert_eq!(site_of(l), Some(Site::Facebook));
+        }
+        assert_eq!(site_of("https://www.facebook.com/share/"), None);
+        assert!(signed_in("datr=1; c_user=5; xs=2") && !signed_in("datr=1; c_user="));
+        let page = |media: &str| format!(r#"<script type="application/json" data-x>{{"o":{{"id":"7","name":"Ana"}},"b":[{{"id":"QUJD","story_card_info":{{}}}},
+            {{"id":"ZZZ","attachments":[{{"media":{{"__typename":"Photo","a":1,"b":1,"c":1,"image":{{"uri":"https://a/other.jpg"}}}}}}]}},
+            {{"id":"QUJD","actors":[{{"id":"7"}}],"attachments":[{{"media":{media}}}],"m":{{"audio_asset":{{"audio_url":"https://a/song"}}}}}}]}}</script>"#);
+        let files = r#""videoDeliveryResponseFragment":{"videoDeliveryResponseResult":{"progressive_urls":[{"progressive_url":"https://a/sd","metadata":{"quality":"SD"}},{"progressive_url":"https://a/hd","metadata":{"quality":"HD"}}]}}"#;
+        let video = page(&format!(r#"{{"__typename":"Video","id":"1","width":1,"image":{{"height":5}},"previewImage":{{"uri":"https://a/p.jpg"}},{files}}}"#));
+        let f = story_media(&video, "QUJD", 0).unwrap();
+        assert_eq!((f.title.as_str(), f.video.as_str(), f.height, f.thumb.as_str()), ("Ana's story", "https://a/hd", 720, "https://a/p.jpg"));
+        assert_eq!(story_media(&video, "QUJD", 480).unwrap().video, "https://a/sd");
+        let f = story_media(&page(r#"{"__typename":"Photo","id":"1","w":1,"h":1,"image":{"uri":"https://a/own.jpg"}}"#), "QUJD", 0).unwrap();
+        assert_eq!((f.photos, f.song.as_deref()), (vec!["https://a/own.jpg".to_string()], Some("https://a/song")));
+        assert!(story_media(&video, "NONE", 0).is_none());
+    }
 
     #[test]
     fn a_photo_posts_pictures_and_song_are_its_own() {
@@ -877,6 +1093,16 @@ mod tests {
 
 #[cfg(test)]
 mod live_share {
+    /// Live: DC_STORY, a story only signed-in people see (a browser with the
+    /// extension must be open).
+    #[tokio::test]
+    #[ignore]
+    async fn live_story() {
+        let f = super::read(&std::env::var("DC_STORY").unwrap(), "", "").await.unwrap();
+        println!("{} | {}p {:?} | sound apart {} | {} photos, song {}", f.title, f.height, f.heights, f.audio.is_some(), f.photos.len(), f.song.is_some());
+        assert!(!f.video.is_empty() || !f.photos.is_empty());
+    }
+
     /// `cargo test --release live_facebook_share -- --ignored`
     #[tokio::test]
     #[ignore]

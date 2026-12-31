@@ -119,8 +119,8 @@ impl CraftApp {
                 let client = reqwest::Client::builder().user_agent(ua).build()?;
                 let txp = tx.clone();
                 let mut last = -1i32;
-                let zip = crate::selfupdate::download(&client, &asset, move |f| {
-                    let pct = (f * 100.0) as i32;
+                let zip = crate::selfupdate::download(&client, &asset, move |done, total| {
+                    let pct = (done * 100 / total.max(1)) as i32;
                     if pct != last {
                         last = pct;
                         let _ = txp.send(SelfUpdMsg::Status(format!("Downloading update… {pct}%")));

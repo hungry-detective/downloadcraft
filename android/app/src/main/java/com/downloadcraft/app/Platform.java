@@ -175,6 +175,8 @@ public final class Platform {
                 case "clip_link": return clipLink(ctx);
                 case "clip_set": return clipSet(ctx, a[0]);
                 case "notify": return notifyNews(ctx, a[0], a[1]);
+                case "update_notice": UpdateJob.tell(ctx, a[0]); return "";
+                case "update_check": prefs(ctx).edit().putString("update_check", a[0]).commit(); UpdateJob.plan(ctx); return "";
                 case "open_file": return openFile(ctx, a[0], false);
                 case "share_file": return openFile(ctx, a[0], true);
                 case "open_folder": return openFolder(ctx, a[0]);
@@ -208,6 +210,8 @@ public final class Platform {
                 case "cut_stop": stopCuts.add(a[0]); return "";
                 case "to_pcm": return toPcm(a[0], a[1]);
                 case "to_aac": return toAac(a[0], a[1]);
+                case "sound_secs": return soundSecs(a[0]);
+                case "still_video": return stillVideo(a[0].split("\n"), Integer.parseInt(a[1]), Integer.parseInt(a[2]), Double.parseDouble(a[3]), Integer.parseInt(a[4]), a[5]);
                 case "native_dir": return ctx.getApplicationInfo().nativeLibraryDir;
                 case "run_js": return runJs(ctx, a[0]);
                 case "cookie": return android.webkit.CookieManager.getInstance().getCookie(a[0]);
@@ -510,6 +514,12 @@ public final class Platform {
     /** An intent the app was opened with: a shared text, a link, a file. */
     static void take(Context ctx, Intent intent) {
         if (intent == null) return;
+        if (intent.getBooleanExtra("update", false)) {
+            // The "New update available" notice: the app looks again and
+            // shows its card.
+            incoming.add("cmd\tupdate");
+            intent.removeExtra("update");
+        }
         String action = intent.getAction();
         SharedLink one = SharedLink.of(intent);
         if (one != null) {
@@ -1274,6 +1284,139 @@ public final class Platform {
             return "error: " + e;
         } finally {
             if (enc != null) try { enc.stop(); enc.release(); } catch (Throwable ignored) {}
+        }
+    }
+
+    // ---- pictures as a video (a post of photos with a song) ----
+
+    /** How long the sound of {@code src} plays, in seconds ("" when unknown). */
+    private static String soundSecs(String src) {
+        MediaExtractor ex = new MediaExtractor();
+        try {
+            ex.setDataSource(src);
+            int t = selectAudio(ex);
+            if (t < 0) return "";
+            MediaFormat f = ex.getTrackFormat(t);
+            long us = f.containsKey(MediaFormat.KEY_DURATION) ? f.getLong(MediaFormat.KEY_DURATION) : 0;
+            // A file in pieces names no length: the last sound's time.
+            if (us <= 0) do us = Math.max(us, ex.getSampleTime()); while (ex.advance());
+            return us > 0 ? String.valueOf(us / 1e6) : "";
+        } catch (Throwable e) {
+            return "";
+        } finally {
+            ex.release();
+        }
+    }
+
+    /**
+     * An MP4 of still pictures: each of {@code frames} (raw YUV 4:2:0, planar,
+     * {@code w} x {@code h}) for its share of {@code secs}. No sound in it.
+     */
+    private static String stillVideo(String[] frames, int w, int h, double secs, int fps, String out) {
+        String first = encodeStills(frames, w, h, secs, fps, out, null);
+        if (first.isEmpty()) return "";
+        // The phone's own encoder refused: Android's, which every phone has.
+        for (android.media.MediaCodecInfo c : new android.media.MediaCodecList(android.media.MediaCodecList.ALL_CODECS).getCodecInfos()) {
+            String n = c.getName().toLowerCase();
+            if (!c.isEncoder() || !(n.startsWith("omx.google.") || n.startsWith("c2.android."))) continue;
+            for (String t : c.getSupportedTypes()) {
+                if (t.equalsIgnoreCase("video/avc") && encodeStills(frames, w, h, secs, fps, out, c.getName()).isEmpty()) return "";
+            }
+        }
+        return first;
+    }
+
+    private static String encodeStills(String[] frames, int w, int h, double secs, int fps, String out, String name) {
+        MediaCodec enc = null;
+        MediaMuxer muxer = null;
+        boolean started = false;
+        try {
+            MediaFormat f = MediaFormat.createVideoFormat("video/avc", w, h);
+            f.setInteger(MediaFormat.KEY_COLOR_FORMAT, android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
+            f.setInteger(MediaFormat.KEY_BIT_RATE, Math.max(2_000_000, w * h * 3));
+            f.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
+            f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
+            f.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709);
+            f.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
+            f.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
+            enc = name == null ? MediaCodec.createEncoderByType("video/avc") : MediaCodec.createByCodecName(name);
+            enc.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            enc.start();
+            muxer = new MediaMuxer(out, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            int all = Math.max(1, (int) Math.round(secs * fps)), sent = 0, track = -1, held = -1;
+            byte[] yuv = null;
+            boolean inDone = false;
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            long moved = System.nanoTime();
+            while (true) {
+                if (!inDone) {
+                    int i = enc.dequeueInputBuffer(10000);
+                    if (i >= 0) {
+                        moved = System.nanoTime();
+                        long pts = sent * 1_000_000L / fps;
+                        if (sent >= all) {
+                            enc.queueInputBuffer(i, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            inDone = true;
+                        } else {
+                            int k = (int) Math.min(frames.length - 1, (long) sent * frames.length / all);
+                            if (k != held) {
+                                yuv = java.nio.file.Files.readAllBytes(new File(frames[k]).toPath());
+                                held = k;
+                            }
+                            int room = enc.getInputBuffer(i).capacity();
+                            android.media.Image img = enc.getInputImage(i);
+                            if (img == null) return "error: the encoder takes no pictures";
+                            fill(img, yuv, w, h);
+                            enc.queueInputBuffer(i, 0, Math.min(room, Math.max(yuv.length, 1)), pts, 0);
+                            sent++;
+                        }
+                    }
+                }
+                int o = enc.dequeueOutputBuffer(info, 10000);
+                if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    track = muxer.addTrack(enc.getOutputFormat());
+                    muxer.start();
+                    started = true;
+                } else if (o >= 0) {
+                    moved = System.nanoTime();
+                    ByteBuffer b = enc.getOutputBuffer(o);
+                    if (info.size > 0 && b != null && started && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                        muxer.writeSampleData(track, b, info);
+                    }
+                    enc.releaseOutputBuffer(o, false);
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break;
+                }
+                if (System.nanoTime() - moved > 20_000_000_000L) return "error: the encoder stopped";
+            }
+            if (!started) return "error: the encoder gave nothing";
+            muxer.stop();
+            return "";
+        } catch (Throwable e) {
+            new File(out).delete();
+            return "error: " + e;
+        } finally {
+            if (enc != null) try { enc.stop(); } catch (Throwable ignored) {}
+            if (enc != null) try { enc.release(); } catch (Throwable ignored) {}
+            if (muxer != null) try { muxer.release(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** Copies a planar picture into the encoder's own layout. */
+    private static void fill(android.media.Image img, byte[] yuv, int w, int h) {
+        int at = 0;
+        for (int p = 0; p < 3; p++) {
+            android.media.Image.Plane plane = img.getPlanes()[p];
+            ByteBuffer b = plane.getBuffer();
+            int pw = p == 0 ? w : w / 2, ph = p == 0 ? h : h / 2, row = plane.getRowStride(), px = plane.getPixelStride();
+            for (int y = 0; y < ph; y++) {
+                if (px == 1) {
+                    b.position(y * row);
+                    b.put(yuv, at, pw);
+                } else {
+                    for (int x = 0; x < pw; x++) b.put(y * row + x * px, yuv[at + x]);
+                }
+                at += pw;
+            }
         }
     }
 

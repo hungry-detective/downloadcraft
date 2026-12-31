@@ -4283,6 +4283,8 @@ impl CraftApp {
             "cmd" => match f.next().unwrap_or("") {
                 "pauseall" => self.stop_all(),
                 "resumeall" => self.resume_all(),
+                // The "New update available" notice was tapped.
+                "update" if super::phone_update::now().tag.is_empty() => super::phone_update::ask(false),
                 "subtitles" => crate::model::ui_pref_set_bool("subtitles", true),
                 "nosubtitles" => crate::model::ui_pref_set_bool("subtitles", false),
                 _ => {}
@@ -4384,12 +4386,12 @@ async fn page_video_facts(opts: crate::engine::EngineOpts, url: &str, page: &str
             Some(crate::model::format_bytes(sum))
         };
         let all = weigh(best.photos.iter().chain(&best.song).collect()).await.unwrap_or_default();
-        let mut q = vec![serde_json::json!({ "key": "", "label": if best.song.is_some() { "Photo + song" } else { "Photo" }, "size": all })];
+        let mut q = vec![serde_json::json!({ "key": "", "label": if best.song.is_some() { "Video" } else { "Photo" }, "size": all })];
         if let Some(song) = &best.song {
             q.push(serde_json::json!({ "key": "m4a", "label": "Song (M4A)", "size": weigh(vec![song]).await.unwrap_or_default() }));
             q.push(serde_json::json!({ "key": "mp3", "label": "Song (MP3)", "size": "" }));
         }
-        return serde_json::json!({ "title": best.title, "thumb": best.thumb, "about": if best.song.is_some() { "A photo with a song" } else { "A photo" }, "photo": true, "q": q });
+        return serde_json::json!({ "title": best.title, "thumb": best.thumb, "about": if best.song.is_some() { "A photo with a song" } else { "A photo" }, "photo": best.song.is_none(), "q": q });
     }
     let mut q = Vec::new();
     let small = small.ok().and_then(|r| r.ok()).filter(|s| s.height > 0 && s.height < best.height);

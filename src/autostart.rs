@@ -29,13 +29,13 @@ pub fn sync(enabled: bool) {
     {
         let Ok(exe) = crate::platform::launch_path() else { return };
         let want = command_for(&exe);
-        let current = read_value();
+        let current = crate::registry::get(RUN_KEY, VALUE);
         if enabled {
             if current.as_deref() != Some(want.as_str()) {
-                let _ = reg(&["add", RUN_KEY, "/v", VALUE, "/t", "REG_SZ", "/d", &want, "/f"]);
+                let _ = crate::registry::set(RUN_KEY, VALUE, &want);
             }
         } else if current.is_some() {
-            let _ = reg(&["delete", RUN_KEY, "/v", VALUE, "/f"]);
+            let _ = crate::registry::remove(RUN_KEY, VALUE);
         }
     }
     #[cfg(target_os = "linux")]
@@ -96,32 +96,26 @@ pub fn register_magnet() {
         let icon = format!("\"{}\",0", exe.display());
         const PROG: &str = r"HKCU\Software\Classes\DownloadCraft.Magnet";
         const CAPS: &str = r"HKCU\Software\DownloadCraft\Capabilities";
-        let current = reg(&["query", &format!(r"{PROG}\shell\open\command"), "/ve"])
-            .filter(|o| o.status.success())
-            .and_then(|o| parse_query(&String::from_utf8_lossy(&o.stdout)));
-        if current.as_deref() != Some(open.as_str()) {
-            let _ = reg(&["add", PROG, "/ve", "/d", "Magnet link", "/f"]);
-            let _ = reg(&["add", PROG, "/v", "URL Protocol", "/d", "", "/f"]);
-            let _ = reg(&["add", &format!(r"{PROG}\DefaultIcon"), "/ve", "/d", &icon, "/f"]);
-            let _ = reg(&["add", &format!(r"{PROG}\shell\open\command"), "/ve", "/d", &open, "/f"]);
-            let _ = reg(&["add", CAPS, "/v", "ApplicationName", "/d", "Download Craft", "/f"]);
-            let _ = reg(&["add", CAPS, "/v", "ApplicationDescription", "/d", "Download manager: files, videos and torrents", "/f"]);
-            let _ = reg(&["add", &format!(r"{CAPS}\URLAssociations"), "/v", "magnet", "/d", "DownloadCraft.Magnet", "/f"]);
-            let _ = reg(&["add", r"HKCU\Software\RegisteredApplications", "/v", "Download Craft", "/d", r"Software\DownloadCraft\Capabilities", "/f"]);
-        }
+        use crate::registry::{exists, get, set};
+        let _ = set(PROG, "", "Magnet link");
+        let _ = set(PROG, "URL Protocol", "");
+        let _ = set(&format!(r"{PROG}\DefaultIcon"), "", &icon);
+        let _ = set(&format!(r"{PROG}\shell\open\command"), "", &open);
+        let _ = set(CAPS, "ApplicationName", "Download Craft");
+        let _ = set(CAPS, "ApplicationDescription", "Download manager: files, videos and torrents");
+        let _ = set(&format!(r"{CAPS}\URLAssociations"), "magnet", "DownloadCraft.Magnet");
+        let _ = set(r"HKCU\Software\RegisteredApplications", "Download Craft", r"Software\DownloadCraft\Capabilities");
         // Nobody opens magnet links yet (no client for this user or the
         // PC): take them, so a click on one just works.
-        let taken = |root: &str| reg(&["query", &format!(r"{root}\magnet\shell\open\command"), "/ve"]).is_some_and(|o| o.status.success());
-        let ours = reg(&["query", r"HKCU\Software\Classes\magnet\shell\open\command", "/ve"])
-            .filter(|o| o.status.success())
-            .and_then(|o| parse_query(&String::from_utf8_lossy(&o.stdout)))
+        let taken = |root: &str| exists(&format!(r"{root}\magnet\shell\open\command"));
+        let ours = get(r"HKCU\Software\Classes\magnet\shell\open\command", "")
             .is_some_and(|v| v.to_ascii_lowercase().contains("download_craft"));
         if ours || (!taken(r"HKCU\Software\Classes") && !taken(r"HKLM\Software\Classes")) {
             const M: &str = r"HKCU\Software\Classes\magnet";
-            let _ = reg(&["add", M, "/ve", "/d", "URL:Magnet link", "/f"]);
-            let _ = reg(&["add", M, "/v", "URL Protocol", "/d", "", "/f"]);
-            let _ = reg(&["add", &format!(r"{M}\DefaultIcon"), "/ve", "/d", &icon, "/f"]);
-            let _ = reg(&["add", &format!(r"{M}\shell\open\command"), "/ve", "/d", &open, "/f"]);
+            let _ = set(M, "", "URL:Magnet link");
+            let _ = set(M, "URL Protocol", "");
+            let _ = set(&format!(r"{M}\DefaultIcon"), "", &icon);
+            let _ = set(&format!(r"{M}\shell\open\command"), "", &open);
         }
     }
 }
@@ -129,34 +123,6 @@ pub fn register_magnet() {
 /// Whether this launch came from sign-in.
 pub fn is_startup_launch(args: &[String]) -> bool {
     args.iter().any(|a| a == STARTUP_ARG)
-}
-
-#[cfg(windows)]
-fn reg(args: &[&str]) -> Option<std::process::Output> {
-    use std::os::windows::process::CommandExt;
-    std::process::Command::new("reg")
-        .args(args)
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .output()
-        .ok()
-}
-
-/// The Run value's data, if the value exists.
-#[cfg(windows)]
-fn read_value() -> Option<String> {
-    let out = reg(&["query", RUN_KEY, "/v", VALUE])?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_query(&String::from_utf8_lossy(&out.stdout))
-}
-
-/// `reg query` prints `    Download Craft    REG_SZ    "C:\…\download_craft.exe" --startup`.
-fn parse_query(text: &str) -> Option<String> {
-    text.lines().find_map(|l| {
-        let (_, rest) = l.split_once("REG_SZ")?;
-        Some(rest.trim().to_string())
-    })
 }
 
 #[cfg(test)]
@@ -182,12 +148,5 @@ mod tests {
         sync_entry(&dir, false, &e);
         assert!(!file.exists());
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
-    }
-
-    #[test]
-    fn reg_query_output_is_read() {
-        let out = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    Download Craft    REG_SZ    \"C:\\x y\\download_craft.exe\" --startup\r\n\r\n";
-        assert_eq!(parse_query(out).as_deref(), Some("\"C:\\x y\\download_craft.exe\" --startup"));
-        assert_eq!(parse_query("ERROR: nothing"), None);
     }
 }

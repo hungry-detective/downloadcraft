@@ -295,7 +295,7 @@ pub fn spawn(input: &str) {
     if !input.trim().is_empty() {
         cmd.arg(input.trim());
     }
-    let _ = cmd.spawn();
+    crate::platform::start_program(cmd, "the Hugging Face window");
 }
 
 enum Answer {

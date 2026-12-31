@@ -256,7 +256,9 @@ fn send_cmd(id: u64, action: &str) {
 fn open_path(p: &std::path::Path) {
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("explorer").arg(p).spawn();
+        let mut c = std::process::Command::new("explorer");
+        c.arg(p);
+        crate::platform::start_program(c, "the folder");
     }
     #[cfg(target_os = "macos")]
     {
@@ -784,7 +786,8 @@ pub fn run() -> eframe::Result<()> {
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
-    eframe::run_native(
+    crate::platform::start_programs_apart();
+    let end = eframe::run_native(
         "Download Craft",
         crate::platform::native_options(viewport),
         Box::new(|cc| {
@@ -796,7 +799,9 @@ pub fn run() -> eframe::Result<()> {
             crate::app::apply_theme(&cc.egui_ctx, &crate::app::stored_theme());
             Ok(Box::new(host))
         }),
-    )
+    );
+    crate::app::wait_for_opening();
+    end
 }
 
 /// Where other processes ask the host for a window: one empty file per
@@ -1064,6 +1069,7 @@ impl eframe::App for Host {
                 // it with a process exit (harmless if already closed).
                 crate::threads::go(|| {
                     std::thread::sleep(Duration::from_millis(400));
+                    crate::app::wait_for_opening();
                     std::process::exit(0);
                 });
                 return;

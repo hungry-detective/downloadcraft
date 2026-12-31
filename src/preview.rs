@@ -460,7 +460,12 @@ pub fn open(id: u64) -> Result<(), String> {
         return std::fs::write(f, &addr).map_err(|e| e.to_string());
     }
     match player() {
-        Some(p) => std::process::Command::new(p).arg(&addr).spawn().map(|_| ()).map_err(|e| e.to_string()),
+        Some(p) => {
+            let mut cmd = std::process::Command::new(p);
+            cmd.arg(&addr);
+            crate::platform::start_program(cmd, "the player");
+            Ok(())
+        }
         None => {
             crate::platform::open_url(&addr);
             Ok(())

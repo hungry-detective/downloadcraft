@@ -354,17 +354,15 @@ impl CraftApp {
     }
 
     pub(crate) fn spawn_progress(id: u64) -> std::io::Result<()> {
-        let started = crate::platform::launch_path().and_then(|exe| {
-            let mut cmd = std::process::Command::new(exe);
-            cmd.arg("--progress").arg(id.to_string());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x00000008);
-            }
-            cmd.spawn()
-        });
-        started.map(|_| ())
+        let mut cmd = std::process::Command::new(crate::platform::launch_path()?);
+        cmd.arg("--progress").arg(id.to_string());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x00000008);
+        }
+        crate::platform::start_program(cmd, &format!("the progress window for #{id}"));
+        Ok(())
     }
 
     /// Pop the standalone "Download complete" dialog for one finished download.
@@ -379,7 +377,7 @@ impl CraftApp {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x00000008);
         }
-        let _ = cmd.spawn();
+        crate::platform::start_program(cmd, "the Download complete window");
     }
     pub(crate) fn ui_state_path() -> Option<std::path::PathBuf> {
         crate::model::config_dir().map(|p| p.join("ui.json"))
@@ -427,7 +425,7 @@ impl CraftApp {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x00000008);
         }
-        let _ = cmd.spawn();
+        crate::platform::start_program(cmd, "Settings");
     }
 
     /// The phone's Settings on its About page (version, updates).

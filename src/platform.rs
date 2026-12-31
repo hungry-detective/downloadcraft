@@ -990,13 +990,100 @@ fn version_output_timeout(mut command: Command, timeout: std::time::Duration) ->
     Some(std::process::Output {status,stdout,stderr:Vec::new()})
 }
 
+/// This process starts programs from a thread of its own (the main window
+/// and the progress windows, which stay). An antivirus program can hold up
+/// a start for many seconds, and the window froze with it (issue #80). Small
+/// windows that end right after a start do it directly.
+static START_APART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Programs asked for and not started yet.
+static STARTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Starts that failed, for the log.
+static NOT_STARTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub fn start_programs_apart() {
+    START_APART.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Start a program nobody waits for. `what` names it in the log when it
+/// does not start ("the progress window").
+pub fn start_program(cmd: Command, what: &str) {
+    let what = what.to_string();
+    start_work(move || {
+        let mut cmd = cmd;
+        // Tests: as slow as with an antivirus program that looks first.
+        if let Some(ms) = std::env::var("DOWNLOAD_CRAFT_SLOW_START").ok().and_then(|v| v.parse().ok()) {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+        if let Err(e) = cmd.spawn() {
+            NOT_STARTED.lock().unwrap_or_else(|e| e.into_inner()).push(format!("Could not open {what}: {e}"));
+        }
+    });
+}
+
+/// `work` that asks Windows to open something, away from a window that stays.
+pub fn start_work(work: impl FnOnce() + Send + 'static) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !START_APART.load(SeqCst) {
+        work();
+        return;
+    }
+    struct Counted;
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            STARTING.fetch_sub(1, SeqCst);
+        }
+    }
+    STARTING.fetch_add(1, SeqCst);
+    let counted = Counted;
+    crate::threads::go(move || {
+        let _counted = counted;
+        work();
+    });
+}
+
+/// How many programs are still being started.
+pub fn starting() -> usize {
+    STARTING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The starts that failed since the last question.
+pub fn failed_starts() -> Vec<String> {
+    std::mem::take(&mut *NOT_STARTED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[cfg(test)]
+mod start_tests {
+    #[test]
+    fn a_slow_start_does_not_hold_the_window() {
+        super::start_programs_apart();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let t = std::time::Instant::now();
+        super::start_work(move || { let _ = rx.recv_timeout(std::time::Duration::from_secs(5)); });
+        assert!(t.elapsed().as_secs() < 2);
+        assert!(super::starting() >= 1);
+        tx.send(()).unwrap();
+        super::start_program(std::process::Command::new("no-such-program-dc"), "the test window");
+        let mut said = Vec::new();
+        for _ in 0..200 {
+            said.extend(super::failed_starts());
+            if !said.is_empty() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(said[0].starts_with("Could not open the test window: "), "{said:?}");
+    }
+}
+
 /// Open a web page in the default browser.
 pub fn open_url(url: &str) {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return;
     }
     #[cfg(windows)]
-    let _ = Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).spawn();
+    {
+        let mut c = Command::new("rundll32.exe");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        start_program(c, "the browser");
+    }
     #[cfg(target_os = "macos")]
     let _ = Command::new("open").arg(url).spawn();
     // Android: the app Android picks for web links.

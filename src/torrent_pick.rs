@@ -267,7 +267,9 @@ pub fn spawn(id: u64) {
         return;
     }
     #[allow(unreachable_code)]
-    let _ = spawn_child(&id.to_string(), false);
+    crate::platform::start_work(move || {
+        let _ = spawn_child(&id.to_string(), false);
+    });
 }
 
 /// The window as a child process, so a starting torrent can wait for it.

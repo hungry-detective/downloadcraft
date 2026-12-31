@@ -100,6 +100,7 @@ impl Update {
                 0 => "Your downloads and settings stay.".into(),
                 t => format!("{} · your downloads and settings stay.", format_bytes(t)),
             },
+            Step::Downloading if self.done > 0 && self.total == 0 => format_bytes(self.done),
             Step::Downloading if self.done == 0 => "Connecting to GitHub…".into(),
             Step::Downloading => {
                 let mut t = format!("{} of {}", format_bytes(self.done), format_bytes(self.total));
@@ -163,6 +164,15 @@ impl CraftApp {
     /// A check twice a day (GitHub's API, or its web pages past the API's
     /// hourly limit, like the PC), and what the About page asked for.
     pub(super) fn phone_update_tick(&mut self) {
+        #[cfg(target_os = "android")]
+        {
+            // "Check by itself" also decides for the check of a closed app.
+            static TOLD: AtomicU8 = AtomicU8::new(9);
+            let on = ui_pref_bool("update_check_on", true) as u8;
+            if TOLD.swap(on, Ordering::SeqCst) != on {
+                crate::android::call("update_check", &[if on == 1 { "1" } else { "0" }]);
+            }
+        }
         let asked = ASKED.swap(0, Ordering::SeqCst);
         let secs = chrono::Utc::now().timestamp();
         let last = ui_pref_str("update_checked_at", "0").parse::<i64>().unwrap_or(0);
@@ -176,6 +186,11 @@ impl CraftApp {
             self.update_rx = None;
             self.update_busy = false;
             let u = checked(&m, asset.as_ref(), found);
+            #[cfg(target_os = "android")]
+            if u.step == Step::Found && !u.tag.is_empty() {
+                // Once for each version; UpdateJob does it while the app is closed.
+                crate::android::call("update_notice", &[&u.tag]);
+            }
             change(|n| *n = u);
             (self.update_status, self.update_asset, self.update_found) = (m, asset, found);
         }
@@ -216,14 +231,14 @@ impl CraftApp {
                     return Ok(p);
                 }
                 let client = reqwest::Client::builder().user_agent(format!("download_craft/{APP_VERSION}")).build()?;
-                let size = asset.size;
                 let (mut at, mut from) = (Instant::now(), 0u64);
-                crate::selfupdate::download(&client, &asset, move |f| {
-                    let done = (f as f64 * size as f64) as u64;
+                crate::selfupdate::download(&client, &asset, move |done, total| {
                     let took = at.elapsed().as_secs_f64();
                     change(|u| {
-                        u.done = done;
-                        if f >= 1.0 {
+                        // The size comes from the download itself: a release
+                        // read from GitHub's web pages names none.
+                        (u.done, u.total) = (done, total);
+                        if total > 0 && done >= total {
                             u.step = Step::Verifying;
                         }
                         if took >= 0.5 {

@@ -166,7 +166,7 @@ pub fn spawn() {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0000_0008);
     }
-    let _ = cmd.spawn();
+    crate::platform::start_program(cmd, "the Subscriptions window");
 }
 
 // ---------------- the window ----------------

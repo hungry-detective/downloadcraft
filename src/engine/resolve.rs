@@ -33,19 +33,25 @@ pub(crate) async fn own_social(
 ) -> Result<bool> {
     shared.set_phase("Reading the post");
     let sound = wants_audio_only(&opts.quality_pref);
-    let found = match crate::social::read(url, &opts.quality_pref, &opts.cookie).await {
+    let mut found = match crate::social::read(url, if sound { "" } else { &opts.quality_pref }, &opts.cookie).await {
         Ok(f) => f,
+        // Nobody else can read it either: say why.
+        Err(e) if e.is::<crate::social::OnlySignedIn>() => return Err(e),
         Err(e) => {
             shared.set_phase("");
             job_log(&opts.log_key, format!("the app's {} reader could not read the post ({e:#}): yt-dlp takes over", site.name()));
             // A post may as well be text alone: no news about the reader.
-            if !crate::social::is_facebook_post(url) {
+            if !crate::social::facebook_only_here(url) {
                 crate::crash::reader_failed(site.name(), &format!("{e:#}"));
             }
             return Ok(false);
         }
     };
-    if !found.photos.is_empty() {
+    // A story's sound alone: yt-dlp does not know stories.
+    if sound && found.photos.is_empty() && crate::social::facebook_only_here(url) {
+        found.song = found.audio.take();
+    }
+    if !found.photos.is_empty() || (sound && found.song.is_some()) {
         own_photos(found, dest, opts, shared).await?;
         return Ok(true);
     }
@@ -110,8 +116,8 @@ fn without_media_ext(name: &str) -> &str {
     }
 }
 
-/// Save a post of pictures: each picture, and its song beside them as an
-/// M4A. With a sound quality chosen: the song alone.
+/// Save a post of pictures: with a song, one video of them (an MP4); without
+/// one, each picture. With a sound quality chosen: the song alone.
 async fn own_photos(found: crate::social::Found, dest: &mut PathBuf, opts: &EngineOpts, shared: &Arc<SharedState>) -> Result<()> {
     let sound = wants_audio_only(&opts.quality_pref);
     if sound && found.song.is_none() {
@@ -194,6 +200,20 @@ async fn own_photos(found: crate::social::Found, dest: &mut PathBuf, opts: &Engi
             made_it?;
         }
         to
+    } else if let Some(video) = match &found.song {
+        Some(song) => {
+            shared.set_phase("Getting the picture");
+            let mut photos = Vec::new();
+            for link in &found.photos {
+                photos.push(get(link, "picture").await?.0);
+            }
+            shared.set_phase("Getting the song");
+            let song = get(song, "song").await?.0;
+            as_video(photos, song, place("mp4", opts.overwrite_existing), opts, shared).await?
+        }
+        None => None,
+    } {
+        video
     } else {
         shared.set_phase("Getting the picture");
         let mut first = None;
@@ -232,6 +252,49 @@ async fn own_photos(found: crate::social::Found, dest: &mut PathBuf, opts: &Engi
     shared.set_phase("");
     *dest = done;
     Ok(())
+}
+
+/// The post's pictures and song as one video at `to`. None: it could not be
+/// made (the row says so), and they are saved as they are.
+async fn as_video(photos: Vec<Vec<u8>>, song: Vec<u8>, to: PathBuf, opts: &EngineOpts, shared: &Arc<SharedState>) -> Result<Option<PathBuf>> {
+    let work = unique_work_dir(&to);
+    tokio::fs::create_dir_all(&work).await?;
+    hide_dir(&work);
+    if ffmpeg_path().is_none() && !cfg!(target_os = "android") {
+        shared.set_phase("Fetching ffmpeg");
+    } else {
+        shared.set_phase("Making the video");
+    }
+    let made = async {
+        let (sound, video) = (work.join("song.m4a"), work.join("video.mp4"));
+        tokio::fs::write(&sound, &song).await?;
+        tokio::select! {
+            r = super::slides::photo_video(photos, &sound, &work, &video) => r?,
+            _ = stopped(shared) => return Err(anyhow!("cancelled")),
+        }
+        place_joined(&video, &to).await?;
+        #[cfg(target_os = "android")]
+        let _ = crate::android::call("scan", &[&to.to_string_lossy()]);
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    let _ = tokio::fs::remove_dir_all(&work).await;
+    match made {
+        Ok(()) => Ok(Some(to)),
+        Err(e) if shared.cancelled.load(Ordering::SeqCst) => Err(e),
+        Err(e) => {
+            job_log(&opts.log_key, format!("the video could not be made: {e:#}"));
+            shared.set_note("the video could not be made: the picture and the song were saved apart".to_string());
+            Ok(None)
+        }
+    }
+}
+
+/// Comes back once the download is paused or removed.
+async fn stopped(shared: &Arc<SharedState>) {
+    while !shared.cancelled.load(Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
 }
 
 /// Try to extract a direct media URL + title from an HTML video page.

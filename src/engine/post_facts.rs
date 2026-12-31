@@ -17,7 +17,7 @@ pub struct PostFacts {
     pub size: Option<u64>,
     /// Its picture's address ("" when none is named).
     pub thumb: String,
-    /// Pictures (and maybe a song), no video.
+    /// Pictures alone (with a song they become a video).
     pub photo: bool,
 }
 
@@ -48,7 +48,7 @@ pub async fn post_facts(client: &reqwest::Client, opts: &EngineOpts, url: &str, 
     if own {
         let pref = if sound { "" } else { &opts.quality_pref };
         if let Ok(Ok(found)) = tokio::time::timeout(wait, crate::social::read(url, pref, &opts.cookie)).await {
-            let mut f = PostFacts { title: found.title.clone(), sides: found.heights.iter().map(|h| *h as u64).collect(), size: found.size.filter(|_| !sound), thumb: found.thumb.clone(), photo: !found.photos.is_empty() };
+            let mut f = PostFacts { title: found.title.clone(), sides: found.heights.iter().map(|h| *h as u64).collect(), size: found.size.filter(|_| !sound), thumb: found.thumb.clone(), photo: !found.photos.is_empty() && found.song.is_none() };
             early(&f);
             // The sound alone is made from the video: no size to name yet.
             if !sound && f.size.is_none() {

@@ -62,7 +62,7 @@ pub fn spawn() {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0000_0008);
     }
-    let _ = cmd.spawn();
+    crate::platform::start_program(cmd, "the About window");
 }
 
 /// A button's order for the main window (its `cmd.json`).

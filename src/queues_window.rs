@@ -20,7 +20,9 @@ const ROW_H: f32 = 36.0;
 
 pub fn spawn() {
     let Ok(exe) = crate::platform::launch_path() else { return };
-    let _ = std::process::Command::new(exe).arg("--queues").spawn();
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--queues");
+    crate::platform::start_program(cmd, "the Queues window");
 }
 
 #[derive(Default, Clone)]

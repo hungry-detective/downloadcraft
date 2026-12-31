@@ -23,6 +23,7 @@ mod single;
 mod shielded;
 mod phone_ytdlp;
 mod post_facts;
+mod slides;
 mod networks;
 pub(crate) use urls::*;
 pub(crate) use probe::*;
@@ -2398,7 +2399,7 @@ async fn download_inner(
     // A post on X, TikTok or Facebook: read by the app itself
     // (src/social.rs) and downloaded on its own engine; yt-dlp below when
     // the post cannot be read that way.
-    if let Some(site) = crate::social::site_of(&url).filter(|_| crate::social::allowed(&opts.quality_pref) || (crate::social::is_facebook_post(&url) && crate::social::allowed(""))) {
+    if let Some(site) = crate::social::site_of(&url).filter(|_| crate::social::allowed(&opts.quality_pref) || (crate::social::facebook_only_here(&url) && crate::social::allowed(""))) {
         if own_social(&url, site, &mut dest, connections, &opts, &shared).await? {
             return Ok(());
         }

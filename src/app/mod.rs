@@ -1130,7 +1130,9 @@ pub(crate) fn open_path(path: &std::path::Path, reveal: bool) {
         } else if let Some(parent) = path.parent() {
             // The file itself is gone: the folder it was meant for is still
             // the useful answer.
-            let _ = std::process::Command::new("explorer").arg(parent.display().to_string().replace('/', "\\")).spawn();
+            let mut c = std::process::Command::new("explorer");
+            c.arg(parent.display().to_string().replace('/', "\\"));
+            crate::platform::start_program(c, "the folder");
         }
     } else if path.exists() {
         // Straight to the shell's "open", never through cmd.exe: a file
@@ -1144,9 +1146,16 @@ pub(crate) fn open_path(path: &std::path::Path, reveal: bool) {
         let op = wide(std::ffi::OsStr::new("open"));
         let file = wide(path.as_os_str());
         let dir = path.parent().map(|d| wide(d.as_os_str()));
-        unsafe {
+        // The program that opens may take the front (this app is in it now).
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX) };
+        crate::platform::start_work(move || unsafe {
+            use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+            let com = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) >= 0;
             ShellExecuteW(0, op.as_ptr(), file.as_ptr(), std::ptr::null(), dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()), 1);
-        }
+            if com {
+                CoUninitialize();
+            }
+        });
     }
 }
 
@@ -1195,7 +1204,7 @@ impl Drop for Opening {
 /// at once, and "Open folder" did nothing when Explorer was not that quick.
 pub(crate) fn wait_for_opening() {
     for _ in 0..400 {
-        if OPENING.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        if OPENING.load(std::sync::atomic::Ordering::SeqCst) == 0 && crate::platform::starting() == 0 {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1316,19 +1325,9 @@ pub(crate) fn install_native_host(browser: &str) -> Result<String, String> {
     .map_err(|e| e.to_string())?;
 
     let key = native_host_key(browser);
-    let mut rc = std::process::Command::new("reg");
-    rc.args(["add", key, "/ve", "/d", &manifest_path.to_string_lossy(), "/f"]);
-    quiet(&mut rc);
-    let out = rc.output().map_err(|e| format!("reg failed: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).to_string());
-    }
+    crate::registry::set(key, "", &manifest_path.to_string_lossy())?;
     // Best-effort cleanup of the legacy host registration.
-    let legacy_key = legacy_host_key(browser);
-    let mut rc = std::process::Command::new("reg");
-    rc.args(["delete", legacy_key, "/f"]);
-    quiet(&mut rc);
-    let _ = rc.output();
+    let _ = crate::registry::remove_key(legacy_host_key(browser));
     Ok(manifest_path.to_string_lossy().to_string())
 }
 
@@ -1346,29 +1345,7 @@ pub(crate) fn native_host_status(browser: &str) -> bool {
 /// prints in the OEM code page, which garbled non-ASCII manifest paths.
 #[cfg(windows)]
 fn registry_default(key: &str) -> Option<String> {
-    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
-    let sub = key.strip_prefix(r"HKCU\")?;
-    let wide: Vec<u16> = sub.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut buf = vec![0u16; 1024];
-    let mut len = (buf.len() * 2) as u32;
-    // SAFETY: `wide` is NUL-terminated and `buf`/`len` describe a writable
-    // buffer; a null value name reads the key's default value.
-    let rc = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            wide.as_ptr(),
-            std::ptr::null(),
-            RRF_RT_REG_SZ,
-            std::ptr::null_mut(),
-            buf.as_mut_ptr().cast(),
-            &mut len,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    let chars = (len as usize / 2).min(buf.len());
-    Some(String::from_utf16_lossy(&buf[..chars]).trim_end_matches('\0').to_string())
+    crate::registry::get(key, "")
 }
 
 #[cfg(not(windows))]
@@ -1938,12 +1915,12 @@ pub(crate) fn quality_size(url: &str, key: &str) -> String {
 
 /// What stands over the qualities in their list.
 pub(crate) fn quality_head(url: &str) -> &'static str {
-    if crate::social::known_photo_post(url).is_some() { "Photo" } else { "Video" }
+    if crate::social::known_photo_post(url).is_some_and(|p| !p.0) { "Photo" } else { "Video" }
 }
 
 /// The rows of the quality list: the video's sizes, and the sound alone.
 pub(crate) fn quality_rows(url: &str, offered: &[(String, String)]) -> Vec<crate::dm::Choice> {
-    let photo = crate::social::known_photo_post(url).is_some();
+    let photo = crate::social::known_photo_post(url).is_some_and(|p| !p.0);
     offered
         .iter()
         .map(|(k, l)| {
@@ -1987,9 +1964,9 @@ pub(crate) fn qualities_of(url: &str, sides: &[u64]) -> Vec<(String, String)> {
     if is_youtube_video_link(url) {
         return YT_QUALITIES.iter().filter(|(k, _)| yt_quality_offered(k, sides)).map(|(k, l)| own(k, l)).collect();
     }
-    // A post of pictures: the pictures, or the song that plays with them.
+    // A post of pictures: with a song it is one video, and the song alone.
     if let Some((song, _)) = crate::social::known_photo_post(url) {
-        return if song { vec![own("", "Photo + song"), own("m4a", "Audio (M4A)"), own("mp3", "Audio (MP3)")] } else { vec![own("", "Photo")] };
+        return if song { vec![own("", "Video"), own("m4a", "Audio (M4A)"), own("mp3", "Audio (MP3)")] } else { vec![own("", "Photo")] };
     }
     let mut v = vec![own("", "Best")];
     v.extend(sides.iter().filter(|s| **s >= 144).map(|s| (format!("{s}p"), format!("{s}p"))));

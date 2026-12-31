@@ -5,13 +5,13 @@
 //! 2. Unpack it there; the folder holding `download_craft.exe` is the new
 //!    portable folder.
 //! 3. Install: every file the new folder has replaces the one in the app's
-//!    folder. The old file is first renamed to `<name>.dcold` (Windows lets a
+//!    folder. The old file is first renamed (`old_path`; Windows lets a
 //!    running program be renamed, not overwritten), then the new one is
 //!    copied in. Any failure puts every old file back: the app keeps working.
 //! 4. Restart: the new program starts with `--wait-pid <old pid>` and waits
 //!    for this one to close before it claims the single-instance slot.
 //!
-//! Leftover `.dcold` files (the running program cannot delete its own) are
+//! Leftover old files (the running program cannot delete its own) are
 //! removed at the next start. Settings, the list and history live in the
 //! config folder, which an update never touches.
 
@@ -81,7 +81,7 @@ fn work_dir() -> PathBuf {
 }
 
 /// Download `asset` and check it. `progress` gets 0.0..=1.0.
-pub async fn download(client: &reqwest::Client, asset: &Asset, mut progress: impl FnMut(f32)) -> Result<PathBuf> {
+pub async fn download(client: &reqwest::Client, asset: &Asset, mut progress: impl FnMut(u64, u64)) -> Result<PathBuf> {
     use futures_util::StreamExt;
     use sha2::{Digest, Sha256};
     use std::io::Write;
@@ -103,7 +103,7 @@ pub async fn download(client: &reqwest::Client, asset: &Asset, mut progress: imp
     if !resp.status().is_success() {
         return Err(anyhow!("the update download failed (HTTP {})", resp.status()));
     }
-    let total = resp.content_length().unwrap_or(asset.size).max(1);
+    let total = resp.content_length().unwrap_or(asset.size);
     let mut file = std::fs::File::create(&path)?;
     let mut hasher = Sha256::new();
     let mut got = 0u64;
@@ -113,7 +113,7 @@ pub async fn download(client: &reqwest::Client, asset: &Asset, mut progress: imp
         file.write_all(&chunk)?;
         hasher.update(&chunk);
         got += chunk.len() as u64;
-        progress((got as f32 / total as f32).min(1.0));
+        progress(got, total.max(got));
     }
     file.flush()?;
     drop(file);
@@ -135,7 +135,7 @@ const UPDATE_CONNECTIONS: u64 = 16;
 /// The update in `UPDATE_CONNECTIONS` byte ranges written at their place in
 /// the file. Fails (for the one-connection way) when the server does not
 /// serve ranges or the size is unknown.
-async fn download_parallel(client: &reqwest::Client, asset: &Asset, path: &Path, progress: &mut impl FnMut(f32)) -> Result<u64> {
+async fn download_parallel(client: &reqwest::Client, asset: &Asset, path: &Path, progress: &mut impl FnMut(u64, u64)) -> Result<u64> {
     use futures_util::StreamExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
@@ -218,9 +218,9 @@ async fn download_parallel(client: &reqwest::Client, asset: &Asset, path: &Path,
             },
             _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
         }
-        progress((got.load(Ordering::Relaxed) as f32 / total as f32).min(1.0));
+        progress(got.load(Ordering::Relaxed).min(total), total);
     }
-    progress(1.0);
+    progress(total, total);
     Ok(got.load(Ordering::Relaxed))
 }
 
@@ -314,26 +314,45 @@ fn files_under(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// Where a file goes that is moved aside: `a.txt.dcold`; a program stays
+/// one (`download_craft.old.exe`), as it may still be running: antivirus
+/// programs took a running `….exe.dcold` for malware (issue #81).
 fn old_path(p: &Path) -> PathBuf {
+    numbered_old_path(p, 0)
+}
+
+fn numbered_old_path(p: &Path, n: u32) -> PathBuf {
+    let number = if n == 0 { String::new() } else { n.to_string() };
+    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+        return p.with_extension(format!("old{number}.exe"));
+    }
     let mut s = p.as_os_str().to_os_string();
-    s.push(OLD_SUFFIX);
+    s.push(if n == 0 { OLD_SUFFIX.to_string() } else { format!(".{n}{OLD_SUFFIX}") });
     PathBuf::from(s)
+}
+
+/// A file an update moved aside, by its name (`….dcold`, or our program's
+/// `download_craft.old.exe`, `download_craft.old7.exe`).
+fn is_leftover(name: &str) -> bool {
+    name.ends_with(OLD_SUFFIX)
+        || name
+            .strip_prefix("download_craft.old")
+            .and_then(|r| r.strip_suffix(".exe"))
+            .is_some_and(|n| n.len() <= 2 && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Where `dest` is moved aside to. A backup from an earlier update that is
 /// still in use (the browser helper keeps running the old program until the
 /// browser closes, sometimes for days) cannot be removed: this backup then
 /// takes a numbered name of its own, so the update still goes ahead. Every
-/// name ends in `.dcold`, which `cleanup` removes once nothing uses it.
+/// name is one `is_leftover` knows: `cleanup` removes it once nothing uses it.
 fn free_old_path(dest: &Path) -> Result<PathBuf> {
     let first = old_path(dest);
     if !first.exists() || std::fs::remove_file(&first).is_ok() {
         return Ok(first);
     }
     for n in 1..100 {
-        let mut s = dest.as_os_str().to_os_string();
-        s.push(format!(".{n}{OLD_SUFFIX}"));
-        let p = PathBuf::from(s);
+        let p = numbered_old_path(dest, n);
         if !p.exists() || std::fs::remove_file(&p).is_ok() {
             return Ok(p);
         }
@@ -434,7 +453,7 @@ fn remove_dropped(target: &Path, files: &[PathBuf]) {
     let _ = std::fs::write(target.join(MANIFEST), list.into_iter().map(|k| format!("{k}\n")).collect::<String>());
 }
 
-/// Remove `.dcold` leftovers in the app's folder (best effort, at start).
+/// Remove what updates left behind in the app's folder (best effort, at start).
 pub fn cleanup() {
     let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) else { return };
     cleanup_in(&dir);
@@ -445,7 +464,7 @@ pub fn cleanup() {
 fn cleanup_in(dir: &Path) {
     let Ok(files) = files_under(dir) else { return };
     for rel in files {
-        if rel.to_string_lossy().ends_with(OLD_SUFFIX) {
+        if is_leftover(&rel.file_name().unwrap_or_default().to_string_lossy()) {
             let _ = std::fs::remove_file(dir.join(rel));
         }
     }
@@ -635,7 +654,8 @@ mod tests {
         let mut last = 0.0f32;
         let mut steps = 0;
         let t = std::time::Instant::now();
-        let path = download(&client, &asset, |f| {
+        let path = download(&client, &asset, |done, total| {
+            let f = done as f32 / total as f32;
             assert!(f >= last, "progress went back");
             last = f;
             steps += 1;
@@ -654,7 +674,7 @@ mod tests {
         eprintln!("parallel: {parallel:?}, one connection: {single:?}, progress steps {steps}");
         // A wrong checksum is refused.
         let bad = Asset { sha256: Some("00".repeat(32)), ..asset };
-        assert!(download(&client, &bad, |_| {}).await.is_err());
+        assert!(download(&client, &bad, |_, _| {}).await.is_err());
     }
 
     fn tmp(name: &str) -> PathBuf {
@@ -830,10 +850,24 @@ mod tests {
         });
         let client = reqwest::Client::new();
         let good = Asset { url: url.clone(), name: "u.zip".into(), sha256: Some(format!("{:x}", Sha256::digest(&body))), size: body.len() as u64 };
-        let p = download(&client, &good, |_| {}).await.unwrap();
+        let p = download(&client, &good, |done, total| assert!(done <= total && total > 0)).await.unwrap();
         assert_eq!(std::fs::read(p).unwrap(), body);
         let bad = Asset { sha256: Some("0".repeat(64)), ..good };
-        assert!(download(&client, &bad, |_| {}).await.unwrap_err().to_string().contains("checksum"));
+        assert!(download(&client, &bad, |_, _| {}).await.unwrap_err().to_string().contains("checksum"));
+    }
+
+    #[test]
+    fn a_program_moved_aside_stays_a_program() {
+        assert_eq!(old_path(Path::new("x/download_craft.exe")), Path::new("x/download_craft.old.exe"));
+        assert_eq!(numbered_old_path(Path::new("x/download_craft.exe"), 3), Path::new("x/download_craft.old3.exe"));
+        assert_eq!(old_path(Path::new("x/a.txt")), Path::new("x/a.txt.dcold"));
+        assert_eq!(numbered_old_path(Path::new("x/a.txt"), 2), Path::new("x/a.txt.2.dcold"));
+        for n in ["download_craft.old.exe", "download_craft.old12.exe", "download_craft.exe.dcold", "a.txt.2.dcold"] {
+            assert!(is_leftover(n), "{n}");
+        }
+        for n in ["download_craft.exe", "download_craft.old12345.exe", "my.old.exe", "download_craft.older.exe"] {
+            assert!(!is_leftover(n), "{n}");
+        }
     }
 
     /// The program from two updates ago is still running (a browser helper):
@@ -845,12 +879,12 @@ mod tests {
         let app = tmp("busy-app");
         let new = tmp("busy-new");
         std::fs::write(app.join(exe_name()), b"v2").unwrap();
-        std::fs::write(app.join(format!("{}{OLD_SUFFIX}", exe_name())), b"v1").unwrap();
+        std::fs::write(old_path(&app.join(exe_name())), b"v1").unwrap();
         // Held open without delete sharing, as a running program's file is.
         let busy = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(1 /* FILE_SHARE_READ */)
-            .open(app.join(format!("{}{OLD_SUFFIX}", exe_name())))
+            .open(old_path(&app.join(exe_name())))
             .unwrap();
         std::fs::write(new.join(exe_name()), b"v3").unwrap();
         install(&new, &app).unwrap();
@@ -858,7 +892,7 @@ mod tests {
         drop(busy);
         cleanup_in(&app);
         let left: Vec<_> = std::fs::read_dir(&app).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
-        assert!(left.iter().all(|n| !n.to_string_lossy().ends_with(OLD_SUFFIX)), "{left:?}");
+        assert!(left.iter().all(|n| !is_leftover(&n.to_string_lossy())), "{left:?}");
     }
 }
 

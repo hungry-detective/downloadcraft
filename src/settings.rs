@@ -1280,7 +1280,7 @@ pub fn open_at(card: &str) {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0000_0008);
     }
-    let _ = cmd.spawn();
+    crate::platform::start_program(cmd, "Settings");
 }
 
 /// Entry point for `--settings`.
@@ -3965,14 +3965,7 @@ fn set_conn_exceptions(v: &[(String, usize)]) {
 fn system_proxy() -> Option<(String, String)> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let out = std::process::Command::new("reg")
-            .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings", "/v", "ProxyServer"])
-            .creation_flags(0x0800_0000)
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let val = text.lines().find(|l| l.contains("ProxyServer"))?.split_whitespace().last()?.to_string();
+        let val = crate::registry::get(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings", "ProxyServer")?;
         let one = val.split(';').find(|p| p.starts_with("http=")).map(|p| p.trim_start_matches("http=").to_string()).unwrap_or_else(|| val.split(';').next().unwrap_or("").to_string());
         let one = one.trim_start_matches("http://").to_string();
         let (h, p) = one.rsplit_once(':').unwrap_or((one.as_str(), "8080"));
