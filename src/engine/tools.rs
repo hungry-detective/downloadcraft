@@ -1144,10 +1144,8 @@ pub(crate) fn ffmpeg_local_path() -> Option<std::path::PathBuf> {
     { return crate::helpers::managed_ffmpeg_path(); }
     #[cfg(windows)]
     {
-    let base = {
-        std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-    };
-    Some(base.join("download_craft").join("bin").join(FFMPEG_BIN))
+    let usual = std::env::var_os("LOCALAPPDATA").map(|b| std::path::PathBuf::from(b).join("download_craft").join("bin").join(FFMPEG_BIN));
+    crate::model::beside_program(&std::path::Path::new("bin").join(FFMPEG_BIN), usual)
     }
 }
 

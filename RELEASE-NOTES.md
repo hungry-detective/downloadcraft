@@ -31,6 +31,9 @@ follow.
   Windows directly. After an update, the old program that is still running also
   keeps a normal name (`download_craft.old.exe`, not `.exe.dcold`). If your
   antivirus still complains, please tell us what it says.
+- **Windows, portable copy: FFmpeg and the extension's folder also stay beside
+  the program (#82)** when "Keep everything next to the program" is on
+  (Settings → Appearance → Portable).
 - **Android: the update showed no percent and no filling bar.** It stayed at
   "Connecting to GitHub" on many mobile networks, while it was downloading. You
   see this from the next update on.

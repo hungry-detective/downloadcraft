@@ -1612,11 +1612,9 @@ pub fn extension_directory(firefox: bool) -> Result<PathBuf, String> {
     } else {
         "browser-extension"
     };
-    let target = dirs::data_local_dir()
-        .ok_or("No application data directory")?
-        .join(crate::model::APP_SLUG)
-        .join("extensions")
-        .join(name);
+    let part = std::path::Path::new("extensions").join(name);
+    let usual = dirs::data_local_dir().map(|d| d.join(crate::model::APP_SLUG).join(&part));
+    let target = crate::model::beside_program(&part, usual).ok_or("No application data directory")?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let parent = exe.parent().ok_or("No application directory")?;
     let candidates = [

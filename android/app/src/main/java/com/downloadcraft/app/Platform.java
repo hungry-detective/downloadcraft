@@ -1335,7 +1335,7 @@ public final class Platform {
             f.setInteger(MediaFormat.KEY_COLOR_FORMAT, android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
             f.setInteger(MediaFormat.KEY_BIT_RATE, Math.max(2_000_000, w * h * 3));
             f.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
-            f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
+            f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 4);
             f.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709);
             f.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
             f.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
@@ -1348,9 +1348,12 @@ public final class Platform {
             boolean inDone = false;
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             long moved = System.nanoTime();
+            boolean busy = false;
             while (true) {
                 if (!inDone) {
-                    int i = enc.dequeueInputBuffer(10000);
+                    // Waits only when the last round had nothing to do.
+                    int i = enc.dequeueInputBuffer(busy ? 0 : 5000);
+                    busy = i >= 0;
                     if (i >= 0) {
                         moved = System.nanoTime();
                         long pts = sent * 1_000_000L / fps;
@@ -1372,7 +1375,8 @@ public final class Platform {
                         }
                     }
                 }
-                int o = enc.dequeueOutputBuffer(info, 10000);
+                int o = enc.dequeueOutputBuffer(info, busy ? 0 : 5000);
+                busy |= o >= 0;
                 if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     track = muxer.addTrack(enc.getOutputFormat());
                     muxer.start();

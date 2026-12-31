@@ -10,7 +10,7 @@ use std::path::Path;
 
 /// Pictures a second. They stand still: enough for every player to jump
 /// about in, and quick to make.
-const FPS: u32 = if cfg!(target_os = "android") { 5 } else { 10 };
+const FPS: u32 = if cfg!(target_os = "android") { 2 } else { 10 };
 
 /// The video's frame for a picture: its own size, at most Full HD's number
 /// of dots and 1920 on the long side (what every phone plays and records),

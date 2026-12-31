@@ -51,11 +51,12 @@ pub async fn post_facts(client: &reqwest::Client, opts: &EngineOpts, url: &str, 
             let mut f = PostFacts { title: found.title.clone(), sides: found.heights.iter().map(|h| *h as u64).collect(), size: found.size.filter(|_| !sound), thumb: found.thumb.clone(), photo: !found.photos.is_empty() && found.song.is_none() };
             early(&f);
             // The sound alone is made from the video: no size to name yet.
-            if !sound && f.size.is_none() {
+            // Nor of a picture and its song: the video is made here.
+            if !sound && f.size.is_none() && found.song.is_none() {
                 let mut o = opts.clone();
                 o.referer = found.referer.clone();
                 o.cookie = found.cookie.clone();
-                let links: Vec<&str> = [Some(&found.video), found.audio.as_ref(), found.song.as_ref()].into_iter().flatten().chain(&found.photos).filter(|l| !l.is_empty()).map(String::as_str).collect();
+                let links: Vec<&str> = [Some(&found.video), found.audio.as_ref()].into_iter().flatten().chain(&found.photos).filter(|l| !l.is_empty()).map(String::as_str).collect();
                 f.size = whole_size(client, &o, &links).await;
             }
             return Some(f);

@@ -1255,6 +1255,34 @@ pub fn portable_data_dir() -> Option<std::path::PathBuf> {
     .clone()
 }
 
+/// Where a portable copy keeps `part` (issue #82): in its own `data` folder.
+/// What is there at the `usual` place already stays in use, so nothing is
+/// fetched twice and a loaded extension keeps its folder.
+pub fn beside_program(part: &std::path::Path, usual: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    pick_place(portable_data_dir().map(|d| d.join(part)), usual)
+}
+
+fn pick_place(own: Option<std::path::PathBuf>, usual: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    match (own, usual) {
+        (Some(own), Some(usual)) if !own.exists() && usual.exists() => Some(usual),
+        (Some(own), _) => Some(own),
+        (None, usual) => usual,
+    }
+}
+
+#[test]
+fn a_portable_copy_keeps_its_helpers_with_it() {
+    let dir = std::env::temp_dir().join(format!("dc-portable-place-{}", std::process::id()));
+    let (own, usual) = (dir.join("own"), dir.join("usual"));
+    assert_eq!(pick_place(None, Some(usual.clone())), Some(usual.clone()));
+    assert_eq!(pick_place(Some(own.clone()), Some(usual.clone())), Some(own.clone()));
+    std::fs::create_dir_all(&usual).unwrap();
+    assert_eq!(pick_place(Some(own.clone()), Some(usual.clone())), Some(usual.clone()));
+    std::fs::create_dir_all(&own).unwrap();
+    assert_eq!(pick_place(Some(own.clone()), Some(usual)), Some(own));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 pub fn is_portable() -> bool {
     portable_data_dir().is_some()
 }
@@ -2314,7 +2342,7 @@ pub fn queued_entry(url: &str, quality: &str) -> Option<(u64, bool)> {
     let path = config_dir()?.join("queue.json");
     let items = read_queue_items(&path).ok()?;
     let d = items.into_iter().find(|d| d.url == url && same_quality(&d.quality_pref, quality))?;
-    Some((d.id, entry_is_dead(&d)))
+    Some((d.id, entry_is_dead(&d) || picture_only(&d, "")))
 }
 
 /// Status of queue row `id`, as the queue file has it.
@@ -2328,6 +2356,35 @@ pub fn queued_status(id: u64) -> Option<Status> {
 /// files.
 pub fn same_quality(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// `d` is a Facebook post's picture as 0.15.4 saved it, without its song, and
+/// the post is wanted now as the video of both (`name`): the row becomes that
+/// video, the picture's file stays on the disk.
+pub fn picture_only(d: &DownloadItem, name: &str) -> bool {
+    let ends = |n: &str, l: &[&str]| n.trim().rsplit_once('.').is_some_and(|(_, e)| l.contains(&e.to_ascii_lowercase().as_str()));
+    let video = ends(name, &["mp4"]) || crate::social::known_photo_post(&d.url).is_some_and(|p| p.0);
+    video && matches!(d.status, Status::Completed) && crate::social::facebook_only_here(&d.url) && ends(&d.filename, &["jpg", "png", "webp"])
+}
+
+#[test]
+fn a_posts_old_picture_does_not_stop_its_video() {
+    let dir = std::env::temp_dir().join(format!("dc-picture-row-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Post.jpg"), b"picture").unwrap();
+    let queue = dir.join("queue.json");
+    let link = "https://www.facebook.com/share/p/1DjGbBKCLt/";
+    let row = |name: &str| DownloadItem::new(0, link.into(), name.into(), dir.to_string_lossy().into_owned(), 8);
+    let mut old = row("Post.jpg");
+    old.id = 7;
+    old.status = Status::Completed;
+    write_queue(&queue, &[old]).unwrap();
+    assert!(matches!(append_to_queue_at(&queue, &mut row("Post.jpg")), AppendResult::AlreadyQueued(7)));
+    assert!(matches!(append_to_queue_at(&queue, &mut row("Post.mp4")), AppendResult::Added(7)));
+    let rows = read_queue_items(&queue).unwrap();
+    assert!(rows.len() == 1 && rows[0].filename == "Post.mp4" && matches!(rows[0].status, Status::Queued));
+    assert!(dir.join("Post.jpg").exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `dest`, or "name (n).ext" when another queued row (or a file on disk)
@@ -2475,7 +2532,7 @@ fn append_to_queue_at(path: &std::path::Path, item: &mut DownloadItem) -> Append
         // Same URL again. Reuse the row unless it is dead (failed, or finished
         // with the file gone) — then refresh it so "Start Download" always
         // works instead of dead-ending on "already in queue".
-        if !entry_is_dead(&items[pos]) {
+        if !entry_is_dead(&items[pos]) && !picture_only(&items[pos], &item.filename) {
             return AppendResult::AlreadyQueued(items[pos].id);
         }
         // The fresh capture's data replaces the dead row's (only identity and

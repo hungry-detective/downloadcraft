@@ -712,7 +712,7 @@ impl CraftApp {
         if let Some(pos) = existing {
             let dead = match &self.downloads[pos].status {
                 Status::Failed(_) => true,
-                Status::Completed => !crate::model::is_there(&self.downloads[pos].dest_path()),
+                Status::Completed => !crate::model::is_there(&self.downloads[pos].dest_path()) || crate::model::picture_only(&self.downloads[pos], &self.add_file),
                 _ => false,
             };
             if !dead {

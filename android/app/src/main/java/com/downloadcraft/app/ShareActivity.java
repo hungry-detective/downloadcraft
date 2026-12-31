@@ -225,7 +225,7 @@ public class ShareActivity extends Activity {
                 half.setMargins(p.dp(4), 0, p.dp(4), 0);
                 row.addView(new View(this), half);
             }
-            under(o.optBoolean("subs"), video && !o.optBoolean("photo"));
+            under(o.optBoolean("subs"), video && !o.optBoolean("photo") && !o.optBoolean("still"));
         } catch (Exception e) {
             state.setText("The link could not be read.");
         }

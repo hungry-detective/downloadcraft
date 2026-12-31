@@ -768,7 +768,7 @@ pub const PHASE_YTDLP: &str = "Downloading using yt-dlp";
 /// A phase that runs after every byte has arrived (a merge, an MP3
 /// conversion): the row names it even though the bar is full.
 pub fn phase_is_finishing(phase: &str) -> bool {
-    phase == "Merging" || phase.starts_with("Converting")
+    phase == "Merging" || phase == "Making the video" || phase.starts_with("Converting")
 }
 
 /// How far a finishing phase is: "Converting to MP3 · 40%" is 40.

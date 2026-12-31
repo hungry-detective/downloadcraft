@@ -4385,13 +4385,14 @@ async fn page_video_facts(opts: crate::engine::EngineOpts, url: &str, page: &str
             }
             Some(crate::model::format_bytes(sum))
         };
-        let all = weigh(best.photos.iter().chain(&best.song).collect()).await.unwrap_or_default();
+        // A video made of them: its size shows when it is made.
+        let all = if best.song.is_some() { String::new() } else { weigh(best.photos.iter().collect()).await.unwrap_or_default() };
         let mut q = vec![serde_json::json!({ "key": "", "label": if best.song.is_some() { "Video" } else { "Photo" }, "size": all })];
         if let Some(song) = &best.song {
             q.push(serde_json::json!({ "key": "m4a", "label": "Song (M4A)", "size": weigh(vec![song]).await.unwrap_or_default() }));
             q.push(serde_json::json!({ "key": "mp3", "label": "Song (MP3)", "size": "" }));
         }
-        return serde_json::json!({ "title": best.title, "thumb": best.thumb, "about": if best.song.is_some() { "A photo with a song" } else { "A photo" }, "photo": best.song.is_none(), "q": q });
+        return serde_json::json!({ "title": best.title, "thumb": best.thumb, "about": if best.song.is_some() { "A photo with a song" } else { "A photo" }, "photo": best.song.is_none(), "still": best.song.is_some(), "q": q });
     }
     let mut q = Vec::new();
     let small = small.ok().and_then(|r| r.ok()).filter(|s| s.height > 0 && s.height < best.height);
@@ -4442,6 +4443,14 @@ async fn link_facts(opts: crate::engine::EngineOpts, url: &str) -> serde_json::V
                 }
             }
             return v;
+        }
+        // A story without a sign-in: nobody else can read it, so the sheet
+        // says so at once and offers the app's Browser to sign in.
+        if crate::social::facebook_only_here(url) {
+            let read = tokio::time::timeout(std::time::Duration::from_secs(20), crate::social::read(url, "", &opts.cookie)).await;
+            if let Some(why) = read.ok().and_then(|r| r.err()).as_ref().and_then(|e| e.downcast_ref::<crate::social::OnlySignedIn>()) {
+                return serde_json::json!({ "title": "Facebook story", "about": why.short(), "q": [] });
+            }
         }
         // Instagram, and a site whose own reader found nothing.
         let Ok(client) = opts.build_client() else { return one(String::new(), String::new(), None, String::new()) };

@@ -708,6 +708,17 @@ async fn browser_session() -> Option<(String, String)> {
 #[derive(Debug)]
 pub struct OnlySignedIn(&'static str);
 
+impl OnlySignedIn {
+    /// The same for a small sheet, two lines on a phone.
+    pub fn short(&self) -> &'static str {
+        if self.0.contains("is over") {
+            "This story is over, or it is not shown to your account"
+        } else {
+            "Stories need a Facebook sign-in: open the browser, sign in once, share again"
+        }
+    }
+}
+
 impl std::fmt::Display for OnlySignedIn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.0)
